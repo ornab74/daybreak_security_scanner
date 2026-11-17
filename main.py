@@ -22,7 +22,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
-VERSION = "4.1.0"
+from chromatic_security import SecuritySurfaceCompiler
+
+VERSION = "4.2.0"
 MAX_FILE_BYTES = 1_000_000
 DEFAULT_MAX_FILES = 25_000
 IGNORED_DIRS = frozenset({
