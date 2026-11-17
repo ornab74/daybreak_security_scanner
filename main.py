@@ -337,7 +337,14 @@ def scan(root: Path, engines: frozenset[str], jobs: int, max_files: int,
 
 
 def result_document(findings: Sequence[Finding], metadata: dict) -> dict:
-    return {"metadata": metadata, "findings": [asdict(f) for f in findings]}
+    rendered = []
+    for finding in findings:
+        item = asdict(finding)
+        item["chromatic_surface"] = SecuritySurfaceCompiler.compile(finding).to_dict()
+        rendered.append(item)
+    document_metadata = dict(metadata)
+    document_metadata["chromatic_security_version"] = 1
+    return {"metadata": document_metadata, "findings": rendered}
 
 
 def render_text(findings: Sequence[Finding], metadata: dict, show_suppressed: bool) -> str:
@@ -375,6 +382,7 @@ def render_sarif(findings: Sequence[Finding], metadata: dict) -> dict:
             "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.path},
                 "region": {"startLine": f.line, "startColumn": f.column}}}],
             "partialFingerprints": {"primaryLocationLineHash": f.fingerprint},
+            "properties": {"chromaticSecurity": SecuritySurfaceCompiler.compile(f).to_dict()},
             "suppressions": ([{"kind": "external", "justification": "baseline"}] if f.suppressed else [])
         } for f in findings]
     }]}

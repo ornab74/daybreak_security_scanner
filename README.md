@@ -35,8 +35,7 @@ designed for repositories and fixtures you own or are authorized to assess.
 
 It adds:
 
-- 16-byte multi-resolution chromatic security surfaces for weakness family, trust boundary, sink,
-  file/symbol scope, invariant class, and validation state;
+- 16-byte multi-resolution chromatic security surfaces for weakness family, trust boundary, sink,\n  file/symbol scope, invariant class, and validation state; JSON and SARIF reports embed the surface\n  beside each finding so downstream tooling does not have to reconstruct it;
 - lightweight security invariant contracts that keep sandbox isolation/finding/source bindings
   explicit;
 - local Docker + gVisor `runsc` validation with `--pull=never`, `--network=none`, read-only
