@@ -65,6 +65,46 @@ python security_lab.py plan \
 See [SECURITY_LAB.md](SECURITY_LAB.md) for the complete trust model and
 [infra/digitalocean/README.md](infra/digitalocean/README.md) for the hardened gVisor node.
 
+## Advanced Edge Agents and autonomous remediation
+
+Daybreak now includes a typed multi-agent security graph for finding vulnerabilities that sit
+between components rather than inside one obvious dangerous API call.
+
+The discovery chain is:
+
+```text
+Edge Finder
+  -> domain specialist
+  -> independent falsifier
+  -> safe reproduction designer
+```
+
+The remediation chain is separate:
+
+```text
+Patch Architect
+  -> Patch Implementer
+  -> Adversarial Patch Reviewer
+  -> Property/Fuzz/Test Designer
+  -> gVisor validation
+  -> Retest/Repatch Orchestrator
+```
+
+Specialists cover trust/taint graphs, identity and tenant isolation, parser/canonicalization
+differentials, temporal/concurrency state, native memory/FFI, CI/supply-chain trust,
+cloud/container/IaC boundaries, network protocol semantics, and cryptographic trust.
+
+Patch generations are capped at P1/P2/P3. Model patches are applied to a temporary safe-source
+workspace first. Daybreak will not certify a remediation without an isolated post-patch validation
+receipt, and it will not write a final patch into the selected repository unless the operator
+explicitly requests it and the original source digest still matches its lease.
+
+The desktop app exposes read-only discovery in the **Edge Agents** tab. Full isolated
+patch/test/repatch operation is available through `agent_cli.py`.
+
+See [AGENT_SYSTEM.md](AGENT_SYSTEM.md) for the complete graph, typed handoffs, prompts, validation
+gates, and CLI examples.
+
 ## Visual tour
 
 These screenshots are real demonstration runs against this repository. They illustrate the

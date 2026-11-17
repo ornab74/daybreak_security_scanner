@@ -65,6 +65,7 @@ from source_review import (
 )
 from http_transport import RetryPolicy, build_httpx_client, retry_call
 from risk_gate import tune_future_risk
+from agent_graph import AgentGraphConfig, SecurityAgentGraph
 from main import (
     ENGINE_DESCRIPTIONS,
     SEVERITY_VALUE,
@@ -320,6 +321,25 @@ class DaybreakClient:
             effort="high",
         )
 
+    def run_security_agent(self, *, agent: str, task: str, context: dict, schema, effort: str = "high"):
+        """Structured adapter used by the advanced Daybreak agent graph.
+
+        Developer instructions are created by agent_prompts.py, not by repository/operator data.
+        The graph places them in this private adapter field so untrusted task data cannot replace
+        the role contract.
+        """
+        instructions = context.get("_developer_instructions")
+        if not isinstance(instructions, str) or not instructions.startswith("DAYBREAK MULTI-AGENT SECURITY OPERATING CONTRACT"):
+            raise ValueError("security-agent call is missing Daybreak fixed developer instructions")
+        return self._parse(
+            model=self._model(REVIEW_MODEL),
+            instructions=instructions,
+            prompt=task,
+            schema=schema,
+            web=False,
+            effort=effort,
+        )
+
     def close(self):
         try:
             self.client.close()
@@ -353,6 +373,8 @@ class App(ctk.CTk):
         self.local_findings = []
         self.local_metadata: dict = {}
         self.selected_source_file: Path | None = None
+        self.agent_root: Path | None = None
+        self.latest_agent_discovery = None
         self.provider_store = ProviderStore()
         self._api_base_url = "https://api.openai.com/v1"
         self._api_protocol = "responses"
@@ -418,10 +440,12 @@ class App(ctk.CTk):
         man = self.tabs.add("Manifest")
         review = self.tabs.add("Deep Source Review")
         local = self.tabs.add("Local Super Scan")
+        agents = self.tabs.add("Edge Agents")
         self._build_dependency_tab(dep)
         self._build_manifest_tab(man)
         self._build_review_tab(review)
         self._build_local_tab(local)
+        self._build_agents_tab(agents)
 
         bottom = ctk.CTkFrame(self)
         bottom.grid(row=2, column=0, padx=12, pady=(6,12), sticky="ew")
@@ -527,6 +551,37 @@ class App(ctk.CTk):
         widget.tag_configure("high", foreground="#ff955c")
         widget.tag_configure("medium", foreground="#e7be45")
         widget.tag_configure("low", foreground="#65c78a")
+
+    def _build_agents_tab(self, parent):
+        parent.grid_columnconfigure(1, weight=1)
+        parent.grid_rowconfigure(3, weight=1)
+        ctk.CTkButton(parent, text="Choose project folder", command=self._pick_agent_folder).grid(row=0, column=0, padx=8, pady=8)
+        self.agent_path_label = ctk.CTkLabel(parent, text="No project selected", anchor="w")
+        self.agent_path_label.grid(row=0, column=1, padx=8, pady=8, sticky="ew")
+        controls = ctk.CTkFrame(parent, fg_color="transparent")
+        controls.grid(row=0, column=2, padx=8, pady=8)
+        self.agent_max_edges = ctk.StringVar(value="6")
+        ctk.CTkOptionMenu(controls, values=["3", "6", "9", "12"], variable=self.agent_max_edges, width=72).pack(side="left", padx=4)
+        self.agent_run_btn = ctk.CTkButton(controls, text="Discover extreme edges", command=self._start_agent_discovery, width=165)
+        self.agent_run_btn.pack(side="left", padx=4)
+
+        ctk.CTkLabel(
+            parent,
+            text="Edge Finder → domain specialist → independent falsifier → safe reproduction design. "
+                 "Discovery never executes repository code. Full patch/test/repatch automation is exposed by agent_cli.py and requires the gVisor validation plane.",
+            wraplength=1100, justify="left", anchor="w",
+        ).grid(row=1, column=0, columnspan=3, padx=8, pady=(2,8), sticky="ew")
+
+        self.agent_task = ctk.CTkTextbox(parent, height=100)
+        self.agent_task.grid(row=2, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
+        self.agent_task.insert(
+            "1.0",
+            "Map the software ecosystem, find non-obvious compositional security edges, and prioritize "
+            "high-impact vulnerabilities that survive skeptical falsification. Focus on trust, parser, "
+            "identity, temporal, supply-chain, native, cloud/container, network, and cryptographic boundaries.",
+        )
+        self.agent_output = ctk.CTkTextbox(parent, font=("Courier", 12))
+        self.agent_output.grid(row=3, column=0, columnspan=3, padx=8, pady=8, sticky="nsew")
 
     def _style_widget_tree(self, widget, palette):
         for child in widget.winfo_children():
@@ -778,7 +833,9 @@ class App(ctk.CTk):
     def _selected_model(self):
         return getattr(self,"_provider_model",None) or MODEL_CHOICES[self.model_choice.get()]
     def _set_busy(self,busy):
-        state="disabled" if busy else "normal"; self.dep_scan_btn.configure(state=state); self.man_scan_btn.configure(state=state); self.local_scan_btn.configure(state=state); self.cancel_btn.configure(state="normal" if busy else "disabled")
+        state="disabled" if busy else "normal"; self.dep_scan_btn.configure(state=state); self.man_scan_btn.configure(state=state); self.local_scan_btn.configure(state=state)
+        if hasattr(self, "agent_run_btn"): self.agent_run_btn.configure(state=state)
+        self.cancel_btn.configure(state="normal" if busy else "disabled")
         if busy: self.progress.start()
         else: self.progress.stop(); self.progress.set(0)
     def _cancel(self):
@@ -807,6 +864,63 @@ class App(ctk.CTk):
         scan_mode=mode_labels[self.dependency_mode.get()]
         depth=self.dependency_depth.get().lower()
         horizon=int(self.forecast_horizon.get().split()[0]); prompt=self.dep_prompt.get("1.0","end").strip(); live_web=bool(self.live_web_var.get()); model=self._selected_model(); self.dep_output.delete("1.0","end"); self._launch(self._dependency_worker,self.requirements_path,prompt,api_key,live_web,model,horizon,scan_mode,depth)
+
+    def _pick_agent_folder(self):
+        path = filedialog.askdirectory(title="Choose repository for advanced edge agents")
+        if not path:
+            return
+        self.agent_root = Path(path)
+        self.agent_path_label.configure(text=str(self.agent_root))
+
+    def _start_agent_discovery(self):
+        if not self.agent_root:
+            messagebox.showwarning("Edge Agents", "Choose a project folder first.")
+            return
+        try:
+            api_key = self._get_api_key()
+        except Exception as exc:
+            messagebox.showerror("Edge Agents", clean_for_ui(exc, 1200))
+            return
+        if not api_key:
+            messagebox.showwarning("Edge Agents", "Configure a model provider/API key first.")
+            return
+        task = self.agent_task.get("1.0", "end").strip()
+        if not task:
+            messagebox.showwarning("Edge Agents", "Enter an authorized security-research task.")
+            return
+        self.agent_output.delete("1.0", "end")
+        self._launch(
+            self._agent_discovery_worker,
+            self.agent_root,
+            task,
+            api_key,
+            self._selected_model(),
+            int(self.agent_max_edges.get()),
+        )
+
+    def _agent_discovery_worker(self, root: Path, task: str, api_key: str, model: str, max_edges: int):
+        client = DaybreakClient(
+            api_key,
+            False,
+            self.cancel_event,
+            self._status,
+            model_override=model,
+            base_url=self._api_base_url,
+            protocol=self._api_protocol,
+        )
+        self._set_active_client(client)
+        try:
+            graph = SecurityAgentGraph(root, client, config=AgentGraphConfig(max_edges=max_edges))
+            discovery = graph.discover(task)
+            self.latest_agent_discovery = discovery
+            rendered = json.dumps(discovery.model_dump(), indent=2, ensure_ascii=False)
+            self.events.put(("agent_result", rendered))
+        except Exception as exc:
+            self.events.put(("agent_error", clean_for_ui(exc, 3000)))
+        finally:
+            client.close()
+            self._set_active_client(None)
+            self.events.put(("done", None))
 
     def _start_selected_source_review(self):
         if not self.selected_source_file:
@@ -1107,6 +1221,8 @@ class App(ctk.CTk):
                 elif kind=="man": self.man_output.insert("end",clean_for_ui(payload)); self.man_output.see("end")
                 elif kind=="source_bundle": self._show_source_bundle(payload)
                 elif kind=="local_result": self._show_local_result(payload)
+                elif kind=="agent_result": self.agent_output.delete("1.0","end"); self.agent_output.insert("end",clean_for_ui(payload,200000)); self.agent_output.see("1.0"); self.tabs.set("Edge Agents")
+                elif kind=="agent_error": messagebox.showerror("Edge Agents", payload)
                 elif kind=="local_error": self.local_summary.configure(text="Local scan failed"); messagebox.showerror("Local scan failed",payload)
                 elif kind=="status": self.title(f"{APP_TITLE} — {clean_for_ui(payload, 300)}")
                 elif kind=="done":

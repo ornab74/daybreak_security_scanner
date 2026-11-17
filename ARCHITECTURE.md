@@ -40,3 +40,43 @@ A lower layer may prioritize inspection or suggest a validation strategy; it can
 higher layer. A sandbox outcome of `reproduced` means only that the explicit reproduction
 contract behaved as expected against the exact source digest.
 
+## Advanced multi-agent evidence graph
+
+The Edge Agent system is intentionally not a monolithic autonomous security model.
+
+Discovery authority flows:
+
+```text
+repository evidence
+ -> edge hypothesis
+ -> routed specialist report
+ -> independent falsification
+ -> bounded reproduction contract
+```
+
+Remediation authority flows separately:
+
+```text
+confirmed/surviving case
+ -> patch architecture
+ -> generated diff
+ -> independent adversarial diff review
+ -> invariant-derived test plan
+ -> temporary patched source digest
+ -> gVisor validation receipts
+ -> retest/repatch decision
+```
+
+Every transition is represented by a Pydantic handoff in `agent_models.py`. Fixed role prompts
+live in `agent_prompts.py`; repository content is always passed as untrusted DATA. The graph
+engine in `agent_graph.py` enforces three important program-level gates that model prose cannot
+override:
+
+1. a falsifier-rejected case cannot enter automatic remediation;
+2. automatic remediation cannot begin before a safe reproduction contract exists;
+3. a model cannot mark a patch remediated without at least one observed isolated post-patch
+   validation receipt.
+
+Automatic repatching is capped at three generations. Final source application additionally uses
+a source-digest lease and atomic file replacement.
+

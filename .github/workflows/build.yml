@@ -34,8 +34,11 @@ jobs:
           main.py app.py lockfiles.py
           chromatic_security.py security_invariants.py poc_lab.py
           remote_validation.py sandbox_node.py security_evidence_store.py security_lab.py
+          agent_models.py agent_prompts.py agent_graph.py agent_cli.py
       - name: Security-lab CLI smoke
         run: python security_lab.py --help
+      - name: Advanced agent graph CLI smoke
+        run: python agent_cli.py --help
       - name: Cloud-init shell syntax
         run: bash -n infra/digitalocean/cloud-init.sh.tftpl
 
