@@ -27,6 +27,45 @@ python3 main.py --list-ideas
   other tabs retain the layered AI dependency, manifest, source, patch, and
   adversarial-verification workflows.
 
+## Chromatic Security Lab (opt-in validation)
+
+Daybreak now has a separate defensive validation plane for high-value findings. **The existing
+scanner still does not execute target code.** The Security Lab must be invoked explicitly and is
+designed for repositories and fixtures you own or are authorized to assess.
+
+It adds:
+
+- 16-byte multi-resolution chromatic security surfaces for weakness family, trust boundary, sink,
+  file/symbol scope, invariant class, and validation state;
+- lightweight security invariant contracts that keep sandbox isolation/finding/source bindings
+  explicit;
+- local Docker + gVisor `runsc` validation with `--pull=never`, `--network=none`, read-only
+  source/root, non-root uid, dropped capabilities, no-new-privileges, and bounded
+  CPU/memory/PIDs/time/output;
+- a strict SSH transport and root-owned forced-command server for a dedicated DigitalOcean
+  validation node;
+- rebuildable SQLite evidence memory for correlating findings with observed validation receipts.
+
+```bash
+# Passive scan: unchanged and non-executing.
+python main.py --cli . --format json --output daybreak.json
+
+# Compile chromatic evidence surfaces.
+python security_lab.py surface --report daybreak.json
+
+# Plan an isolated reproduction using an already-approved immutable image digest.
+python security_lab.py plan \
+  --report daybreak.json \
+  --fingerprint <finding-fingerprint> \
+  --source . \
+  --image 'registry.example/daybreak-python@sha256:<64-hex>' \
+  --output poc-job.json \
+  -- python -m pytest -q tests/security/test_regression.py
+```
+
+See [SECURITY_LAB.md](SECURITY_LAB.md) for the complete trust model and
+[infra/digitalocean/README.md](infra/digitalocean/README.md) for the hardened gVisor node.
+
 ## Visual tour
 
 These screenshots are real demonstration runs against this repository. They illustrate the

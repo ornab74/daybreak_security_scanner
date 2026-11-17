@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+ADMIN_CIDR='${admin_cidr}'
+RUNNER_CIDR='${runner_cidr}'
+DAYBREAK_REF='${daybreak_ref}'
+
+apt-get update
+apt-get install -y ca-certificates curl gnupg docker.io ufw unattended-upgrades python3
+
+# Install gVisor from its official apt repository. A DigitalOcean Droplet is itself
+# virtualized, so use systrap rather than assuming nested KVM is available.
+curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main"   > /etc/apt/sources.list.d/gvisor.list
+apt-get update
+apt-get install -y runsc
+
+install -d -m 0755 /etc/docker
+cat >/etc/docker/daemon.json <<'JSON'
+{
+  "runtimes": {
+    "runsc": {
+      "path": "/usr/bin/runsc",
+      "runtimeArgs": ["--platform=systrap"]
+    }
+  },
+  "live-restore": true,
+  "userland-proxy": false
+}
+JSON
+systemctl enable --now docker
+systemctl restart docker
+
+# Separate interactive administration from the non-interactive job submitter.
+id daybreak-admin >/dev/null 2>&1 || useradd --create-home --shell /bin/bash daybreak-admin
+id daybreak-runner >/dev/null 2>&1 || useradd --create-home --shell /usr/sbin/nologin daybreak-runner
+passwd -l daybreak-admin || true
+passwd -l daybreak-runner || true
+
+install -d -m 0700 -o daybreak-admin -g daybreak-admin /home/daybreak-admin/.ssh
+cat >/home/daybreak-admin/.ssh/authorized_keys <<'KEY'
+${admin_public_key}
+KEY
+chown daybreak-admin:daybreak-admin /home/daybreak-admin/.ssh/authorized_keys
+chmod 0600 /home/daybreak-admin/.ssh/authorized_keys
+
+install -d -m 0700 -o daybreak-runner -g daybreak-runner /home/daybreak-runner/.ssh
+cat >/home/daybreak-runner/.ssh/authorized_keys <<'KEY'
+command="/usr/bin/sudo -n /usr/local/bin/daybreak-node validate-stdin",restrict ${runner_public_key}
+KEY
+chown daybreak-runner:daybreak-runner /home/daybreak-runner/.ssh/authorized_keys
+chmod 0600 /home/daybreak-runner/.ssh/authorized_keys
+
+# The runner is deliberately NOT placed in the docker group (docker-group membership
+# is effectively root-equivalent). It may sudo exactly one root-owned fixed command.
+cat >/etc/sudoers.d/daybreak-runner <<'EOF'
+daybreak-runner ALL=(root) NOPASSWD: /usr/local/bin/daybreak-node validate-stdin
+EOF
+chmod 0440 /etc/sudoers.d/daybreak-runner
+
+# The admin key is the break-glass/maintenance identity for this disposable node.
+cat >/etc/sudoers.d/daybreak-admin <<'EOF'
+daybreak-admin ALL=(ALL:ALL) NOPASSWD: ALL
+EOF
+chmod 0440 /etc/sudoers.d/daybreak-admin
+
+cat >/etc/ssh/sshd_config.d/99-daybreak.conf <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PermitEmptyPasswords no
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+PermitTunnel no
+GatewayPorts no
+PermitUserEnvironment no
+AllowUsers daybreak-admin daybreak-runner
+EOF
+sshd -t
+systemctl reload ssh
+
+# Host firewall duplicates the DigitalOcean cloud firewall for defense in depth.
+ufw --force reset
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow from "$ADMIN_CIDR" to any port 22 proto tcp
+ufw allow from "$RUNNER_CIDR" to any port 22 proto tcp
+ufw --force enable
+
+# Defense in depth against DigitalOcean metadata access if a future container policy
+# accidentally enables networking. Current PoC jobs still use --network=none.
+cat >/etc/systemd/system/daybreak-metadata-deny.service <<'EOF'
+[Unit]
+Description=Block container access to DigitalOcean metadata
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/usr/sbin/iptables -C DOCKER-USER -d 169.254.169.254/32 -j DROP 2>/dev/null || /usr/sbin/iptables -I DOCKER-USER 1 -d 169.254.169.254/32 -j DROP'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now daybreak-metadata-deny.service
+
+cat >/etc/sysctl.d/99-daybreak.conf <<'EOF'
+kernel.yama.ptrace_scope=2
+fs.protected_hardlinks=1
+fs.protected_symlinks=1
+fs.protected_fifos=2
+fs.protected_regular=2
+kernel.kptr_restrict=2
+kernel.dmesg_restrict=1
+net.ipv4.conf.all.accept_redirects=0
+net.ipv4.conf.default.accept_redirects=0
+net.ipv4.conf.all.send_redirects=0
+net.ipv4.conf.default.send_redirects=0
+net.ipv6.conf.all.accept_redirects=0
+net.ipv6.conf.default.accept_redirects=0
+EOF
+sysctl --system >/dev/null
+
+# Install only the validation surface from one immutable Daybreak commit.
+install -d -m 0755 /opt/daybreak
+for file in chromatic_security.py security_invariants.py poc_lab.py sandbox_node.py; do
+  curl --fail --silent --show-error --location     "https://raw.githubusercontent.com/ornab74/daybreak_security_scanner/$DAYBREAK_REF/$file"     -o "/opt/daybreak/$file"
+done
+chown -R root:root /opt/daybreak
+chmod -R go-w /opt/daybreak
+
+cat >/usr/local/bin/daybreak-node <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH=/usr/bin:/bin
+exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0,"/opt/daybreak"); from sandbox_node import main; raise SystemExit(main(sys.argv[1:]))' "$@"
+EOF
+chown root:root /usr/local/bin/daybreak-node
+chmod 0755 /usr/local/bin/daybreak-node
+
+# Verify the configured isolation runtime is actually registered.
+docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'
+runsc --version
+
+# Security updates are automatic; reboot timing remains an operator decision.
+dpkg-reconfigure -f noninteractive unattended-upgrades || true
+
+# The root bootstrap key is no longer needed after the dedicated admin identity exists.
+rm -f /root/.ssh/authorized_keys

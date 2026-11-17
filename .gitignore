@@ -57,3 +57,20 @@ daybreak-report.*
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+
+# Daybreak isolated security-lab artifacts
+poc-job*.json
+validation-receipt*.json
+daybreak-security*.sqlite
+daybreak-security*.sqlite3
+daybreak-security*.sqlite3-wal
+daybreak-security*.sqlite3-shm
+
+# Terraform local state / credentials
+infra/digitalocean/.terraform/
+infra/digitalocean/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
