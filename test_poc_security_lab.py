@@ -60,7 +60,8 @@ def test_generated_container_command_is_runsc_networkless_and_nonprivileged(tmp_
     job = create_job(finding(), root, image=IMAGE, argv=["python", "runner.py"])
     command = docker_command(job, root)
     joined = " ".join(command)
-    assert "--pull=never" in joined\n    assert "--runtime=runsc" in joined
+    assert "--pull=never" in joined
+    assert "--runtime=runsc" in joined
     assert "--network=none" in joined
     assert "--cap-drop=ALL" in joined
     assert "--security-opt=no-new-privileges" in joined
