@@ -27,6 +27,29 @@ python3 main.py --list-ideas
   other tabs retain the layered AI dependency, manifest, source, patch, and
   adversarial-verification workflows.
 
+## Offline evidence receipts
+
+After export, pair a report with optional existing test results and review notes.
+Run from the repository root with Python 3.10 or newer.
+
+```bash
+python3 evidence_receipt.py create receipt.json --report daybreak.sarif --tests results.xml --review review.md
+python3 evidence_receipt.py check receipt.json --report daybreak.sarif --tests results.xml --review review.md --page 1
+python3 -m unittest -v test_evidence_receipt
+```
+
+Use the same roles on both commands. Files may move. The receipt stores role names,
+byte counts and SHA-256 hashes of each file and each 1 MiB block. Keep the original
+receipt unchanged in a trusted location separate from the artifacts. Anyone who
+can replace both can generate a matching pair. A match establishes byte consistency
+only. It says nothing about whether tests passed or findings are correct.
+
+Checking always covers every byte. Optional `--page N` displays 12 blocks per page
+with shortened hashes, colored by role in a terminal. Set `NO_COLOR=1` to disable.
+Exit codes are 0 for success, 1 for mismatch and 2 for input or I/O errors.
+Creation refuses to overwrite an existing receipt. The command never executes
+the artifacts or contacts a model.
+
 ## Visual tour
 
 These screenshots are real demonstration runs against this repository. They illustrate the
