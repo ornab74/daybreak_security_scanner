@@ -27,6 +27,45 @@ python3 main.py --list-ideas
   other tabs retain the layered AI dependency, manifest, source, patch, and
   adversarial-verification workflows.
 
+## Review Studio
+
+Choose **Review Studio → Open Review Studio** in the desktop GUI, or run
+the standalone file with Python 3.10+ and a modern browser.
+
+```bash
+python3 daybreak_studio.py
+```
+
+The standalone launcher needs no third-party Python packages, API keys, or
+network service. It opens a local file with sample data. Use `--no-browser`
+to print the local URL or `--export-html review.html` to create a portable
+HTML copy in a new file.
+
+1. Choose **Import report** for an existing Daybreak JSON export, SARIF 2.1.0,
+   Codex findings JSON, or plain review notes. Limits are 10 MiB and 5,000
+   records. Prefer Daybreak JSON for exact severity. The GUI does not
+   transfer scan data to the browser automatically.
+2. Select a tile on **Review atlas** to inspect a file. Open **Context** to
+   annotate a section and record a decision. **Evidence** links supporting
+   artifacts by SHA-256. Keep the original files and trusted receipts separately.
+3. Use **Token budget** to plan allowances and log consumption manually.
+   **Model desk** compares imported or pasted reviews from Local Codex, Muse
+   Glimmer and OpenAI. GPU estimates are for planning. The studio does not
+   connect to a model, schedule remote work, scan source, or execute artifacts.
+4. Capture milestones to replay coverage changes. Choose **Save project**
+   to keep full review state. Set a passphrase for an encrypted backup.
+   Browser autosave is optional, unencrypted and limited to one copy per
+   browser profile. Reports and exported notes can contain sensitive data.
+
+The GUI exports file-level evidence receipts. The separate CLI below uses
+its own block-level receipt format. Check each receipt in the tool that
+created it.
+
+Run the launcher and receipt tests with
+`python3 -m unittest -v test_daybreak_studio test_evidence_receipt`.
+The embedded JavaScript tests use Node.js 22+ with no npm dependencies.
+Run `node --test test_daybreak_studio.cjs`.
+
 ## Offline evidence receipts
 
 After export, pair a report with optional existing test results and review notes.

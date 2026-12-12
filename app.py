@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 import nh3
 from openai import OpenAI
+from daybreak_studio import attach_to_daybreak
 from lockfiles import parse_dependency_file
 
 from manifest import build_manifest, infer_project_types, manifest_as_json
@@ -422,6 +423,7 @@ class App(ctk.CTk):
         self._build_manifest_tab(man)
         self._build_review_tab(review)
         self._build_local_tab(local)
+        attach_to_daybreak(self)
 
         bottom = ctk.CTkFrame(self)
         bottom.grid(row=2, column=0, padx=12, pady=(6,12), sticky="ew")
