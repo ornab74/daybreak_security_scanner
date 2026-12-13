@@ -432,6 +432,10 @@ class App(ctk.CTk):
                      "The workspace runs offline in a separate window.", wraplength=540).pack(pady=8)
         ctk.CTkButton(studio, text="Open Review Studio", width=200, height=38,
                       command=self._open_review_studio).pack(pady=18)
+        ctk.CTkButton(studio, text="Open Infinity Loop", width=200, height=38,
+                      command=lambda: self._open_review_studio(infinity=True)).pack(pady=(0, 8))
+        ctk.CTkLabel(studio, text="Resume reading or start a timed review of saved documentation.",
+                     wraplength=540).pack()
 
         bottom = ctk.CTkFrame(self)
         bottom.grid(row=2, column=0, padx=12, pady=(6,12), sticky="ew")
@@ -442,9 +446,12 @@ class App(ctk.CTk):
         self.progress.grid(row=0, column=1, padx=8, pady=8, sticky="ew")
         self.progress.set(0)
 
-    def _open_review_studio(self):
+    def _open_review_studio(self, infinity=False):
         try:
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve().with_name("main.py")), "--studio"])
+            args = [sys.executable, str(Path(__file__).resolve().with_name("main.py")), "--studio"]
+            if infinity:
+                args.append("--infinity")
+            subprocess.Popen(args)
         except OSError as exc:
             messagebox.showerror("Review Studio", str(exc), parent=self)
 

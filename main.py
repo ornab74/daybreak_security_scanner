@@ -597,6 +597,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             for job in plan["jobs"]:
                 check(strings(job, "label") and positive_number(job.get("vram"))
                       and type(job.get("paused")) is bool, "planned job")
+        loop_validate(p)
+        reading_validate(p)
         muse_validate(p)
         return p
 
@@ -703,7 +705,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
     LAYERS = ("Severity", "Coverage", "Evidence", "Usage", "Ownership", "Decisions", "Repetition")
     LAYOUTS = ("Comfortable", "Compact")
     BG, PANEL, DEEP, EDGE, FG, MUTED = "#090f18", "#101a28", "#0c1420", "#263444", "#e5edf8", "#94a8c1"
-    PAGES = ("Atlas", "Budget", "Context", "Capture", "Orchestra", "Muse", "Chronicle", "Reports", "Settings")
+    PAGES = ("Atlas", "Budget", "Context", "Capture", "Orchestra", "Muse", "Infinity Loop", "Chronicle", "Reports", "Settings")
 
 
     def new_project(name, rows, demo=False):
@@ -1846,6 +1848,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.muse_label.pack(anchor="w",pady=(0,10))
             self._muse_caption()
             self._review_cards()
+            self.lens = ReviewLens(self, project, record, commit, notify)
+            self.lens.pack(fill="x", pady=(0, 14))
             self._planner()
 
         def _label(self, parent, text, color=None, size=12, heavy=False, **options):
@@ -2029,6 +2033,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 for flag in self.approvals:
                     flag.set(False)
                 self._refresh()
+                self.lens.refresh()
                 self.commit("Saved documentation reviews")
             return True
 
@@ -2326,6 +2331,190 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                     self._button(pager, "Next", lambda: self._page(1)).pack(side="right")
                 if start:
                     self._button(pager, "Previous", lambda: self._page(-1)).pack(side="right")
+
+
+    # Notebook-inspired comparison of manually saved reviewer prose.
+    def _lens_reviews(record):
+        for i, review in enumerate(record.get("reviews", ())[:3]):
+            vote = review["verdict"]
+            yield i, review["note"][:ModelDesk.MAX_NOTE], vote if vote in ModelDesk.VERDICTS else "Pending"
+
+
+    def _lens_pairs(record):
+        """Keep textual overlap and the reviewers' explicit decisions independent."""
+        cards = []
+        for i, note, vote in _lens_reviews(record):
+            words = re.findall(r"\w+", note.casefold())
+            grams = set(zip(words, words[1:], words[2:]))
+            cards.append((i, grams, vote))
+        for i, left, a in cards:
+            for j, right, b in cards[i+1:]:
+                overlap = percent(len(left & right), len(left | right)) if left and right else None
+                status = "Pending" if "Pending" in (a, b) else ("Same verdict" if a == b else "Verdicts differ")
+                yield i, j, overlap, status
+
+
+    def _lens_excerpts(record):
+        """Keep two distinct passages per column and credit all matching sources."""
+        sources, picks = {}, [[], [], []]
+        for i, note, _ in _lens_reviews(record):
+            parts = re.split(r"(?<=[.!?…])\s+|[\r\n]+", note)
+            for n, part in enumerate((s for s in parts if s.strip()), 1):
+                key = " ".join(part.split())
+                refs = sources.setdefault(key, {})
+                if i not in refs and len(picks[i]) < 2:
+                    picks[i].append(key)
+                refs.setdefault(i, n)
+        seen = set()
+        for rank in range(2):
+            for column in picks:
+                if len(column) > rank and column[rank] not in seen:
+                    key = column[rank]
+                    seen.add(key)
+                    yield key, sources[key]
+
+
+    def _lens_matches(records, query, start, stop):
+        needle = re.compile(re.escape(query), re.IGNORECASE)
+        for index in range(start, min(stop, len(records))):
+            for i, note, _ in _lens_reviews(records[index]):
+                hit = needle.search(note)
+                if hit:
+                    left, right = max(0, hit.start()-40), hit.end()+60
+                    excerpt = ("…" if left else "") + " ".join(note[left:right].split())
+                    yield index, i, excerpt + ("…" if right < len(note) else "")
+
+
+    class ReviewLens(tk.Frame):
+        """Read-only, display-only views over the saved Orchestra columns."""
+
+        def __init__(self, parent, project, record, commit, notify):
+            super().__init__(parent, bg=PANEL, highlightbackground=EDGE, highlightthickness=1,
+                             padx=18, pady=14)
+            self.rows, self.record = project["records"], record
+            self.mode, self.timer = "Compare", None
+            self.query = tk.StringVar(self)
+            bar = strip(self)
+            label(bar, "Saved reviewer notes", 16, FG, True).pack(side="left")
+            self.buttons = {}
+            for name in ("Find in project", "Excerpts", "Compare"):
+                btn = button(bar, name, lambda n=name: self.refresh(n))
+                btn.pack(side="right", padx=(5, 0))
+                self.buttons[name] = btn
+            self.body = strip(self, (10, 0))
+            self.refresh()
+
+        def _cancel(self):
+            if self.timer is not None:
+                self.after_cancel(self.timer)
+                self.timer = None
+
+        def destroy(self):
+            self._cancel()
+            super().destroy()
+
+        def refresh(self, mode=None):
+            self._cancel()
+            self.mode = mode or self.mode
+            for name, btn in self.buttons.items():
+                btn.configure(fg=MINT if self.mode == name else MUTED)
+            clear(self.body)
+            if self.mode == "Find in project":
+                self._search_form()
+                return
+            if not any(text.strip() or vote != "Pending" for _, text, vote in _lens_reviews(self.record)):
+                label(self.body, "Save reviews above to compare wording, decisions and shared excerpts.",
+                      12, MUTED).pack(anchor="w")
+                return
+            if any(len(r["note"]) > ModelDesk.MAX_NOTE for r in self.record.get("reviews", [])):
+                label(self.body, "Only the first 8,000 characters per note are included.", 12, GOLD).pack(anchor="w")
+            if self.mode == "Compare":
+                self._compare()
+            else:
+                self._excerpts()
+
+        def _compare(self):
+            row = strip(self.body)
+            for column, (i, j, score, status) in enumerate(_lens_pairs(self.record)):
+                row.columnconfigure(column, weight=1, uniform="pairs")
+                card = tk.Frame(row, bg=DEEP, padx=12, pady=9)
+                card.grid(row=0, column=column, sticky="nsew", padx=(5 if column else 0, 0))
+                label(card, f"{ModelDesk.PROVIDERS[i]}  /  {ModelDesk.PROVIDERS[j]}",
+                      12, FG, True).pack(anchor="w")
+                meter(card, score or 0, CYAN, 4)
+                info = strip(card)
+                label(info, f"{score}% shared" if score is not None else "Too few words", 12,
+                      CYAN if score is not None else MUTED).pack(side="left")
+                tint = {"Verdicts differ": GOLD, "Pending": MUTED, "Same verdict": MINT}[status]
+                label(info, status, 12, tint, True).pack(side="right")
+            label(self.body, "Overlap measures shared three-word phrases as a share of distinct phrases in both notes. "
+                  "Verdicts come from the saved menus.", 12, MUTED, wraplength=830).pack(anchor="w", pady=(7, 0))
+
+        def _excerpts(self):
+            excerpts = list(_lens_excerpts(self.record))
+            label(self.body, "First two distinct passages per note. Matching text shares a row. Numbers mark passage order."
+                  if excerpts else "No saved text for this record.", 12, MUTED).pack(anchor="w")
+            for text, refs in excerpts:
+                row = strip(self.body, (8, 0))
+                source = "   ·   ".join(f"{ModelDesk.PROVIDERS[i]}  §{n}" for i, n in refs.items())
+                label(row, f"{self.record['id']}   /   {source}", 11, CYAN, True).pack(anchor="w")
+                label(row, short(text, 210), 13, FG, wraplength=820).pack(anchor="w")
+
+        def _search_form(self):
+            row = strip(self.body)
+            field = input_line(row, self.query)
+            field.pack(side="left", fill="x", expand=True)
+            button(row, "Search saved notes", self._start, True).pack(side="right", padx=(9, 0))
+            field.bind("<Return>", self._start)
+            self.caption = label(self.body, "Find literal text in the first 8,000 characters of each saved review. "
+                                "Matches ignore case.", 12, MUTED)
+            self.caption.pack(anchor="w", pady=(8, 0))
+            self.matches = strip(self.body)
+            field.focus_set()
+
+        def _start(self, event=None):
+            self._cancel()
+            clear(self.matches)
+            query = self.query.get().strip()
+            if not 1 <= len(query) <= 96:
+                self.caption.config(text="Enter 1 to 96 characters.")
+                return
+            self.results = []
+            self._batch(query, 0)
+
+        def _batch(self, query, start):
+            # Yield to Tk between batches, even when a project has thousands of reviews.
+            self.timer = None
+            end = min(start+16, len(self.rows))
+            self.results.extend(_lens_matches(self.rows, query, start, end))
+            if len(self.results) <= 8 and end < len(self.rows):
+                self.caption.config(text=f"Searching saved reviews   ·   {end:,} of {len(self.rows):,} records")
+                self.timer = self.after(1, self._batch, query, end)
+                return
+            status = "First 8 matching notes" if len(self.results) > 8 else f"Matching notes  ·  {len(self.results)}"
+            self.caption.config(text=f"{status}    /    “{short(query, 36)}”    /    First 8,000 characters per note")
+            for index, i, text in self.results[:8]:
+                row = strip(self.matches, (5, 0))
+                name = f"{self.rows[index]['id']}   ·   {ModelDesk.PROVIDERS[i]}"
+                button(row, name, lambda n=index: self.winfo_toplevel().show("Orchestra", n),
+                       width=24, anchor="w").pack(side="left")
+                label(row, text, 12, FG, wraplength=540).pack(side="left", padx=12)
+
+
+    def lens_self_test(check):
+        r = dict(id="DB-0001", reviews=[
+            dict(note="Confirm the release date. Agreed.", verdict="Clear"),
+            dict(note="Confirm   the release date. Agreed.", verdict="Revise"),
+            dict(note="[Ready]?", verdict="Pending")])
+        a, b, c = _lens_pairs(r)
+        check(a == (0, 1, 100, "Verdicts differ") and b[2:] == c[2:] == (None, "Pending"),
+              "word overlap independent of saved verdicts")
+        snippets = dict(_lens_excerpts(r))
+        check(snippets["Confirm the release date."] == {0: 1, 1: 1} and len(snippets) == 3,
+              "shared reviewer excerpts retain source order")
+        rows = [dict(detail="[ready]"), r]
+        check(list(_lens_matches(rows, "[ready]", 0, 16)) == [(1, 2, "[Ready]?")],
+              "literal search restricted to saved reviews")
 
 
     # --- Offline documentation budgets and recorded usage --------------------------
@@ -4023,6 +4212,878 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         check(thaw(freeze(project,"Receipt check"))["muse"]==state,"Muse milestone restore")
 
 
+    def book_entries(project):
+        """Recheck the same approval conditions used by the Reports panel."""
+        approved = {r["id"] for r in project["records"]
+                    if r.get("approved") is True and r["status"] in CLOSED
+                    and r["notes"].strip() and not disagreements(r)}
+        return [e for e in reviewed_pack(project)["entries"] if e["id"] in approved]
+
+
+    def review_book(project):
+        """Write a deterministic Markdown book from approved documentation only."""
+        entries = book_entries(project)
+        if not entries:
+            raise ValueError("Approve at least one closed record with a decision and no conflicts.")
+        receipts = {}
+        for item in entries:
+            for digest in dict.fromkeys(item["references"]):
+                receipts.setdefault(digest, []).append(item["id"])
+        numbers = {digest: n for n, digest in enumerate(receipts, 1)}
+        resolved = sum(e["status"] == "Resolved" for e in entries)
+        chapters = [entries[i:i+20] for i in range(0, len(entries), 20)]
+        title = "# Approved review book" + (" · Sample" if project.get("demo") else "")
+        parts = [title, f'Approved decisions **{len(entries):,}** · {resolved:,} resolved · '
+                 f'{len(entries)-resolved:,} accepted · Distinct receipts **{len(receipts):,}**', "## Contents"]
+        links = [f'- [Chapter {i}](#chapter-{i}) · {rows[0]["id"]} through {rows[-1]["id"]}'
+                 for i, rows in enumerate(chapters, 1)]
+        parts.append("\n".join(links + ["- [Receipt index](#receipt-index)"]))
+
+        def record_link(key):
+            return f"[{key}](#{key.lower()})"
+
+        def literal(text):
+            # Indent every line, including Markdown fences, links and embedded HTML.
+            if not text.strip():
+                return "_No summary recorded._"
+            return "\n".join("    " + line if line else "" for line in text.splitlines())
+
+        for i, rows in enumerate(chapters, 1):
+            parts.extend([f"## Chapter {i}", " · ".join(record_link(e["id"]) for e in rows)])
+            for e in rows:
+                refs = [f"[Receipt {numbers[h]}](#receipt-{numbers[h]})"
+                        for h in dict.fromkeys(e["references"])]
+                parts.extend(["### " + e["id"], "**" + e["status"] + "**",
+                              "#### Summary", literal(e["summary"]), "#### Decision", literal(e["decision"]),
+                              " · ".join(refs) or "_No receipt linked._"])
+            parts.append("[Back to contents](#contents)")
+        parts.append("## Receipt index")
+        if not receipts:
+            parts.append("No file receipts were linked to these decisions.")
+        for digest, records in receipts.items():
+            parts.extend([f"### Receipt {numbers[digest]}", f"SHA-256 `{digest}`",
+                          " · ".join(map(record_link, records))])
+        parts.append("[Back to contents](#contents)")
+        return ("\n\n".join(parts) + "\n").encode("utf-8")
+
+
+    def book_self_test(check):
+        p = sample_project()
+        try:
+            review_book(p)
+        except ValueError:
+            check(True, "empty review book rejected")
+        else:
+            check(False, "empty review book rejected")
+        p["glossary"] = {"draft": "private"}
+        digest = "a"*64
+        for r in p["records"][:24]:
+            r.update(status="Resolved", notes="Approved decision", owner="private", detail="private",
+                     summary="Line one\r# Heading\n<em>text</em>", reviews=[],
+                     claims=[dict(hash=digest, note="private")]*2, approved=True)
+            r["approvalDigest"] = approval_digest(r)
+        p["records"][21]["notes"] = "private"
+        p["records"][22]["reportedStatus"] = "Open"
+        p["records"][23]["approved"] = False
+        book = review_book(p).decode("utf-8")
+        check("private" not in book and "src/" not in book and book.count("### DB-") == 21
+              and "DB-0022" not in book, "book excludes unapproved, stale and disputed decisions")
+        check("    # Heading\n    <em>text</em>" in book and "[Chapter 2](#chapter-2)" in book
+              and book.count(digest) == 1 and book.count("[Receipt 1]") == 21
+              and book.count("[DB-0021](#db-0021)") == 2, "literal book text, chapters and shared receipts")
+
+
+    # Infinity Loop tracks documentation changes in the open Studio project.
+    # No credentials, provider, source paths, subprocesses or report refreshes.
+    import time as _loop_time
+
+    LOOP_PRESETS = {
+        "One pass": (1, 15, 30, 0),
+        "Focus · 45m": (0, 45, 15, 0),
+        "Shift · 8h": (0, 480, 60, 0),
+        "Day · 24h": (0, 1440, 120, 0),
+        "Infinity · 7d": (0, 10080, 300, 0),
+    }
+    LOOP_LANES = ("Basics", "Evidence", "Reviews", "Handoff")
+    LOOP_TINTS = (CYAN, GOLD, PURPLE, MINT)
+    LOOP_HINTS = ("Add owner", "Write summary", "Link evidence", "Add test receipt",
+                  "Await two verdicts", "Reconcile labels", "Record decision", "Review approval")
+    LOOP_DESTINATIONS = ("Context", "Capture", "Orchestra", "Reports")
+
+
+    def loop_plan(checks, minutes, seconds, quiet):
+        values = (checks, minutes, seconds, quiet)
+        if any(type(x) is not int for x in values):
+            raise ValueError("Use whole numbers for the session settings.")
+        if not (0 <= checks <= 100000 and 1 <= minutes <= 10080):
+            raise ValueError("Choose 1–10,080 minutes and 0–100,000 checks. Zero checks uses the timer alone.")
+        if not (5 <= seconds <= 3600 and 0 <= quiet <= 10000):
+            raise ValueError("Choose a 5–3,600 second interval and 0–10,000 quiet checks.")
+        return list(values)
+
+
+    def loop_identity(project):
+        # Stable across later decisions, edits, project renames and revision comparisons.
+        fields = [project["created"], project["sourceHash"],
+                  [[r["id"], r["path"], r["sourceId"]] for r in project["records"]]]
+        return hashlib.sha256(_data_bytes(fields)).hexdigest()
+
+
+    def loop_row(record):
+        """A fingerprint of saved documentation plus eight explicit checklist gaps."""
+        digest = approval_digest(record)
+        valid = record.get("approved") is True and record.get("approvalDigest") == digest
+        votes = sum(v["verdict"] in ("Clear", "Revise", "Incomplete") for v in record.get("reviews", ()))
+        decision = record["status"] in CLOSED and bool(record["notes"].strip())
+        conflicts = bool(disagreements(record))
+        flags = (not record["owner"].strip(), not record["summary"].strip(),
+                 not record["claims"], not any(c["hash"] and c["kind"]=="Test result" for c in record["claims"]),
+                 votes < 2, conflicts, not decision, decision and not conflicts and not valid)
+        mask = sum(1 << i for i, missing in enumerate(flags) if missing)
+        data = [digest, valid, record.get("reportedStatus"), record["annotations"]]
+        return hashlib.sha256(_data_bytes(data)).hexdigest(), mask
+
+
+    def loop_gaps(mask):
+        return [name for i, name in enumerate(LOOP_HINTS) if mask & (1 << i)]
+
+
+    def loop_counts(masks):
+        return [sum(bool(m & (3 << (i*2))) for m in masks) for i in range(4)]
+
+
+    def loop_checkpoint(project, plan, rows):
+        """Commit whole passes only. A quiet check never displaces a useful change."""
+        old = project.get("infinity")
+        marks = [pair[0] for pair in rows]
+        masks = [pair[1] for pair in rows]
+        if len(marks) != len(project["records"]):
+            raise ValueError("Incomplete review pass.")
+        topic = loop_identity(project)
+        if old and old["topic"] != topic:
+            raise ValueError("The record set changed. Start a fresh review history.")
+        history = old["history"][:] if old else []
+        if old and old["marks"] == marks and old["masks"] == masks:
+            if old["plan"] == plan:
+                return old
+            result = dict(old, plan=list(plan))
+        else:
+            before = {}
+            if old:
+                before = {str(i):old["masks"][i] for i, tag in enumerate(marks)
+                          if old["marks"][i] != tag or old["masks"][i] != masks[i]}
+            opened = sum((masks[int(i)] & ~mask).bit_count() for i, mask in before.items())
+            cleared = sum((mask & ~masks[int(i)]).bit_count() for i, mask in before.items())
+            number = history[-1]["n"]+1 if history else 1
+            history.append(dict(n=number, at=stamp(), lanes=loop_counts(masks),
+                                pending=sum(bool(m) for m in masks), edited=len(before),
+                                opened=opened, cleared=cleared))
+            result = dict(version=1, topic=topic, plan=list(plan), marks=marks,
+                          masks=masks, before=before, history=history[-128:])
+        result["digest"] = _data_snapshot_digest(result)
+        return result
+
+
+    def loop_validate(project):
+        if "infinity" not in project:
+            return
+        s = project["infinity"]
+        n = len(project["records"])
+        def require(condition):
+            if not condition:
+                raise ValueError("Invalid Infinity Loop checkpoint. Open a trusted backup.")
+        def integer(x, lo, hi):
+            return type(x) is int and lo <= x <= hi
+        require(isinstance(s, dict) and set(s) == {
+            "version", "topic", "plan", "marks", "masks", "before", "history", "digest"})
+        require(integer(s["version"], 1, 1) and s["topic"] == loop_identity(project))
+        require(isinstance(s["plan"], list) and len(s["plan"]) == 4)
+        loop_plan(*s["plan"])
+        require(all(isinstance(s[k], list) and len(s[k]) == n for k in ("marks","masks")))
+        require(all(isinstance(x, str) and re.fullmatch("[a-f0-9]{64}", x) for x in s["marks"]))
+        require(all(integer(x, 0, 255) for x in s["masks"]))
+        require(isinstance(s["before"], dict) and len(s["before"]) <= n)
+        require(all(isinstance(i, str) and re.fullmatch("0|[1-9][0-9]{0,3}", i)
+                    and int(i) < n and integer(x, 0, 255) for i, x in s["before"].items()))
+        require(isinstance(s["history"],list) and 1 <= len(s["history"]) <= 128)
+        prev = None
+        for sample in s["history"]:
+            require(isinstance(sample,dict) and set(sample)=={
+                "n","at","lanes","pending","edited","opened","cleared"})
+            require(integer(sample["n"], 1, 2**53) and (prev is None or sample["n"]==prev+1))
+            prev = sample["n"]
+            require(isinstance(sample["at"], str) and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", sample["at"]))
+            require(isinstance(sample["lanes"],list) and len(sample["lanes"]) == 4 and
+                    all(integer(x,0,n) for x in sample["lanes"]))
+            require(all(integer(sample[k],0,n) for k in ("pending","edited")))
+            require(all(integer(sample[k],0,8*n) for k in ("opened","cleared")))
+        last = s["history"][-1]
+        require(last["lanes"] == loop_counts(s["masks"]) and last["edited"] == len(s["before"]))
+        require(last["pending"] == sum(bool(x) for x in s["masks"]))
+        require(s["digest"] == _data_snapshot_digest(s))
+
+
+    def loop_public(project):
+        """Count-only output suitable for progress charts, including baseline and time."""
+        if "infinity" not in project:
+            raise ValueError("Complete a review pass first.")
+        loop_validate(project)
+        s = project["infinity"]
+        return dict(format="daybreak.review.trend.v1", sample=project["demo"],
+                    records=len(s["masks"]), columns=list(LOOP_LANES), checkpoints=s["history"],
+                    description="Records with open documentation prompts. Groups can overlap.")
+
+
+    def loop_hms(seconds):
+        seconds = max(0, int(math.ceil(seconds)))
+        hours, remainder = divmod(seconds, 3600)
+        return f"{hours:02d}:{remainder//60:02d}:{remainder%60:02d}"
+
+
+    class ReviewSession:
+        """Single Studio-owned timer. No task continues after its project is closed."""
+
+        def __init__(self, app, clock=_loop_time.monotonic):
+            self.app, self.clock = app, clock
+            self.plan = app.p.get("infinity", {}).get("plan", list(LOOP_PRESETS["Focus · 45m"]))
+            self.state = "Ready"
+            self.reason = "Saved history" if "infinity" in app.p else "No baseline yet"
+            self.job = self.rows = self.last_version = None
+            self.version = self.count = self.quiet = 0
+            self.remaining = self.plan[1]*60
+            self.deadline = self.due = 0
+            self.filter = "Open prompts" if "infinity" in app.p else "Unread"
+            self.focus = None
+
+        def cancel(self):
+            if self.job is not None:
+                self.app.after_cancel(self.job)
+            self.job = self.rows = None
+
+        def refresh(self, data=False):
+            if self.app.session is not self:
+                return
+            self.app.loop_indicator()
+            if isinstance(self.app.desk, LoopDesk):
+                self.app.desk.render(data)
+
+        def start(self, plan):
+            if self.state in ("Running","Paused"):
+                raise ValueError("End this session before changing its settings.")
+            self.plan = loop_plan(*plan)
+            self.remaining = self.plan[1]*60
+            self.count = self.quiet = 0
+            self.last_version = None
+            self._run()
+
+        def _run(self):
+            self.cancel()
+            self.state, self.reason = "Running", ""
+            self.due = self.clock()
+            self.deadline = self.due + self.remaining
+            self._schedule(1)
+            self.refresh()
+
+        def pause(self, reason="Paused by you"):
+            if self.state != "Running":
+                return
+            self.remaining = max(0, self.deadline-self.clock())
+            self.cancel()
+            self.state, self.reason = "Paused", reason
+            self.refresh()
+
+        def resume(self):
+            if self.state == "Paused":
+                self._run()
+
+        def end(self, reason="Session ended"):
+            self.cancel()
+            self.state, self.reason = "Ended", reason
+            self.refresh()
+            self.app.notify("Infinity Loop   ·   " + reason)
+
+        def now(self):
+            if self.state == "Running" and self.rows is None:
+                self.cancel()
+                self.due = self.clock()
+                self._schedule(1)
+
+        def _schedule(self, delay):
+            self.job = self.app.after(delay, self._pulse)
+
+        def _pulse(self):
+            self.job = None
+            if self.app.session is not self or self.state != "Running":
+                return
+            try:
+                self._step()
+            except (ValueError, OSError, RuntimeError) as exc:
+                self.pause("Refresh interrupted")
+                self.app.notify("Infinity Loop paused   ·   "+str(exc))
+
+        def _step(self):
+            now = self.clock()
+            if now >= self.deadline:
+                return self.end("Time limit reached")
+            if self.plan[0] and self.count >= self.plan[0]:
+                return self.end("Check limit reached")
+            if self.plan[3] and self.quiet >= self.plan[3]:
+                return self.end("Quiet limit reached")
+            if now < self.due:
+                self.refresh()
+                self._schedule(max(1, min(1000, math.ceil(1000*(min(self.deadline,self.due)-now)))))
+                return
+            if self.version == self.last_version:
+                return self._finish(None)
+            if self.rows is None or self.version != self.pass_version:
+                self.rows = []
+                self.pass_version = self.version
+            records = self.app.p["records"]
+            # Yield between small batches and discard any partial pass on an intervening edit.
+            while len(self.rows) < len(records):
+                self.rows.append(loop_row(records[len(self.rows)]))
+                if len(self.rows) % 96 == 0 or self.clock()-now >= .012:
+                    break
+            if self.clock() >= self.deadline:
+                return self.end("Time limit reached")
+            if len(self.rows) < len(records):
+                self.refresh()
+                self._schedule(5)
+                return
+            data = loop_checkpoint(self.app.p, self.plan, self.rows)
+            self.rows = None
+            self.last_version = self.pass_version
+            self._finish(data)
+
+        def _finish(self, data):
+            previous = self.app.p.get("infinity")
+            written = data is not None and data is not previous
+            changed = written and (not previous or data["history"][-1]["n"] != previous["history"][-1]["n"])
+            self.count += 1
+            self.quiet = 0 if changed else self.quiet + 1
+            if written:
+                if not previous and self.filter == "Unread":
+                    self.filter = "Open prompts"
+                self.app.p["infinity"] = data
+                self.app.dirty = True
+                self.app.set_title()
+                if not self.app.write_updates():
+                    self.pause("Automatic output failed")
+                    self.refresh(True)
+                    return
+            if self.app.session is not self or self.state != "Running":
+                return
+            self.due = self.clock() + self.plan[2]
+            self.refresh(written)
+            if self.plan[0] and self.count >= self.plan[0]:
+                return self.end("Check limit reached")
+            if self.plan[3] and self.quiet >= self.plan[3]:
+                return self.end("Quiet limit reached")
+            if self.clock() >= self.deadline:
+                return self.end("Time limit reached")
+            self._schedule(1000)
+
+
+    def reading_validate(project):
+        if "reading" not in project:
+            return
+        state = project["reading"]
+        ids = {r["id"] for r in project["records"]}
+        if not (isinstance(state, dict) and set(state)=={"cursor","section","seen"}
+                and type(state["section"]) is int and 0 <= state["section"] < 2**53
+                and isinstance(state["cursor"],str) and state["cursor"] in ids
+                and isinstance(state["seen"],dict) and state["seen"].keys() <= ids
+                and all(isinstance(v,str) and re.fullmatch("[a-f0-9]{64}", v) for v in state["seen"].values())):
+            raise ValueError("Invalid reading position in this project.")
+
+
+    def reading_stamp(record):
+        fingerprint = loop_row(record)[0]
+        return hashlib.sha256(_data_bytes([record["title"],record["detail"],fingerprint])).hexdigest()
+
+
+    def reading_current(project):
+        seen = project.get("reading",{}).get("seen",{})
+        return {r["id"] for r in project["records"] if r["id"] in seen and seen[r["id"]] == reading_stamp(r)}
+
+
+    def reading_next(records, seen, start):
+        for position in range(start, start+len(records)):
+            i = position % len(records)
+            if records[i]["id"] not in seen:
+                return i
+        return None
+
+
+    def reading_self_test(check, rejected):
+        project = sample_project()
+        r = project["records"][0]
+        project["reading"] = dict(seen={r["id"]:reading_stamp(r)}, cursor=r["id"], section=0)
+        seen = reading_current(decode_project(encode_project(project)))
+        check(seen == {r["id"]} and reading_next(project["records"],seen,42)==1, "manual reading position and wrap")
+        r["currentChunk"]=1
+        check(reading_current(project)==seen, "navigation preserves read status")
+        r["notes"]+="Follow up"
+        check(not reading_current(project) and reading_next(project["records"],set(),42)==0, "changed decision reopens reading")
+        project["reading"]["cursor"]="DB-9999"
+        check(rejected(lambda:validate_project(project)), "unknown reading position")
+
+
+    def loop_self_test(check, rejected):
+        """Exercise the documentation loop without Tk, disk I/O or real-time delays."""
+        plan = loop_plan(0, 10080, 300, 0)
+        check(loop_hms(604800) == "168:00:00" and all(rejected(lambda: loop_plan(*args)) for args in
+              ((True,1,5,0), (0,0,5,0), (0,10081,5,0), (1,1,4,0), (0,1,5,-1))), "session limits")
+        row = parse_report("Private details", "private.txt")[0]
+        p = new_project("Private project", [row])
+        r = p["records"][0]
+        def capture():
+            p["infinity"] = loop_checkpoint(p, plan, [loop_row(r)])
+            return p["infinity"]
+        first = capture()
+        check(capture() is first and rejected(lambda: loop_checkpoint(p, plan, [])),
+              "unchanged and partial passes preserve the baseline")
+        r.update(owner="Private owner", summary="Private summary",
+                 reviews=[dict(note="Private note",verdict=v) for v in ("Clear","Revise","Pending")])
+        state = capture()
+        sample = state["history"][-1]
+        check(state["before"] == {"0":first["masks"][0]} and sample["lanes"] == [0,1,1,1]
+              and (sample["edited"],sample["opened"],sample["cleared"]) == (1,1,3),
+              "documentation changes distinguish records from individual prompts")
+        public = _data_bytes(loop_public(p)).lower()
+        check(all(value not in public for value in (b"private", b"db-0001", b"marks", b"topic",
+              state["marks"][0].encode())), "progress export excludes review text and fingerprints")
+        check(decode_project(encode_project(p))["infinity"] == state and
+              thaw(freeze(p,"Progress"))["infinity"] == state, "loop project and milestone round trip")
+        altered = copy.deepcopy(p)
+        altered["infinity"]["history"][0]["opened"] += 1
+        check(rejected(lambda: loop_validate(altered)) and
+              rejected(lambda: loop_validate(dict(p,sourceHash="f"*64))), "checkpoint integrity and project binding")
+        for n in range(130):
+            r["summary"] = str(n)
+            capture()
+        loop_validate(p)
+        history = p["infinity"]["history"]
+        check([s["n"] for s in history] == list(range(5,133)), "bounded review history with stable numbering")
+
+        class ClockApp:
+            # Execute exactly the callback registered by the session at a simulated instant.
+            desk = job = None
+            time = writes = 0
+            writable = True
+            def __init__(self, count=1):
+                self.p = new_project("Synthetic", [row]*count)
+                self.session = ReviewSession(self, lambda: self.time)
+
+            def after(self, delay, callback):
+                if self.job is not None:
+                    raise RuntimeError("Duplicate loop timer")
+                self.job = callback
+                return callback
+
+            def after_cancel(self, job):
+                if self.job is job:
+                    self.job = None
+
+            def advance(self, seconds=0):
+                self.time += seconds
+                callback, self.job = self.job, None
+                callback()
+
+            def write_updates(self):
+                self.writes += 1
+                return self.writable
+
+            def notify(self, *args):
+                pass
+
+            set_title = loop_indicator = notify
+
+        app = ClockApp()
+        s = app.session
+        s.start(plan)
+        app.advance()
+        app.advance(604799)
+        s.pause()
+        check(app.job is None and s.remaining == 1 and s.count == 2 and app.writes == 1,
+              "long idle intervals preserve the last change and pause cancels timers")
+        app.time += 7200
+        s.resume()
+        app.advance(1)
+        check(app.job is None and s.state == "Ended" and s.count == 2, "seven-day timer excludes paused time")
+        app = ClockApp()
+        app.session.start([0,1,5,2])
+        for elapsed in (0,5,5):
+            app.advance(elapsed)
+        check(app.job is None and app.session.count == 3 and app.writes == 1, "quiet limit skips duplicate saves")
+        app = ClockApp(193)
+        s = app.session
+        s.start([1,1,5,0])
+        app.advance()
+        app.p["records"][0]["owner"] = "Updated during pass"
+        s.version += 1
+        app.advance()
+        check("infinity" not in app.p and app.writes == 0, "partial passes stay unpublished")
+        app.advance()
+        app.advance()
+        check(s.state == "Ended" and app.job is None and app.writes == 1 and
+              not app.p["infinity"]["masks"][0] & 1, "edits restart a batch and the pass limit stops it")
+        app = ClockApp()
+        app.writable = False
+        app.session.start(plan)
+        app.advance()
+        check(app.job is None and app.session.state == "Paused" and app.dirty, "output failure preserves work")
+        app = ClockApp()
+        app.writable = False
+        app.session.start([1,1,5,0])
+        app.advance()
+        app.session.resume()
+        app.advance()
+        check(app.job is None and app.session.state=="Ended" and app.session.count==1,
+              "resuming after failed output respects the check limit")
+
+
+    class LoopDesk(tk.Frame):
+        """Long review sessions over the current project's saved documentation."""
+        READING = ("Unread", "Changed since read", "Read")
+        FILTERS = (*READING, "Open prompts", "Last changes", "Cleared", "New prompts", *LOOP_LANES, "All records")
+        PAGE = 50
+
+        def __init__(self, parent, app):
+            super().__init__(parent, bg=BG)
+            self.app, self.session = app, app.session
+            self.page = 0
+            self.entries, self.presets, self.cards = [], [], []
+            self.indices = []
+            self.app.reading_panel(self)
+            self.build_session()
+            self.build_history()
+            self.build_queue()
+            for field in self.fields:
+                field.trace_add("write", lambda *_: self.render())
+            self.render(True)
+
+        def build_session(self):
+            box = panel(self, 16)
+            box.pack(fill="x", pady=(0, 12))
+            row = strip(box)
+            emblem = tk.Canvas(row, width=74, height=40, bg=PANEL, highlightthickness=0)
+            emblem.pack(side="left", padx=(0, 14))
+            points = [(37+32*math.sin(t/20*math.pi),20+14*math.sin(t/10*math.pi)) for t in range(41)]
+            for i,(a,b) in enumerate(zip(points,points[1:])):
+                emblem.create_line(*a,*b,width=4,capstyle="round",fill=blend(MINT,PURPLE,i/40))
+            self.state = label(row, "", 17, FG, True, width=10)
+            self.state.pack(side="left")
+            self.timer = label(row, "", 20, MINT, True, width=11)
+            self.timer.pack(side="left")
+            self.controls = {}
+            for k, name, command in (("end","End",self.session.end),("now","Check now",self.session.now),
+                                     ("pause","Pause",self.pause),("start","Start",self.start)):
+                b = button(row, name, command, k=="start")
+                b.pack(side="right", padx=(6, 0))
+                self.controls[k] = b
+            self.status = label(box, "", 12, MUTED)
+            self.status.pack(anchor="w", pady=(3, 0))
+            self.bar = tk.Canvas(box, height=6, width=16, bg=EDGE, highlightthickness=0)
+            self.bar.pack(fill="x", pady=(9, 13))
+            self.bar.bind("<Configure>", lambda event: self.draw_progress())
+            row = strip(box)
+            label(row, "SESSION", 11, MUTED, True).pack(side="left", padx=(0, 12))
+            for title, values in LOOP_PRESETS.items():
+                b = button(row, title, lambda v=values:self.choose(v))
+                b.pack(side="left", padx=(0, 6))
+                self.presets.append(b)
+            self.fields = [tk.StringVar(self, value=str(n)) for n in self.session.plan]
+            row = strip(box, (12, 0))
+            for n,(var,name) in enumerate(zip(self.fields, ("Checks  ·  0 for timer only", "Minutes  ·  up to 10,080",
+                                                              "Interval  ·  seconds", "Stop after quiet checks  ·  0 off"))):
+                row.columnconfigure(n,weight=1,uniform="bounds")
+                cell = tk.Frame(row,bg=PANEL)
+                cell.grid(row=0,column=n,sticky="ew",padx=(0,9 if n<3 else 0))
+                label(cell,name,11,MUTED,True).pack(anchor="w",pady=(0,5))
+                entry = input_line(cell,var)
+                entry.configure(width=9,disabledbackground=DEEP,disabledforeground=CYAN)
+                entry.pack(fill="x")
+                self.entries.append(entry)
+            row = strip(box,(11,0))
+            button(row,"Autosave options",lambda: self.app.show("Settings")).pack(side="right")
+            self.storage = label(row,"",12,MUTED,wraplength=720)
+            self.storage.pack(side="left")
+
+        def choose(self, values):
+            for v,x in zip(self.fields, values):
+                v.set(str(x))
+
+        def start(self):
+            try:
+                if any(not re.fullmatch("[0-9]{1,6}", v.get().strip()) for v in self.fields):
+                    raise ValueError("Enter whole numbers in all four fields.")
+                self.session.start([int(v.get()) for v in self.fields])
+            except ValueError as exc:
+                messagebox.showerror("Session limits",str(exc),parent=self)
+
+        def pause(self):
+            if self.session.state == "Paused":
+                self.session.resume()
+            else:
+                self.session.pause()
+
+        def draw_progress(self):
+            s = self.session
+            left = s.deadline-s.clock() if s.state=="Running" else s.remaining
+            value = max(1-left/(s.plan[1]*60), s.count/s.plan[0] if s.plan[0] else 0)
+            if s.rows is not None:
+                value = len(s.rows)/len(self.app.p["records"])
+            if s.state not in ("Running","Paused"):
+                value = 1 if s.state=="Ended" else 0
+            self.bar.delete("all")
+            self.bar.create_rectangle(0,0,self.bar.winfo_width()*max(0,min(1,value)),6,
+                                      fill=CYAN if s.rows is not None else MINT,outline="")
+
+        def render(self, data=False):
+            s, app = self.session, self.app
+            on, paused = s.state=="Running", s.state=="Paused"
+            active = on or paused
+            checked = "infinity" in app.p
+            now = s.clock()
+            left = s.deadline-now if on else s.remaining
+            if not active:
+                left = int(self.fields[1].get())*60 if re.fullmatch("[0-9]{1,5}",self.fields[1].get()) else 0
+            self.state.config(text=s.state,fg=MINT if on else GOLD if paused else FG)
+            self.timer.config(text=loop_hms(left),fg=MINT if on else MUTED)
+            detail = s.reason
+            if on:
+                if s.rows is not None:
+                    detail = f"Updating   ·   {len(s.rows):,} / {len(app.p['records']):,} records"
+                else:
+                    detail = f"Next check in {loop_hms(s.due-now)}"
+                    if s.last_version != s.version:
+                        detail += "   ·   Refresh pending"
+            if not active and checked:
+                detail += "   ·   Start again to update the last checkpoint"
+            self.status.config(text=f"{s.count:,} checks   /   {s.quiet:,} quiet   /   {detail}")
+            self.draw_progress()
+            self.controls["start"].config(state="disabled" if active else "normal",
+                                          text="Continue history" if checked else "Start session")
+            self.controls["pause"].config(state="normal" if active else "disabled", text="Resume" if paused else "Pause")
+            self.controls["now"].config(state="normal" if on and s.rows is None else "disabled")
+            self.controls["end"].config(state="normal" if active else "disabled")
+            for w in self.entries + self.presets:
+                w.config(state="disabled" if active else "normal")
+            mode = ("Encrypted autosave" if app.autosave_password else "Plaintext autosave") if app.autosave_path else "Manual save"
+            self.storage.config(text=mode+"   ·   Only the open review is checked. Use Save to keep history across sessions."
+                                if not app.autosave_path else mode+"   ·   Updates on saved edits and changed checkpoints.")
+            if data:
+                self.draw_history()
+                self.fill()
+
+        def build_history(self):
+            bar = strip(self,(3,9))
+            label(bar,"Documentation prompts",16,FG,True).pack(side="left")
+            button(bar,"Export trend",self.export).pack(side="right")
+            self.tally = label(bar,"",12,MUTED)
+            self.tally.pack(side="right",padx=10)
+            row = strip(self)
+            for i,(name,tint) in enumerate(zip(LOOP_LANES,LOOP_TINTS)):
+                row.columnconfigure(i,weight=1,uniform="lanes")
+                card = panel(row,12)
+                card.grid(row=0,column=i,sticky="nsew",padx=(0,8 if i<3 else 0))
+                heading = strip(card)
+                label(heading,name,13,tint,True).pack(side="left")
+                count = label(heading,"—",16,FG,True)
+                count.pack(side="right")
+                chart = tk.Canvas(card,width=80,height=38,bg=PANEL,highlightthickness=0,cursor="hand2")
+                chart.pack(fill="x",pady=(4,3))
+                chart.bind("<Configure>",lambda e,index=i:self.spark(index))
+                chart.bind("<Button-1>",lambda e,f=name:self.select_filter(f))
+                for k in LOOP_HINTS[2*i:2*i+2]:
+                    label(card,k,11,MUTED).pack(anchor="w")
+                self.cards.append((count,chart))
+            self.descr = label(self,"",12,MUTED,wraplength=885)
+            self.descr.pack(anchor="w",pady=(10,13))
+
+        def spark(self, i):
+            chart = self.cards[i][1]
+            chart.delete("all")
+            width = max(12, chart.winfo_width())
+            chart.create_line(0,34,width,34,fill=EDGE)
+            data = self.app.p.get("infinity")
+            if not data:
+                return
+            series = [s["lanes"][i] for s in data["history"][-40:]]
+            tint = LOOP_TINTS[i]
+            points = [(4+(width-8)*j/max(1,len(series)-1),34-29*v/len(data["masks"])) for j,v in enumerate(series)]
+            if len(points)>1:
+                path = [z for point in points for z in point]
+                chart.create_polygon(4,34,*path,width-4,34,fill=blend(PANEL,tint,.13),outline="")
+                chart.create_line(*path,fill=tint,width=2)
+            x,y = points[-1]
+            chart.create_oval(x-3,y-3,x+3,y+3,fill=tint,outline="")
+
+        def draw_history(self):
+            data = self.app.p.get("infinity")
+            last = data["history"][-1] if data else None
+            for i,(count,chart) in enumerate(self.cards):
+                count.config(text=f"{last['lanes'][i]:,}" if last else "—")
+                self.spark(i)
+            if last:
+                total = len(data["masks"])
+                self.tally.config(text=f"{last['pending']:,} of {total:,} records with prompts")
+                delta = ("Baseline" if last["n"]==1 else
+                         f"{last['edited']:,} edited    /    {last['cleared']:,} prompts cleared    /    {last['opened']:,} added")
+                self.descr.config(text=f"Checkpoint {last['n']:,}    ·    {last['at'][:19].replace('T',' ')} UTC    ·    {delta}\n"
+                                  "Click a chart to filter. Counts can overlap. Charts show up to 40 changed checkpoints.")
+            else:
+                self.tally.config(text="Ready for your first pass")
+                self.descr.config(text="Start a session to count missing documentation and disagreements. Continue working in "
+                                  "any view. Checks use saved changes only. Nothing is approved or edited for you.")
+
+        def build_queue(self):
+            box = panel(self)
+            box.pack(fill="x")
+            row = strip(box)
+            label(row,"Review queue",15,FG,True).pack(side="left",padx=(0,13))
+            self.filter_var = tk.StringVar(self,value=self.session.filter)
+            box_filter = ttk.Combobox(row,values=self.FILTERS,textvariable=self.filter_var,state="readonly",width=16)
+            box_filter.pack(side="left")
+            box_filter.bind("<<ComboboxSelected>>",lambda e:self.select_filter(self.filter_var.get()))
+            self.next_btn = button(row,"Next ›",lambda:self.turn(1))
+            self.next_btn.pack(side="right")
+            self.prev_btn = button(row,"‹ Back",lambda:self.turn(-1))
+            self.prev_btn.pack(side="right",padx=6)
+            self.position = label(row,"",12,MUTED)
+            self.position.pack(side="right",padx=6)
+            scroll = strip(box,(10,8))
+            cols = ("Record","File label","Change","Open prompts")
+            self.table = ttk.Treeview(scroll,columns=cols,show="headings",height=6,selectmode="browse")
+            for key,width in zip(cols,(88,176,110,375)):
+                self.table.heading(key,text=key,anchor="w")
+                self.table.column(key,width=width,stretch=key=="Open prompts",anchor="w")
+            sy = ttk.Scrollbar(scroll,orient="vertical",command=self.table.yview)
+            self.table.configure(yscrollcommand=sy.set)
+            sy.pack(side="right",fill="y")
+            self.table.pack(fill="x",expand=True)
+            self.table.bind("<<TreeviewSelect>>",lambda e:self.detail())
+            self.table.bind("<Double-Button-1>",lambda e:self.open_record())
+            self.table.bind("<Return>",lambda e:self.open_record())
+            self.note = label(box,"",12,CYAN,wraplength=830)
+            self.note.pack(anchor="w")
+            row = strip(box,(10,0))
+            for name in LOOP_DESTINATIONS:
+                button(row,name,lambda view=name:self.open_record(view)).pack(side="left",padx=(0,6))
+            self.open_btn = button(row,"Open next prompt",self.open_record,True)
+            self.open_btn.pack(side="right")
+
+        def select_filter(self, name):
+            self.session.filter = name
+            self.filter_var.set(name)
+            self.session.focus = None
+            self.page = 0
+            self.fill()
+
+        def turn(self, delta):
+            self.page = max(0,self.page+delta)
+            self.session.focus = None
+            self.fill()
+
+        def fill(self):
+            data = self.app.p.get("infinity")
+            name = self.session.filter
+            self.filter_var.set(name)
+            self.indices = []
+            seen = self.app.p.get("reading",{}).get("seen",{})
+            records = self.app.p["records"]
+            reading = name in self.READING or (name == "All records" and not data)
+            if reading:
+                for i,r in enumerate(records):
+                    done = r["id"] in self.app.read_ids
+                    if (name=="All records" or (name=="Read" and done) or (name=="Unread" and not done)
+                            or (name=="Changed since read" and not done and r["id"] in seen)):
+                        self.indices.append(i)
+            for i,mask in enumerate(data["masks"] if data and not reading else ()):
+                before = data["before"].get(str(i))
+                if ((name=="Open prompts" and mask) or name=="All records" or
+                    (name=="Last changes" and before is not None) or
+                    (name=="Cleared" and before is not None and before & ~mask) or
+                    (name=="New prompts" and before is not None and mask & ~before) or
+                    (name in LOOP_LANES and mask & (3 << (2*LOOP_LANES.index(name))))):
+                    self.indices.append(i)
+            total = len(self.indices)
+            if self.session.focus in self.indices:
+                self.page = self.indices.index(self.session.focus)//self.PAGE
+            self.page = max(0,min(self.page,(total-1)//self.PAGE))
+            start = self.page*self.PAGE
+            shown = self.indices[start:start+self.PAGE]
+            self.prev_btn.config(state="normal" if start else "disabled")
+            self.next_btn.config(state="normal" if start+self.PAGE<total else "disabled")
+            self.position.config(text=f"{start+1:,}–{start+len(shown):,}  /  {total:,}" if total else "0 records")
+            self.table.heading("Change",text="Reading" if reading else "Change")
+            self.table.heading("Open prompts",text="Title" if reading else "Open prompts")
+            self.open_btn.config(text="Read selection" if reading else "Open next prompt")
+            for iid in self.table.get_children():
+                self.table.delete(iid)
+            for i in shown:
+                r = records[i]
+                if reading:
+                    flag = "Read" if r["id"] in self.app.read_ids else "Revisit" if r["id"] in seen else "Unread"
+                    self.table.insert("","end",iid=str(i),values=(r["id"],short(filename(r["path"]),23),flag,short(r["title"],55)))
+                    continue
+                mask = data["masks"][i]
+                before = data["before"].get(str(i))
+                delta = "—" if before is None else "Edited" if before == mask else (
+                    f"+{(mask & ~before).bit_count()}   −{(before & ~mask).bit_count()}")
+                desc = "  ·  ".join(loop_gaps(mask)) or "No open prompts"
+                self.table.insert("","end",iid=str(i),values=(r["id"],short(filename(r["path"]),23),delta,short(desc,55)))
+            if shown:
+                i = self.session.focus if self.session.focus in shown else shown[0]
+                self.table.selection_set(str(i))
+                self.table.see(str(i))
+            self.detail()
+
+        def detail(self):
+            selection = self.table.selection()
+            if not selection or not self.table.exists(selection[0]):
+                self.note.config(text="Start a session to see documentation prompts." if
+                                 "infinity" not in self.app.p and self.session.filter not in self.READING else
+                                 "No matching records in this view.")
+                return
+            i = int(selection[0])
+            self.session.focus = i
+            if self.session.filter in self.READING or "infinity" not in self.app.p:
+                self.note.config(text=short(self.app.p["records"][i]["path"],110))
+                return
+            data = self.app.p["infinity"]
+            mask, before = data["masks"][i],data["before"].get(str(i))
+            text = self.app.p["records"][i]["id"]+"    /    "+("  ·  ".join(loop_gaps(mask)) or "No open prompts")
+            if before is not None and before & ~mask:
+                text += "\nCleared    /    "+"  ·  ".join(loop_gaps(before & ~mask))
+            self.note.config(text=text)
+
+        def open_record(self, page=None):
+            selection = self.table.selection()
+            if not selection or not self.table.exists(selection[0]):
+                return self.app.notify("Select a review record first.")
+            i = int(selection[0])
+            if page is None and (self.session.filter in self.READING or "infinity" not in self.app.p):
+                self.app.index = i
+                self.app.save_place()
+                page = "Context"
+            if page is None:
+                mask = self.app.p["infinity"]["masks"][i]
+                target = self.session.filter
+                lane = LOOP_LANES.index(target) if target in LOOP_LANES else next(
+                    (k for k in range(4) if mask & (3 << (2*k))),0)
+                page = "Context" if lane==3 and mask & 64 else LOOP_DESTINATIONS[lane]
+            self.app.show(page,i)
+
+        def export(self):
+            try:
+                self.app.write_file("review-trend.json",_data_bytes(loop_public(self.app.p)))
+            except ValueError as exc:
+                self.app.notify(str(exc))
+
+
     # Native shell. All imports below are confined to the --studio entry point.
     from tkinter import filedialog, messagebox, simpledialog, ttk
     from tkinter import font as tkfont
@@ -4147,6 +5208,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                     self.bind("<Command-"+key+">", lambda e, fn=func: fn())
             self.bind("<Escape>", lambda e: self.stop_paint())
             self.desk, self.tick, self.page = None, None, "Atlas"
+            self.session = None
             self.load_session(project or sample_project())
 
         def wheel(self, event):
@@ -4164,7 +5226,14 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
 
         def load_session(self, p, changed=False):
             self.cancel_play()
-            self.p = validate_project(p)
+            validate_project(p)
+            if self.session is not None:
+                self.session.cancel()
+            self.p = p
+            self.session = ReviewSession(self)
+            self.read_ids = reading_current(p)
+            self._auto_files = {}
+            self.autosave_password = ""
             self.index = 0
             self.prefs = apply_prefs(p)
             self.layer = self.prefs["layer"]
@@ -4188,6 +5257,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.info.configure(text=short(message, 145))
 
         def commit(self, message):
+            self.session.version += 1
             p, r = self.p, self.r
             old = self.retained_decisions.get(r["id"])
             if hasattr(self,"status_chip") and self.status_chip.winfo_exists():
@@ -4207,20 +5277,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.dirty = True
             self.notify(message)
             self.set_title()
-            self.write_updates()
-
-        def write_updates(self):
-            try:
-                if self.autosave_path:
-                    atomic_write(self.autosave_path, encode_project(self.p))
-                    self.dirty = False
-                if self.progress_path:
-                    atomic_write(self.progress_path, export_bytes(self.p, "summary"))
-            except (OSError, ValueError) as exc:
-                self.autosave_path = self.progress_path = None
-                self.notify("Automatic output paused · " + str(exc))
-                messagebox.showerror("Automatic output paused", str(exc), parent=self)
-            self.set_title()
+            self.update_reading()
+            if not self.write_updates():
+                self.session.pause("Automatic output failed")
+            self.loop_indicator()
 
         def set_title(self):
             self.title(f"{'* ' if self.dirty else ''}{short(self.p['name'])}  ·  Daybreak Review Studio")
@@ -4237,6 +5297,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         def can_replace(self):
             if not self.ensure_draft():
                 return False
+            self.session.pause("Paused for project change")
             if not self.dirty:
                 return True
             choice = messagebox.askyesnocancel("Unsaved project", "Save the current project before leaving?", parent=self)
@@ -4245,6 +5306,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         def close_studio(self):
             if self.can_replace():
                 self.cancel_play()
+                self.session.cancel()
+                self.autosave_password = ""
                 self.destroy()
 
         def save_project(self):
@@ -4263,7 +5326,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.notify("Passphrases did not match. No file was written.")
                 return False
             try:
-                if Path(path) in (self.autosave_path, self.progress_path):
+                if Path(path).resolve() in (self.autosave_path, self.progress_path):
                     raise ValueError("Choose a different path from automatic outputs.")
                 atomic_write(Path(path), encode_project(self.p, password))
                 self.dirty = False
@@ -4274,13 +5337,17 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 messagebox.showerror("Could not save", str(exc), parent=self)
                 return False
 
-        def open_project(self):
+        def open_project(self, path=None):
             if not self.can_replace():
                 return
-            path = filedialog.askopenfilename(parent=self, title="Open Studio project")
+            if path is None:
+                path = filedialog.askopenfilename(parent=self, title="Open Studio project")
             if not path:
                 return
             try:
+                keep_loop = self.page == "Infinity Loop"
+                if not Path(path).is_file():
+                    raise ValueError("Select an existing Studio project file.")
                 with Path(path).open("rb") as source:
                     data = source.read(100*1024**2+1)
                 password = ""
@@ -4289,6 +5356,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                     if password is None:
                         return
                 self.load_session(decode_project(data, password))
+                if keep_loop:
+                    self.show("Infinity Loop")
+                return True
             except (OSError, ValueError, RuntimeError) as exc:
                 messagebox.showerror("Cannot open project", str(exc), parent=self)
 
@@ -4299,7 +5369,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                        filetypes=[("Reports", "*.sarif *.json *.md *.txt *.markdown"), ("All files", "*")])
             if path:
                 try:
+                    keep_loop = self.page == "Infinity Loop"
                     self.load_session(load_report(Path(path)), True)
+                    if keep_loop:
+                        self.show("Infinity Loop")
                 except (ValueError, OSError) as exc:
                     messagebox.showerror("Cannot import report", str(exc), parent=self)
 
@@ -4310,8 +5383,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
 
         def side_menu(self):
             clear(self.rail)
-            logo = tk.Canvas(self.rail, width=165, height=70, bg=DEEP, highlightthickness=0)
-            logo.pack(pady=(5, 10))
+            logo = tk.Canvas(self.rail, width=165, height=60, bg=DEEP, highlightthickness=0)
+            logo.pack(pady=(4, 5))
             logo.create_arc(7, 20, 43, 56, start=0, extent=180, style="arc", width=3, outline=MINT)
             logo.create_arc(15, 28, 35, 48, start=0, extent=180, fill=MINT, outline=MINT)
             for i in range(3):
@@ -4319,16 +5392,18 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             logo.create_text(55, 28, anchor="w", text="Daybreak", fill=FG, font=(UI_FONT,-21,"bold"))
             logo.create_text(56, 48, anchor="w", text="REVIEW STUDIO", fill=MUTED, font=(UI_FONT,-10,"bold"))
             for i, page in enumerate(PAGES):
-                if i in (0, 4, 7):
-                    text = {0:"WORKSPACE", 4:"OPERATIONS", 7:"PROJECT"}[i]
-                    label(self.rail, text, 10, MUTED, True).pack(fill="x", padx=20, pady=(15, 7))
+                if i in (0, 4, 8):
+                    text = {0:"WORKSPACE", 4:"OPERATIONS", 8:"PROJECT"}[i]
+                    label(self.rail, text, 10, MUTED, True).pack(fill="x", padx=20, pady=(9, 5))
                 current = self.page == page
-                tk.Button(self.rail, text=f"{i+1:02}     {page}", anchor="w", padx=14, pady=8,
+                tk.Button(self.rail, text=f"{i+1:02}     {page}", anchor="w", padx=14, pady=6,
                           bg="#12352f" if current else DEEP, fg=MINT if current else "#b2c1d7",
                           activebackground=EDGE, activeforeground=FG, font=(UI_FONT,-14,"bold" if current else "normal"),
                           relief="flat", bd=0, highlightthickness=0, cursor="hand2",
                           command=lambda name=page:self.show(name)).pack(fill="x", padx=9, pady=1)
-            label(self.rail, "●   Offline   /   Local only", 12, MINT, True).pack(side="bottom", pady=19)
+            label(self.rail, "●   Offline   /   Local only", 12, MINT, True).pack(side="bottom", pady=12)
+            self.loop_status = button(self.rail,"",lambda:self.show("Infinity Loop"))
+            self.loop_indicator()
             clear(self.top)
             button(self.top, "Import report", self.import_report, True).pack(side="right")
             for text, fn in [("Save", self.save_project), ("Open", self.open_project), ("Find    Ctrl K", self.palette)]:
@@ -4356,7 +5431,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.paper.xview_moveto(0)
             row = strip(self.body, (0,15))
             title = {"Atlas":"Review atlas","Budget":"Token budget","Context":"Review context",
-                     "Capture":"Evidence capture","Orchestra":"Model orchestra","Muse":"Muse Glimmer","Chronicle":"Review chronicle",
+                     "Capture":"Evidence capture","Orchestra":"Model orchestra","Muse":"Muse Glimmer",
+                     "Infinity Loop":"Infinity Loop","Chronicle":"Review chronicle",
                      "Reports":"Reports and receipts","Settings":"Workspace settings"}[page]
             label(row, title, 26, FG, True).pack(side="left")
             button(row, "＋  Milestone", self.snapshot).pack(side="right")
@@ -4379,6 +5455,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.desk = ModelDesk(*common)
             elif page == "Muse":
                 self.desk = MuseDesk(*common)
+            elif page == "Infinity Loop":
+                self.desk = LoopDesk(self.body,self)
             elif page == "Chronicle":
                 self.chronicle()
             elif page == "Reports":
@@ -4398,6 +5476,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 button(bar, text, fn).pack(side="right", padx=3)
             self.status_chip = badge(bar, self.r["status"], MINT if self.r["status"] in CLOSED else ORANGE)
             self.status_chip.pack(side="right", padx=8)
+            if self.page == "Context":
+                self.reading_controls(self.body)
 
         def move(self, delta):
             self.show(self.page, (self.index+delta) % len(self.p["records"]))
@@ -4451,6 +5531,236 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             lst.bind("<Double-1>",select)
             dlg.grab_set()
             inp.focus_set()
+
+
+        @staticmethod
+        def _output_stamp(path):
+            info = path.lstat()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        def _write_auto(self, path, payload, *, first=False):
+            """Only replace the file created for this output in the current session."""
+            if first:
+                # Reserve a fresh filename even if the native save dialog allows replacement.
+                try:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError as exc:
+                    raise ValueError("Choose a new filename. Automatic output needs its own file.") from exc
+                os.close(fd)
+                self._auto_files[path] = self._output_stamp(path)
+            try:
+                if self._auto_files.get(path) != self._output_stamp(path):
+                    raise ValueError(f"{path.name} changed outside Studio. Choose a new output file.")
+                atomic_write(path, payload)
+                self._auto_files[path] = self._output_stamp(path)
+            except (OSError, ValueError, RuntimeError):
+                if first:
+                    original = self._auto_files.pop(path, None)
+                    try:
+                        if original == self._output_stamp(path):
+                            path.unlink()
+                    except OSError:
+                        pass
+                raise
+
+        def write_updates(self):
+            if getattr(self, "_writing_updates", False):
+                return False
+            self._writing_updates = True
+            try:
+                if self.autosave_path:
+                    self._write_auto(self.autosave_path, encode_project(self.p, self.autosave_password))
+                    self.dirty = False
+                if self.progress_path:
+                    self._write_auto(self.progress_path, export_bytes(self.p, "summary"))
+                return True
+            except (OSError, ValueError, RuntimeError) as exc:
+                self.autosave_path = self.progress_path = None
+                self.autosave_password = ""
+                self._auto_files.clear()
+                self.notify("Automatic output stopped · " + str(exc))
+                if self.page == "Settings":
+                    self.show("Settings", force=True)
+                messagebox.showerror("Automatic output stopped",
+                        f"{exc}\n\nSave a new project copy. Re-enable automatic outputs in Settings.", parent=self)
+                return False
+            finally:
+                self._writing_updates = False
+                self.set_title()
+
+        def auto_output(self, mode):
+            if mode not in ("session", "encrypted", "progress"):
+                raise ValueError("Unknown automatic output.")
+            project = self.p
+            is_project = mode != "progress"
+            current = self.autosave_path if is_project else self.progress_path
+            if current:
+                if is_project:
+                    self.autosave_path, self.autosave_password = None, ""
+                else:
+                    self.progress_path = None
+                self._auto_files.pop(current, None)
+                self.notify("Stopped automatic updates to " + current.name + ". The file stays on disk.")
+                self.show("Settings")
+                return
+
+            password = ""
+            if mode == "session" and not messagebox.askyesno("Plaintext autosave",
+                    "Save a separate unencrypted project after each saved action? This includes reviewer "
+                    "notes, evidence metadata and milestones. Anyone with the file can read it.", parent=self):
+                return
+            if mode == "encrypted":
+                password = simpledialog.askstring("Encrypted autosave",
+                        "Create a local backup passphrase of at least 12 characters. You need it to reopen "
+                        "the file. Studio keeps it in memory while autosave is on.", show="•", parent=self)
+                if password is None:
+                    return
+                if len(password) < 12:
+                    self.notify("Use at least 12 characters. Autosave is off.")
+                    return
+                if password != simpledialog.askstring("Encrypted autosave", "Repeat the backup passphrase",
+                                                      show="•", parent=self):
+                    self.notify("Passphrases did not match. Autosave is off.")
+                    return
+            suggestion = {"session": "autosave.studio.json", "encrypted": "encrypted.studio.json",
+                          "progress": "progress.html"}[mode]
+            name = filedialog.asksaveasfilename(parent=self, title="Choose a new automatic output file",
+                                               initialfile=suggestion, defaultextension=Path(suggestion).suffix)
+            if not name or self.p is not project:
+                return
+            try:
+                path = Path(name)
+                path = path.parent.resolve(strict=True) / path.name
+                if path in (self.autosave_path, self.progress_path):
+                    raise ValueError("Choose a separate file for each automatic output.")
+                data = encode_project(project, password) if is_project else export_bytes(project, "summary")
+                self._write_auto(path, data, first=True)
+            except (OSError, ValueError, RuntimeError) as exc:
+                messagebox.showerror("Could not start automatic output", str(exc), parent=self)
+                return
+            if is_project:
+                self.autosave_path, self.autosave_password = path, password
+                self.dirty = False
+            else:
+                self.progress_path = path
+            self.notify("Automatic updates enabled · " + str(path))
+            self.show("Settings")
+
+        def autosave_controls(self, box):
+            label(box, "Choose a new file for each output. Autosave keeps the latest project, including "
+                  "saved notes and milestones. Progress HTML contains unencrypted totals only. Opening "
+                  "another project stops both outputs.", 13, MUTED, wraplength=810).pack(anchor="w", pady=8)
+            row = strip(box)
+            if self.autosave_path:
+                mode = "encrypted" if self.autosave_password else "session"
+                kind = "Encrypted" if self.autosave_password else "Plaintext"
+                button(row, "Stop autosave", lambda: self.auto_output(mode)).pack(side="left")
+                label(row, kind + "  ·  " + short(self.autosave_path.name, 43), 12,
+                      MINT if self.autosave_password else GOLD, True).pack(side="left", padx=10)
+            else:
+                button(row, "Enable encrypted autosave", lambda: self.auto_output("encrypted"), True).pack(side="left")
+                button(row, "Enable plaintext autosave", lambda: self.auto_output("session")).pack(side="left", padx=9)
+            button(row, "Open sample", self.reopen_sample).pack(side="right")
+            button(row, "Rename", self.rename).pack(side="right", padx=9)
+            row = strip(box, (9, 0))
+            button(row, "Stop progress output" if self.progress_path else "Auto-update progress HTML",
+                   lambda: self.auto_output("progress")).pack(side="left")
+            if self.progress_path:
+                label(row, short(self.progress_path.name, 48), 12, CYAN, True).pack(side="left", padx=10)
+
+
+        def loop_indicator(self):
+            s = self.session
+            if s.state in ("Running","Paused"):
+                text = "∞    " + s.state + f"   ·   {s.count:,}"
+                self.loop_status.config(text=text, fg=MINT if s.state=="Running" else GOLD)
+                if not self.loop_status.winfo_manager():
+                    self.loop_status.pack(side="bottom",fill="x",padx=10)
+            else:
+                self.loop_status.pack_forget()
+
+        def reading_panel(self, parent):
+            box = panel(parent, 13)
+            box.pack(fill="x", pady=(0,12))
+            row = strip(box)
+            n, done = len(self.p["records"]), len(self.read_ids)
+            state = self.p.get("reading")
+            label(row,"Read at your pace",16,FG,True).pack(side="left")
+            label(row,f"{done:,} / {n:,} read",13,CYAN,True).pack(side="left",padx=14)
+            if state and done < n:
+                button(row,"Next unread",lambda:self.read_at(True)).pack(side="right",padx=(7,0))
+            title = "Return to "+state["cursor"] if state else "Start reading"
+            button(row,title,self.read_at,True).pack(side="right")
+            meter(box,100*done/n,MINT)
+            changed = len(state["seen"])-done if state else 0
+            caption = "No timer required. Mark a record read in Context. Save the project to keep your place."
+            if changed:
+                caption = f"{changed:,} previously read records changed and returned to the list. Reading leaves approvals untouched."
+            label(box,caption,12,MUTED).pack(anchor="w")
+
+        def read_at(self, next_unread=False):
+            state = self.p.get("reading")
+            i = int(state["cursor"][3:])-1 if state else self.index
+            if next_unread:
+                i = reading_next(self.p["records"],self.read_ids,i)
+                if i is None:
+                    return self.notify("All current records are read.")
+            if not state or next_unread:
+                self.index = i
+                self.save_place()
+            else:
+                self.p["records"][i]["currentChunk"] = state["section"]
+            self.show("Context",i)
+
+        def save_place(self):
+            state = self.p.setdefault("reading",{"seen":{},"cursor":self.r["id"],"section":0})
+            state["cursor"] = self.r["id"]
+            state["section"] = self.r.get("currentChunk",0)
+            self.commit("Saved reading position")
+
+        def reading_controls(self, parent):
+            row = strip(parent,(0,12))
+            self.read_label = label(row,"",12,CYAN,True)
+            self.read_label.pack(side="left")
+            button(row,"Mark read + next",self.mark_read,True).pack(side="right")
+            self.unread_button = button(row,"Mark unread",lambda:self.mark_read(False))
+            self.unread_button.pack(side="right",padx=7)
+            button(row,"Save place",self.save_place).pack(side="right")
+            button(row,"Reading list",lambda:self.show("Infinity Loop")).pack(side="right",padx=7)
+            self.update_reading()
+
+        def update_reading(self):
+            state = self.p.get("reading")
+            key = self.r["id"]
+            if state and key in state["seen"] and state["seen"][key] == reading_stamp(self.r):
+                self.read_ids.add(key)
+            else:
+                self.read_ids.discard(key)
+            if hasattr(self,"read_label") and self.read_label.winfo_exists():
+                position = "Read" if key in self.read_ids else "Unread"
+                self.read_label.config(text=f"{position}    /    {len(self.read_ids):,} of {len(self.p['records']):,} read")
+                self.unread_button.config(state="normal" if key in self.read_ids else "disabled")
+
+        def mark_read(self, advance=True):
+            state = self.p.setdefault("reading",{"seen":{},"cursor":self.r["id"],"section":0})
+            key = self.r["id"]
+            if not advance:
+                state["seen"].pop(key,None)
+                state["cursor"] = key
+                state["section"] = self.r.get("currentChunk",0)
+                return self.commit("Marked unread")
+            state["seen"][key] = reading_stamp(self.r)
+            self.read_ids.add(key)
+            target = reading_next(self.p["records"],self.read_ids,self.index+1)
+            destination = self.r if target is None else self.p["records"][target]
+            state["cursor"] = destination["id"]
+            state["section"] = destination.get("currentChunk",0)
+            self.commit("Marked read")
+            if target is not None:
+                self.show("Context",target)
+            else:
+                self.show("Infinity Loop")
+                self.notify("You have read every current record. Review decisions are unchanged.")
 
 
         def atlas(self):
@@ -4892,6 +6202,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                         row["approved"]=False
                     row["reportedStatus"]=new["status"]
                 self.t=len(self.p["snapshots"])
+                self.read_ids = reading_current(self.p)
                 self.commit(f"Updated {changed} reported levels · {rev}")
                 self.show("Chronicle")
             except (OSError,ValueError) as exc:
@@ -4936,7 +6247,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                                               defaultextension=Path(suggested).suffix)
             if path:
                 try:
-                    if Path(path) in (self.autosave_path,self.progress_path):
+                    if Path(path).resolve() in (self.autosave_path,self.progress_path):
                         raise ValueError("Select a different file from the automatic outputs.")
                     atomic_write(Path(path),data)
                     self.notify("Saved "+path)
@@ -4966,6 +6277,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 ("log","Activity log","Up to 1,500 timestamped project events.","activity.json"),
                 ("index","Evidence index","Quality checks, disagreements and artifact links.","evidence-index.json"),
                 ("pack","Approved handoff","Approved closed records and your glossary.","approved-notes.json"),
+                ("book","Approved review book","Full approved decisions in chapters with a receipt index.","review-book.md"),
+                ("trend","Infinity Loop history","Counts and times for up to 128 review checkpoints.","review-trend.json"),
                 ("tests","Test manifest","Metadata and digests for existing test results.","test-manifest.json")]
             for i,(kind,title,desc,name) in enumerate(formats):
                 box.columnconfigure(i%2,weight=1,uniform="exports")
@@ -5026,7 +6339,21 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
 
         def export(self,kind,name):
             p=self.p
-            if kind=="pack":
+            if kind=="book":
+                try:
+                    data=review_book(p)
+                except ValueError as exc:
+                    return self.notify(str(exc))
+                if not messagebox.askyesno("Approved review book",
+                        "Export approved summaries, decisions and linked receipt hashes as unencrypted Markdown? "
+                        "The approved text may contain sensitive details.",parent=self):
+                    return
+            elif kind=="trend":
+                try:
+                    data=_data_bytes(loop_public(p))
+                except ValueError as exc:
+                    return self.notify(str(exc))
+            elif kind=="pack":
                 pack=reviewed_pack(p)
                 if not pack["entries"]:
                     return self.notify("Approve at least one closed record for this export.")
@@ -5043,29 +6370,6 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             else:
                 data=export_bytes(p,kind)
             self.write_file(name,data)
-
-        def auto_output(self,mode):
-            is_save=mode=="session"
-            if is_save and self.autosave_path:
-                self.autosave_path=None
-            elif not is_save and self.progress_path:
-                self.progress_path=None
-            else:
-                if is_save and not messagebox.askyesno("Plaintext autosave",
-                        "Keep a separate unencrypted session copy? This includes saved reviews and all evidence metadata.",parent=self):
-                    return
-                path=filedialog.asksaveasfilename(parent=self,title="Choose automatic output",
-                           initialfile="autosave.studio.json" if is_save else "progress.html")
-                if not path:
-                    return
-                if Path(path) in (self.autosave_path,self.progress_path):
-                    return self.notify("Use different files for the two outputs.")
-                if is_save:
-                    self.autosave_path=Path(path)
-                else:
-                    self.progress_path=Path(path)
-                self.write_updates()
-            self.show("Settings")
 
         def settings(self):
             box=panel(self.body,18)
@@ -5094,15 +6398,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             box=panel(self.body,18)
             box.pack(fill="x",pady=14)
             label(box,"Local automation",17,FG,True).pack(fill="x")
-            label(box,"Optional session outputs refresh after saved review actions. Opening another project stops both. "
-                      "A manual encrypted backup is independent of these files.",13,MUTED,wraplength=810).pack(anchor="w",pady=8)
-            row=strip(box)
-            button(row, "Stop autosave" if self.autosave_path else "Enable plaintext autosave",
-                   lambda:self.auto_output("session")).pack(side="left")
-            button(row, "Stop progress output" if self.progress_path else "Auto-update progress HTML",
-                   lambda:self.auto_output("progress")).pack(side="left",padx=9)
-            button(row,"Open sample",self.reopen_sample).pack(side="right")
-            button(row,"Rename",self.rename).pack(side="right",padx=9)
+            self.autosave_controls(box)
             box=panel(self.body,18)
             box.pack(fill="x")
             label(box,"Offline   /   No provider connections",16,MINT,True).pack(fill="x")
@@ -5176,6 +6472,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 return True
             return False
         muse_self_checks(check,rejected)
+        loop_self_test(check,rejected)
+        reading_self_test(check,rejected)
+        lens_self_test(check)
+        book_self_test(check)
         p=sample_project()
         check(decode_project(encode_project(p))==p, "project round trip")
         check(len(aggregate(p))==42, "file grouping")
@@ -5219,7 +6519,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
     def studio_entry(argv):
         parser=argparse.ArgumentParser(prog="main.py --studio",description="Native offline review of existing reports.")
         parser.add_argument("report",nargs="?",type=Path,help="Existing JSON, SARIF, Markdown or text report")
+        parser.add_argument("--project",type=Path,help="Reopen a saved Studio project, prompting for a passphrase if needed")
         mode=parser.add_mutually_exclusive_group()
+        mode.add_argument("--infinity",action="store_true",help="Open the offline reading list and session controls")
         mode.add_argument("--muse-manifest",action="store_true",help="Print the offline Muse reference as JSON")
         mode.add_argument("--muse-compare",type=Path,metavar="FILE",help="Compare a manifest or Muse Python reference without executing it")
         mode.add_argument("--muse-check",metavar=("ROLE","FILE"),nargs=2,
@@ -5227,6 +6529,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         mode.add_argument("--self-test",action="store_true",help="Run synthetic application checks without a display")
         mode.add_argument("--capsule",type=Path,help="Write a ZIP of synthetic Studio checks, logs and a version manifest")
         args=parser.parse_args(argv)
+        if args.project and (args.report or args.muse_manifest or args.muse_compare or args.muse_check or
+                             args.capsule or args.self_test):
+            parser.error("Use --project alone or with --infinity.")
         if args.muse_manifest or args.muse_compare or args.muse_check:
             if args.report:
                 parser.error("Choose either a review report or a Muse comparison.")
@@ -5244,6 +6549,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         try:
             project=load_report(args.report) if args.report else None
             app=Studio(project)
+            if args.project and not app.open_project(args.project):
+                app.destroy()
+                return 2
+            if args.infinity:
+                app.show("Infinity Loop")
             app.mainloop()
             return 0
         except (ValueError,OSError,tk.TclError) as exc:

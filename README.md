@@ -2,12 +2,15 @@
 
 ## Native Review Studio
 
-**One Python file. Nine connected views. No Daybreak API needed.**
+**One Python file. Ten connected views. No Daybreak API needed.**
 
 Open an existing report, select a file on the terrain, and follow its review through
 a decision, an evidence receipt and a dated milestone. The Studio runs locally.
 Its model panels accept saved reviews, and its GPU panel is a planner. It does
 not contact a provider, execute supplied artifacts or validate exploits.
+
+For a long review, [open Infinity Loop](#infinity-loop). Read without a timer,
+resume a saved section, or follow changes to your documentation for up to seven days.
 
 ### Start here
 
@@ -49,6 +52,7 @@ tab that opens the same native window. Its separate dependencies still apply.
 | **Capture** | Evidence graph and radar | Link notes, commits, screenshots and test receipts |
 | **Orchestra** | Review columns and memory plan | Compare saved assessments and plan sequential jobs |
 | **Muse** | Profile comparison, local file checks and receipts | Compare saved documentation plans and pinned files |
+| **Infinity Loop** | Reading list, timer and four trend charts | Resume reading and track changes to saved documentation |
 | **Chronicle** | Milestone slider and review comparison | Compare, replay or restore a checkpoint |
 | **Reports** | Export cards and approval control | Write a local report, evidence index or approved handoff |
 | **Settings** | Display controls and automatic outputs | Change contrast, compact mode and local persistence |
@@ -236,6 +240,129 @@ result without changing a project. In the GUI, save your project to retain
 receipts. Review Studio never imports the selected modules, downloads weights,
 connects to a GPU, or invokes model inference.
 
+### Infinity Loop
+
+Open **Review Studio → Open Infinity Loop** in the desktop launcher, choose
+**Infinity Loop** in Studio, or start directly from the terminal.
+
+```bash
+python3 main.py --studio --infinity
+python3 main.py --studio --infinity existing-report.json
+python3 main.py --studio --infinity --project saved.studio.json
+```
+
+Use the positional filename to import a report for the first time. Use
+`--project` to restore a saved workspace, including its reading position, saved
+reviews and history. An encrypted project prompts for its passphrase in the window.
+
+#### Read at your own pace
+
+Choose **Start reading**. In **Context**, use **Save place** to bookmark the
+current record and section, or **Mark read + next** to move to the next unread
+record. The list wraps around once. **Mark unread** puts the record back.
+You can spend as long as you need here without starting a timer.
+
+Use **Save** before closing, or enable encrypted autosave in **Settings**.
+When you return, open the project and choose **Return to DB-…**. A record whose
+saved text, notes, evidence or decision changed appears under **Changed since read**.
+Marking a record read leaves its decision, approval and token ledger alone.
+
+#### Follow a long review
+
+The session controls borrow the time limit and checkpoint pattern from
+[Humoid Loop Mode](https://github.com/ornab74/humoid-gui-gemma-4/blob/fc52dc0f62db9d4059696f86ac23230b16fef757/main.py#L5410-L5494).
+Choose a preset and click **Start session**. The first check reads the
+documentation already in the open workspace. You can then edit notes, attach
+receipts and record decisions in the other views. The timer only refreshes
+the documentation checklist. It never opens report paths, reruns a scanner,
+contacts a model or executes an attachment.
+
+| Preset | Active time limit | When the checklist refreshes |
+| --- | ---: | --- |
+| One pass | 15 minutes | Once, then the session ends |
+| Focus | 45 minutes | Every 15 seconds |
+| Shift | 8 hours | Every minute |
+| Day | 24 hours | Every 2 minutes |
+| Infinity | 7 days | Every 5 minutes |
+
+You can set 1–10,080 minutes, 0–100,000 checks, 5–3,600 seconds between
+checks and 0–10,000 consecutive quiet checks. Zero disables the corresponding
+count limit. The first active limit ends the session. **Check now** brings
+the next check forward. **Pause** freezes the timer. **Resume** starts from
+the last complete result. **End** keeps the latest completed checkpoint.
+
+The app must stay open for a timed session. Opening another project stops
+the current session. Reopening a saved project restores its history and
+last checked settings. **Continue history** starts a fresh time window
+only when you choose it. No work runs while the app is closed.
+
+#### Turn changes into a reading list
+
+The charts count records with at least one prompt in each group. A record
+can appear in multiple groups. Click a chart to filter the list. Double-click
+a row to open the corresponding workspace. The prompts are reminders. Use
+your own judgment about which ones apply to a given record.
+
+| Group | What can produce a prompt |
+| --- | --- |
+| Basics | Missing owner or summary |
+| Evidence | No linked item or no test result with a receipt hash |
+| Reviews | Fewer than two recorded verdicts or a disagreement between labels |
+| Handoff | Missing closure decision or a closed, undisputed decision awaiting approval |
+
+For example, attach a test receipt in **Capture**, return to the running session
+and press **Check now**. **Last changes** shows the edited record. **Cleared**
+shows which reminders disappeared. A receipt records the file you linked.
+You still decide what its contents establish.
+
+Quiet checks reuse the last result. They count toward session limits and
+leave the history untouched. If a saved edit arrives during a pass, Studio
+restarts the pass to avoid mixing versions. Charts show the latest 40 changed
+checkpoints. **Export trend** saves up to 128 as JSON with UTC timestamps,
+counts and fixed labels. It excludes record text, identifiers and hashes.
+These checkpoints keep the latest checklist and a history of counts. Use
+**Milestone** for a restorable copy of the full review.
+
+#### Saved notes and long-form handoffs
+
+In **Orchestra**, save the review columns before using **Compare**, **Excerpts**
+or **Find in project**. Compare measures the proportion of unique three-word
+phrases shared across each pair of notes. It shows explicit verdicts separately.
+Two notes can share every phrase and still disagree. Excerpts consolidates
+matching passages and retains their column and passage numbers. Search ignores
+case and shows the first eight matching notes. These views consider the first
+8,000 characters per saved note.
+
+In **Reports**, choose **Approved review book** for a Markdown document with
+chapters of 20 decisions, a linked contents page and a shared receipt index.
+Only approved, closed records with a written decision, a current approval
+digest and no structured disagreements qualify. The export includes the full
+summary and decision text. Check those fields for sensitive details before
+sharing the unencrypted file.
+
+#### 51–70 · Long review checklist
+
+- [x] **51** Open Infinity Loop from either desktop entry point or the command line.
+- [x] **52** Reopen a saved or encrypted workspace directly with `--project`.
+- [x] **53** Keep an untimed reading list and return to a saved section.
+- [x] **54** Advance to the next unread record and wrap to the beginning.
+- [x] **55** Revisit previously read records when documentation changes.
+- [x] **56** Choose from five session presets and customize the limits.
+- [x] **57** Pause, resume, end or bring the next check forward.
+- [x] **58** See session status while working on another page.
+- [x] **59** Stop after a chosen number of consecutive quiet checks.
+- [x] **60** Discard partial passes interrupted by saved changes.
+- [x] **61** Check the history digest and match it to the original record set.
+- [x] **62** Filter by four clickable documentation charts.
+- [x] **63** Separate edited records, newly opened prompts and cleared prompts.
+- [x] **64** Follow a prompt into Context, Capture, Orchestra or Reports.
+- [x] **65** Export a bounded history of aggregate counts.
+- [x] **66** Save encrypted checkpoints to a dedicated local file.
+- [x] **67** Compare shared phrases alongside independent verdicts.
+- [x] **68** Combine repeated excerpts while keeping source references.
+- [x] **69** Search saved reviewer notes and open the matching record.
+- [x] **70** Export a chaptered review book with linked receipt references.
+
 ### Extra controls and safeguards
 
 - [x] Adjustable gradient midpoint, optional hatching, file-size elevation and compact layout.
@@ -272,10 +399,17 @@ without full state restoration.
 
 Optional encryption uses AES-GCM with a passphrase of at least 12 characters.
 If required, install `cryptography` in the Python environment you use to run
-Studio. Unencrypted projects, exported milestones and optional autosaves contain
-review data. A passphrase on a manual backup does not encrypt separate exports.
-Paths, notes and model text may be sensitive. Check them before sharing. Keep the
-original evidence files and trusted digests separately.
+Studio. **Settings → Enable encrypted autosave** asks for a passphrase and a
+new filename. The app keeps that passphrase in memory while autosave is active.
+Saved actions and changed checkpoints replace the latest copy. Keep independent
+backups. If an automatic output file changes outside Studio, automatic output
+stops and a running session pauses. Choose a fresh filename to enable it again.
+Opening a project clears both automatic output destinations.
+
+Plaintext autosaves, unencrypted projects and exported milestones contain
+review data. A passphrase on a manual backup does not encrypt other exports.
+Progress HTML contains unencrypted totals. Check text for sensitive details
+before sharing. Keep original evidence files and trusted digests separately.
 
 ### Receipts and built-in checks
 
