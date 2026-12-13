@@ -559,6 +559,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                       and type(c.get("pinned",False)) is bool,"evidence label")
             for t in r["annotations"]:
                 check(strings(t, "note", "at") and natural(t.get("chunk")), "annotation")
+            if "musePlanAtSave" in r:
+                history=r["musePlanAtSave"]
+                check(strings(history, "profile", "reference", "at") and history["profile"] in PROFILES
+                      and digest(history["reference"]), "Muse note metadata")
             if "reviews" in r:
                 check(lists(r, "reviews") and len(r["reviews"]) == 3, "review panel")
                 for review in r["reviews"]:
@@ -593,6 +597,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             for job in plan["jobs"]:
                 check(strings(job, "label") and positive_number(job.get("vram"))
                       and type(job.get("paused")) is bool, "planned job")
+        muse_validate(p)
         return p
 
 
@@ -698,7 +703,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
     LAYERS = ("Severity", "Coverage", "Evidence", "Usage", "Ownership", "Decisions", "Repetition")
     LAYOUTS = ("Comfortable", "Compact")
     BG, PANEL, DEEP, EDGE, FG, MUTED = "#090f18", "#101a28", "#0c1420", "#263444", "#e5edf8", "#94a8c1"
-    PAGES = ("Atlas", "Budget", "Context", "Capture", "Orchestra", "Chronicle", "Reports", "Settings")
+    PAGES = ("Atlas", "Budget", "Context", "Capture", "Orchestra", "Muse", "Chronicle", "Reports", "Settings")
 
 
     def new_project(name, rows, demo=False):
@@ -1837,6 +1842,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.editors, self.verdicts, self.approvals, self.ticks, self.counts = [], [], [], [], []
             self.page = 0
             self.plan = self._load_plan(project.get("planner"))
+            self.muse_label=self._label(self,"",self.ACCENTS[1],12,True,wraplength=810)
+            self.muse_label.pack(anchor="w",pady=(0,10))
+            self._muse_caption()
             self._review_cards()
             self._planner()
 
@@ -1994,12 +2002,29 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             enabled = not dirty and any(v.get() for v in self.approvals)
             self.export.configure(state="normal" if enabled else "disabled")
 
+        def _muse_caption(self):
+            profile=muse_state(self.project)["profile"].title()
+            saved=self.record.get("musePlanAtSave")
+            text=f"Muse plan  ·  {profile}   /   Manual documentation review"
+            if saved:
+                text+=f"    •    At last Muse note edit  ·  {saved['profile'].title()}   {saved['at'][:10]}"
+                if saved["reference"]!=muse_reference_id():
+                    text+="    •    Earlier reference"
+            self.muse_label.config(text=text)
+
         def save_reviews(self):
             reviews = self._read()
             if any(len(r["note"]) > self.MAX_NOTE for r in reviews):
                 self.notify("Each review can contain up to 8,000 characters.")
                 return False
             if reviews != self._saved():
+                if reviews[1] != self._saved()[1]:
+                    if reviews[1]["note"].strip():
+                        self.record["musePlanAtSave"]=dict(at=stamp(),reference=muse_reference_id(),
+                                                           profile=muse_state(self.project)["profile"])
+                    else:
+                        self.record.pop("musePlanAtSave",None)
+                    self._muse_caption()
                 self.record["reviews"] = reviews
                 for flag in self.approvals:
                     flag.set(False)
@@ -3200,6 +3225,804 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             win.after(30, poll)
 
 
+    # ── Muse Glimmer • offline reference data and review receipts ───────────────
+    # Pinned from the two Super Trellis files named below. These are comparison
+    # values only. No model code, entropy module or shared library is imported.
+    import ast
+    import queue
+    import threading
+
+    MUSE_REFERENCE_REV = "b94e62eb831780c9bf7df7a5c0e3e02ab5d08d9a8278923c3a9a4e5059e1bbf6"
+    MUSE_REFERENCE_REPO = "ornab74/super-trellis"
+    MUSE_SOURCE_FILES = {
+        "engine": ("forge/muse_engine.py", "1a1738607f3e97f6dc2da2d9a0170e3fe7fd08df9e9b07880cc02036960b76a9"),
+        "entropy": ("forge/quantum_entropy.py", "82744bf092f5a9239d8fd348d228b1302d7e84ac969cf80ce00b6046e7a998af"),
+    }
+    MUSE_ENTROPY_MODULE = "quantum_entropy"
+    MODEL_ALIAS = "Muse-Glimmer-30B"
+    MUSE_GGUF = "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+    MUSE_17GB_SHA256 = "4cc57c0f51040a226e5a72cc47b7613f7772950e460a665f7083de89f183f60e"
+    CUDA_ARCHIVE = "cudart-llama-b12821-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    CUDA_URL = "https://github.com/ggml-org/llama.cpp/releases/download/b12821/" + CUDA_ARCHIVE
+    CUDA_SHA256 = "166d2bf56c88ce057e47ed32c55c55eea2a33c5791ea177f4475f995a7c5f099"
+    DRAFT_NAME = "dflash-Muse-Glimmer-30B-Q4_K_M.gguf"
+    DRAFT_SHA256 = "b2e808bf656086fe86bd0d0bd990f01d33e377537a07c02d45371517c8b264ef"
+    CUDA_REQUIRED = {"libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12"}
+    PROFILES = {
+        "fast":   {"context": 32768,  "thinking": 2048,  "strength": "medium", "initial": 0,     "maximum": 16000},
+        "studio": {"context": 65536,  "thinking": 8192,  "strength": "high",   "initial": 16384, "maximum": 32768},
+        "deep":   {"context": 131072, "thinking": 24576, "strength": "xhigh",  "initial": 32768, "maximum": 49152},
+    }
+    VISION_FILE = "mmproj-Muse-Glimmer-30B-Q4_K_M.gguf"
+    VISION_REVISION = "43c7eadd41352a299ea8e0a36b3157978dd63596"
+    VISION_SHA256 = "f48b452316f9b213758e8659444029b961a24a07f99a1abb2a9f88b06f7c00c6"
+    VISION_BYTES = 1400328928
+
+    MUSE_FILES = {
+        "model": ("Base model", MUSE_GGUF, MUSE_17GB_SHA256, None),
+        "draft": ("DFlash draft", DRAFT_NAME, DRAFT_SHA256, None),
+        "vision": ("Vision projector", VISION_FILE, VISION_SHA256, VISION_BYTES),
+        "cuda": ("CUDA archive", CUDA_ARCHIVE, CUDA_SHA256, None),
+        "engine": ("Engine source", *MUSE_SOURCE_FILES["engine"], None),
+        "entropy": ("Entropy source", *MUSE_SOURCE_FILES["entropy"], None),
+    }
+
+
+    def muse_pins():
+        """Exact fields expected in the Muse reference module."""
+        return dict(MODEL_ALIAS=MODEL_ALIAS, PROFILES=copy.deepcopy(PROFILES), CUDA_ARCHIVE=CUDA_ARCHIVE,
+                    CUDA_URL=CUDA_URL, CUDA_SHA256=CUDA_SHA256, CUDA_REQUIRED=sorted(CUDA_REQUIRED),
+                    DRAFT_NAME=DRAFT_NAME, DRAFT_SHA256=DRAFT_SHA256, VISION_FILE=VISION_FILE,
+                    VISION_REVISION=VISION_REVISION, VISION_SHA256=VISION_SHA256, VISION_BYTES=VISION_BYTES,
+                    imports_quantum_entropy=True)
+
+
+    def muse_manifest():
+        return dict(schema="daybreak.muse.reference.v1", repository=MUSE_REFERENCE_REPO,
+                    revision=MUSE_REFERENCE_REV, source="forge/muse_engine.py",
+                    model_source="forge/trellis_forge.py", pins=muse_pins(),
+                    files={key:dict(name=item[1], sha256=item[2], size=item[3]) for key,item in MUSE_FILES.items()})
+
+
+    def muse_digest(value):
+        raw=json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=False,allow_nan=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+    def muse_reference_id():
+        return muse_digest(muse_manifest())
+
+
+    def _muse_value(node, archive):
+        """Recognize only declarations used by the pinned file. No evaluation."""
+        if isinstance(node,ast.Constant) and type(node.value) in (int,str):
+            return node.value
+        if isinstance(node,ast.Set) and all(isinstance(x,ast.Constant) and type(x.value) is str for x in node.elts):
+            return sorted(x.value for x in node.elts)
+        if isinstance(node,ast.Dict):
+            fields={}
+            for k,v in zip(node.keys,node.values):
+                if not isinstance(k,ast.Constant) or type(k.value) is not str or k.value in fields:
+                    raise ValueError("Expected distinct string keys in the selected reference.")
+                fields[k.value]=_muse_value(v,archive)
+            return fields
+        if (isinstance(node,ast.BinOp) and isinstance(node.op,ast.Add)
+                and isinstance(node.left,ast.Constant) and type(node.left.value) is str
+                and isinstance(node.right,ast.Name) and node.right.id=="CUDA_ARCHIVE" and isinstance(archive,str)):
+            return node.left.value+archive
+        return None
+
+
+    def muse_source_pins(raw):
+        """Read the selected top-level declarations without importing the source."""
+        try:
+            tree=ast.parse(raw.decode("utf-8-sig"))
+        except (SyntaxError, UnicodeError, RecursionError, OverflowError) as exc:
+            raise ValueError("Choose a valid UTF-8 Python reference file.") from exc
+        expected=muse_pins()
+        actual={"imports_quantum_entropy":False}
+        for node in tree.body:
+            if isinstance(node,ast.Import) and any(n.name==MUSE_ENTROPY_MODULE for n in node.names):
+                actual["imports_quantum_entropy"]=True
+            if not isinstance(node,ast.Assign) or len(node.targets)!=1 or not isinstance(node.targets[0],ast.Name):
+                continue
+            name=node.targets[0].id
+            if name not in expected or name=="imports_quantum_entropy":
+                continue
+            if name in actual:
+                raise ValueError("Duplicate declaration for "+name)
+            actual[name]=_muse_value(node.value,actual.get("CUDA_ARCHIVE"))
+        return actual
+
+
+    def muse_differences(expected, actual, path=""):
+        """Only emit field names and mismatch types. Never echo user file contents."""
+        if type(expected) is dict and type(actual) is dict:
+            changes=[]
+            for key,value in expected.items():
+                field=path+"."+key if path else key
+                if key not in actual:
+                    changes.append(field+"  ·  missing")
+                else:
+                    changes.extend(muse_differences(value,actual[key],field))
+            extras=len(actual.keys()-expected.keys())
+            if extras:
+                changes.append((path or "Manifest")+f"  ·  {extras} unexpected field(s)")
+            return changes
+        return [] if type(expected) is type(actual) and expected==actual else [(path or "Root")+"  ·  differs"]
+
+
+    def muse_compare(path):
+        path=Path(path)
+        if not path.is_file():
+            raise ValueError("Choose a local JSON manifest or a Python reference file.")
+        with path.open("rb") as stream:
+            raw=stream.read(1024*1024+1)
+        if len(raw)>1024*1024:
+            raise ValueError("Reference comparison is limited to 1 MiB.")
+        if path.suffix.lower()==".py":
+            expected,actual=muse_pins(),muse_source_pins(raw)
+            scope="Pinned declarations"
+        else:
+            expected,actual=muse_manifest(),_data_json(raw)
+            scope="Full reference manifest"
+        return dict(scope=scope,changes=muse_differences(expected,actual),
+                    sha256=hashlib.sha256(raw).hexdigest(),reference=muse_reference_id())
+
+
+    def muse_state(project):
+        return project.setdefault("muse",{"profile":"fast","checks":[]})
+
+
+    def muse_status(item):
+        """Recompute from recorded observations. Never trust a persisted pass flag."""
+        if not item:
+            return "Unchecked"
+        if item["reference"]!=muse_reference_id():
+            return "Older reference"
+        _,_,expected,expected_size=MUSE_FILES[item["role"]]
+        if expected_size is not None and item["size"]!=expected_size:
+            return "Size differs"
+        return "Matched" if item["sha256"]==expected else "Hash differs"
+
+
+    def muse_check_file(role, path, progress=None):
+        if role not in MUSE_FILES:
+            raise ValueError("Unknown Muse file role.")
+        data=artifact_digest(Path(path),progress)
+        return dict(role=role,size=data["size"],sha256=data["hash"],at=stamp(),
+                    reference=muse_reference_id(),nameMatches=data["name"]==Path(MUSE_FILES[role][1]).name)
+
+
+    def muse_validate(p):
+        """Keep older Studio projects usable. No selected file path belongs in the log."""
+        data=p.get("muse")
+        if data is None and "muse" not in p:
+            return
+        def require(ok):
+            if not ok:
+                raise ValueError("Invalid Muse planning data.")
+        def digest(value):
+            return isinstance(value,str) and bool(re.fullmatch("[0-9a-f]{64}",value))
+        require(isinstance(data,dict) and set(data)<= {"profile","checks","forecast"})
+        require(data.get("profile") in tuple(PROFILES))
+        if "forecast" in data:
+            validate_muse_forecast(data["forecast"])
+        require(isinstance(data.get("checks"),list) and len(data["checks"])<=120)
+        for c in data["checks"]:
+            require(isinstance(c,dict) and set(c)=={"role","size","sha256","at","reference","nameMatches"})
+            require(c["role"] in tuple(MUSE_FILES) and type(c["size"]) is int and 0<=c["size"]<2**63)
+            require(digest(c["sha256"]) and digest(c["reference"]) and isinstance(c["at"],str)
+                    and bool(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z",c["at"]))
+                    and type(c["nameMatches"]) is bool)
+
+
+    def muse_log(project,item):
+        state=muse_state(project)
+        state["checks"].insert(0,item)
+        del state["checks"][120:]
+
+
+    def muse_receipts(project):
+        """Export only the allowlisted digest records. Exclude all paths and text."""
+        muse_validate(project)
+        state=muse_state(project)
+        return dict(schema="daybreak.muse.receipts.v1",reference=muse_reference_id(),
+                    observations=[dict(c,result=muse_status(c)) for c in state["checks"]])
+
+
+    def muse_cli(args):
+        if args.muse_manifest:
+            print(json.dumps(muse_manifest(),indent=2,ensure_ascii=False))
+            return 0
+        if args.muse_compare:
+            comparison=muse_compare(args.muse_compare)
+            print(json.dumps(comparison,indent=2,ensure_ascii=False))
+            return int(bool(comparison["changes"]))
+        role,filename=args.muse_check
+        item=muse_check_file(role,filename)
+        result=muse_status(item)
+        print(json.dumps(dict(item,result=result),indent=2))
+        return 0 if result=="Matched" else 1
+
+
+    # Offline planning for saved documentation. No weights, prompts or runtime calls.
+    import tkinter as tk
+    from tkinter import ttk
+
+
+    _MUSE_SOURCES = {"summary": "Saved summary", "decision": "Saved decision",
+                     "glossary": "Project glossary", "manual": "Manual count"}
+    _MUSE_DEFAULTS = {"source": "summary", "manual": 1000, "output": 512, "headroom": 10}
+
+
+    def validate_muse_forecast(data: dict):
+        """Validate {source, manual, output, headroom}. Counts are tokens, headroom is a percent."""
+        if (not isinstance(data, dict) or data.keys() != _MUSE_DEFAULTS.keys()
+                or not isinstance(data.get("source"), str) or data["source"] not in _MUSE_SOURCES):
+            raise ValueError("Invalid Muse forecast fields or source.")
+        for key, low, high in (("manual", 0, 10**9), ("output", 1, 10**9), ("headroom", 0, 90)):
+            if type(data[key]) is not int or not low <= data[key] <= high:
+                raise ValueError(f"Use a whole number from {low:,} to {high:,} for {key}.")
+
+
+    def muse_estimate(profile: str, incoming: int, output: int, headroom: int = 10, *,
+                      tps=50, token_price=0, gpu_price=0) -> dict:
+        """Compare a planning envelope. The reserved margin is never counted as a charge."""
+        if not isinstance(profile, str) or profile not in PROFILES:
+            raise ValueError("Choose a listed Muse profile.")
+        validate_muse_forecast(dict(source="manual", manual=incoming, output=output, headroom=headroom))
+        for value, minimum in ((tps, .01), (token_price, 0), (gpu_price, 0)):
+            if type(value) not in (int, float) or not minimum <= value <= 10**6:
+                raise ValueError("Save valid rates under Budget to compare profiles.")
+        spec = PROFILES[profile]
+        reserved = (spec["context"] * headroom + 99) // 100
+        billable = incoming + spec["thinking"] + output
+        required = billable + reserved
+        spare = spec["context"] - required
+        seconds = billable / tps
+        return dict(input=incoming, output=output, thinking=spec["thinking"],
+                    reserved=reserved, required=required, spare=spare,
+                    billable=billable, seconds=seconds, cost=billable*token_price/1e6 + seconds*gpu_price/3600,
+                    fits=spare >= 0 and output <= spec["maximum"])
+
+
+    class MuseForecast(tk.Frame):
+        """A side-by-side, read-only estimate until the reviewer chooses Save."""
+        def __init__(self, parent, project, record, commit, notify, save_json):
+            super().__init__(parent, bg=parent["bg"])
+            self.project, self.record = project, record
+            self.commit, self.notify = commit, notify
+            self.save_json = save_json
+            self.wallet = next(w for w in project["wallets"] if w["path"] == record["path"])
+            self.fields, self.cards = {}, {}
+            self.scenarios = {}
+            self._form()
+            self._comparison()
+            self._restore()
+            for var in self.fields.values():
+                var.trace_add("write", self._refresh)
+
+        def _form(self):
+            pane = panel(self)
+            pane.pack(fill="x", pady=(0, 10))
+            top = strip(pane)
+            label(top, f"{MODEL_ALIAS}   /   Profile comparison", 16, FG, True).pack(side="left")
+            button(top, "Restore saved", self._restore).pack(side="right")
+            self.export=button(top, "Export comparison", self._export_comparison)
+            self.export.pack(side="right",padx=7)
+            self.active = label(top, "", 12, MINT, True)
+            self.active.pack(side="right", padx=13)
+            label(pane, "Plan a documentation task with saved review text or your own token estimate. "
+                  "Saving a plan never deducts tokens or starts a job.", 12, MUTED,
+                  wraplength=795).pack(anchor="w", pady=(4, 10))
+            controls = strip(pane)
+            for col, (key, title) in enumerate((("source", "Review material"), ("manual", "Manual input"),
+                                                ("output", "Planned output"), ("headroom", "Headroom (%)"))):
+                var = self.fields[key] = tk.StringVar(master=self)
+                parent = tk.Frame(controls, bg=PANEL)
+                parent.pack(side="left", fill="x", expand=True, padx=(0, 10 if col < 3 else 0))
+                label(parent, title, 12, MUTED).pack(anchor="w")
+                if key == "source":
+                    editor = ttk.Combobox(parent, values=list(_MUSE_SOURCES.values()), state="readonly",
+                                          textvariable=var, width=18)
+                else:
+                    editor = tk.Entry(parent, textvariable=var, width=10, bg=DEEP, fg=FG,
+                                      disabledbackground=DEEP, disabledforeground=MUTED,
+                                      insertbackground=MINT, relief="flat", bd=6,
+                                      highlightbackground=EDGE, highlightcolor=MINT, highlightthickness=1)
+                    if key == "manual":
+                        self.manual = editor
+                editor.pack(fill="x", pady=(5, 0))
+            self.summary = label(pane, "", 12, CYAN, True, wraplength=795)
+            self.summary.pack(anchor="w", pady=(10, 0))
+            self.rates = label(pane, "", 12, MUTED, wraplength=795)
+            self.rates.pack(anchor="w", pady=(5, 0))
+
+        def _comparison(self):
+            row = strip(self)
+            for i, name in enumerate(("fast", "studio", "deep")):
+                spec = PROFILES[name]
+                row.columnconfigure(i, uniform="profiles", weight=1)
+                box = panel(row, 13)
+                box.grid(row=0, column=i, sticky="nsew", padx=(0, 9 if i < 2 else 0))
+                widgets = self.cards[name] = {"box": box}
+                title = strip(box)
+                label(title, name.title(), 17, (MINT, CYAN, PURPLE)[i], True).pack(side="left")
+                label(title, spec["strength"].upper(), 11, MUTED, True).pack(side="right")
+                label(box, f"{spec['context']:,} context", 15, FG, True).pack(anchor="w", pady=(10, 3))
+                label(box, f"{spec['thinking']:,} thinking", 12, PURPLE).pack(anchor="w")
+                label(box, f"Initial {spec['initial']:,}    /    Max {spec['maximum']:,}",
+                      12, MUTED).pack(anchor="w", pady=(2, 12))
+                bar = widgets["bar"] = tk.Canvas(box, bg=EDGE, height=11, width=40, highlightthickness=0)
+                bar.pack(fill="x")
+                bar.bind("<Configure>", lambda event, n=name: self._bar(n))
+                for key in ("space", "charge", "cost", "wallet"):
+                    widgets[key] = label(box, "", 12, FG, key == "space", wraplength=214)
+                    widgets[key].pack(anchor="w", pady=(7, 0))
+                save = widgets["save"] = button(box, "Save " + name.title(), lambda n=name: self._save(n))
+                save.pack(fill="x", pady=(12, 0))
+            legend = strip(self, (9, 6))
+            for name, tint in (("Input", CYAN), ("Thinking", PURPLE), ("Output", MINT),
+                               ("Headroom", GOLD), ("Free", MUTED)):
+                label(legend, "● " + name, 12, tint).pack(side="left", padx=(0, 18))
+            label(self, "Estimates use four characters per token for text. Each plan counts the full thinking "
+                  "allowance plus input and requested output. The context margin is rounded up and excluded "
+                  "from cost. Initial is shown for reference. Maximum is treated as an output ceiling. "
+                  "Times and costs use your Budget rates, without live measurements.", 12, MUTED,
+                  wraplength=795).pack(anchor="w", pady=(0, 10))
+
+        def _bar(self, name):
+            bar = self.cards[name]["bar"]
+            bar.delete("all")
+            if name not in self.scenarios:
+                return
+            v = self.scenarios[name]
+            context = PROFILES[name]["context"]
+            left, width = 0., bar.winfo_width()
+            for key, color in (("input", CYAN), ("thinking", PURPLE), ("output", MINT), ("reserved", GOLD)):
+                right = min(width, left + width*v[key]/context)
+                if right > left:
+                    bar.create_rectangle(left, 0, right, 11, fill=color, outline="")
+                left = right
+            if not v["fits"]:
+                bar.create_rectangle(width-5, 0, width, 11, fill=RED, outline="")
+
+        def _restore(self):
+            saved = self.project["muse"].get("forecast", _MUSE_DEFAULTS)
+            for k, var in self.fields.items():
+                var.set(_MUSE_SOURCES[saved[k]] if k == "source" else str(saved[k]))
+            self._refresh()
+
+        def _settings(self):
+            src = self.fields["source"].get()
+            source = next((k for k, v in _MUSE_SOURCES.items() if v == src), None)
+            data = dict(source=source)
+            for k in ("manual", "output", "headroom"):
+                raw = self.fields[k].get().strip()
+                if k == "manual" and source != "manual" and (
+                        not raw.isdecimal() or len(raw) > 10 or int(raw) > 10**9):
+                    data[k] = self.project["muse"].get("forecast", _MUSE_DEFAULTS)["manual"]
+                    continue
+                if not raw.isdecimal() or len(raw) > 10:
+                    raise ValueError(f"Enter a whole number for {k}.")
+                data[k] = int(raw)
+            validate_muse_forecast(data)
+            return data
+
+        def _input_count(self, settings):
+            src = settings["source"]
+            if src == "manual":
+                return settings["manual"]
+            if src == "glossary":
+                terms = self.project.get("glossary", {})
+                chars = sum(len(k) + len(v) + 3 for k, v in terms.items())
+            else:
+                chars = len(self.record["summary" if src == "summary" else "notes"].strip())
+            return (chars+3)//4
+
+        def _refresh(self, *_):
+            selected = self.project["muse"].get("profile", "fast")
+            self.active.config(text="Saved profile   /   " + selected.title())
+            self.manual.config(state="normal" if self.fields["source"].get() == _MUSE_SOURCES["manual"] else "disabled")
+            self.scenarios.clear()
+            available = self.wallet["limit"] - self.wallet["used"]
+            try:
+                settings = self._settings()
+                n = self._input_count(settings)
+                rates = self.project.get("forecastRates", {})
+                rates = rates if isinstance(rates, dict) else {}
+                tps, gpu, price = rates.get("tps", 50), rates.get("gpu", 0), self.project.get("price", 0)
+                for name in self.cards:
+                    self.scenarios[name] = muse_estimate(name, n, settings["output"], settings["headroom"],
+                                                           tps=tps, token_price=price, gpu_price=gpu)
+                source = _MUSE_SOURCES[settings["source"]]
+                self.summary.config(text=f"{source}   ·   {n:,} input tokens   ·   {available:,} tokens left for this file"
+                                    + ("   ·   No input yet" if not n else ""), fg=CYAN if n else GOLD)
+                self.rates.config(text=f"{tps:g} tokens/s    ·    ${price:g} per million tokens    ·    ${gpu:g} per GPU hour"
+                                  + ("    ·    Set rates in Budget for cost estimates" if price == gpu == 0 else ""))
+            except ValueError as exc:
+                self.scenarios.clear()
+                self.summary.config(text=str(exc), fg=GOLD)
+                self.rates.config(text="Restore saved values to discard edits.")
+            self.export.config(state="normal" if self.scenarios else "disabled")
+            for name, widgets in self.cards.items():
+                widgets["box"].config(highlightbackground=MINT if selected == name else EDGE)
+                widgets["save"].config(state="normal" if self.scenarios else "disabled")
+                self._bar(name)
+                if not self.scenarios:
+                    for k in ("space", "charge", "cost", "wallet"):
+                        widgets[k].config(text="—")
+                    continue
+                v = self.scenarios[name]
+                space = f"{abs(v['spare']):,} " + ("free" if v["spare"] >= 0 else "over context")
+                if v["output"] > PROFILES[name]["maximum"]:
+                    space += " · Output over max"
+                widgets["space"].config(text=space, fg=MINT if v["fits"] else RED)
+                widgets["charge"].config(text=f"{v['billable']:,} planned tokens")
+                cost = f"${v['cost']:,.4f}" if price or gpu else "No rate"
+                widgets["cost"].config(text=f"{v['seconds']/60:,.2f} min   ·   {cost}")
+                delta = available - v["billable"]
+                widgets["wallet"].config(text=f"{abs(delta):,} " + ("left in file" if delta >= 0 else "over allowance"),
+                                         fg=MUTED if delta >= 0 else GOLD)
+
+        def _export_comparison(self):
+            self._refresh()
+            if not self.scenarios:
+                return
+            settings=self._settings()
+            result=dict(schema="daybreak.muse.forecast.v1", reference=muse_reference_id(),
+                        selected=self.project["muse"]["profile"], inputSource=settings["source"],
+                        headroomPercent=settings["headroom"], output=settings["output"],
+                        available=self.wallet["limit"]-self.wallet["used"],
+                        estimates=self.scenarios, assumptions=self.rates.cget("text"))
+            self.save_json("muse-comparison.json",result)
+
+        def _save(self, name):
+            self._refresh()
+            if name not in self.scenarios:
+                return
+            settings = self._settings()
+            self.project["muse"].update(profile=name, forecast=settings)
+            self.commit("Saved Muse documentation plan · " + name.title())
+            self._refresh()
+            if not self.scenarios[name]["fits"]:
+                self.notify("Scenario saved for comparison. The requested output or context exceeds this profile.")
+
+
+    # ── Muse review workspace ──────────────────────────────────────────────────
+    class MuseDesk(tk.Frame):
+        """Reference, capacity estimates and locally selected file checks."""
+
+        VIEWS = ("Profiles", "Check files", "Reference", "History")
+
+        def __init__(self, parent, project, record, commit, notify):
+            super().__init__(parent, bg=BG)
+            self.project, self.record = project, record
+            self.commit, self.notify = commit, notify
+            self.state_data = muse_state(project)
+            self.pending = None
+            self.worker_cancel = None
+            self.nav = strip(self, (0,12))
+            self.content = strip(self)
+            self.display("Profiles")
+
+        def destroy(self):
+            self.stop_check()
+            super().destroy()
+
+        def stop_check(self):
+            if self.worker_cancel is not None:
+                self.worker_cancel.set()
+                self.worker_cancel = None
+            if self.pending is not None:
+                self.after_cancel(self.pending)
+                self.pending = None
+
+        def display(self, name):
+            self.stop_check()
+            clear(self.content)
+            clear(self.nav)
+            for title in self.VIEWS:
+                button(self.nav, title, lambda n=title:self.display(n), title==name).pack(side="left", padx=(0,7))
+            badge(self.nav, "OFFLINE   /   NO INFERENCE", PURPLE).pack(side="right")
+            if name=="Profiles":
+                self.forecast=MuseForecast(self.content,self.project,self.record,self.commit,self.notify,self.save_json)
+                self.forecast.pack(fill="x")
+            elif name=="Reference":
+                self.reference()
+            elif name=="Check files":
+                self.checks()
+            elif name=="History":
+                self.history()
+
+        def latest(self):
+            rows={}
+            for item in self.state_data["checks"]:
+                rows.setdefault(item["role"],item)
+            return rows
+
+        def checks(self):
+            recent = self.latest()
+            n = sum(muse_status(c)=="Matched" for c in recent.values())
+            top = panel(self.content,16)
+            top.pack(fill="x",pady=(0,12))
+            line = strip(top)
+            label(line, "Local file receipts",17,FG,True).pack(side="left")
+            label(line,f"{n} / {len(MUSE_FILES)} latest checks matched",13,MINT,True).pack(side="right")
+            meter(top,percent(n,len(MUSE_FILES)))
+            label(top,"Select one local file per role. Daybreak reads its bytes without importing, loading or unpacking it. "
+                      "These are historical comparisons. Select a file again to check its current contents.",12,MUTED,
+                      wraplength=810).pack(anchor="w",pady=(4,8))
+            self.progress_row=strip(top)
+            self.activity=label(self.progress_row,"Ready   /   No files selected",12,CYAN,True)
+            self.activity.pack(side="left")
+            self.stop_button=button(self.progress_row,"Cancel check",self.cancel)
+            self.progress=ttk.Progressbar(top,orient="horizontal",mode="determinate",maximum=100)
+            self.progress.pack(fill="x",pady=(5,0))
+            self.pickers=[]
+            grid=strip(self.content)
+            for i,(role,(name,source,digest,size)) in enumerate(MUSE_FILES.items()):
+                grid.columnconfigure(i%2,weight=1,uniform="artifacts")
+                card=panel(grid,13)
+                card.grid(row=i//2,column=i%2,sticky="nsew",padx=(0,6) if i%2==0 else (6,0),pady=(0,10))
+                bar=strip(card)
+                label(bar,name,15,FG,True).pack(side="left")
+                item=recent.get(role)
+                status=muse_status(item)
+                color=MINT if status=="Matched" else (MUTED if not item else GOLD)
+                badge(bar,status,color).pack(side="right")
+                label(card,source,12,CYAN,wraplength=360).pack(anchor="w",pady=(7,4))
+                label(card,"Expected SHA-256    "+digest[:16]+"…"+digest[-8:],11,MUTED).pack(anchor="w")
+                extra=f"Expected size    {size:,} bytes" if size else "SHA-256 comparison"
+                if item:
+                    extra=f"{item['size']:,} bytes    ·    {item['at'][:10]} UTC"
+                    if not item["nameMatches"]:
+                        extra+="    ·    renamed"
+                label(card,extra,12,MUTED).pack(anchor="w",pady=(4,9))
+                bar=strip(card)
+                picker=button(bar,"Check again" if item else "Choose file",lambda r=role:self.choose(r))
+                picker.pack(side="left")
+                self.pickers.append(picker)
+                button(bar,"Details",lambda k=role,c=item:self.details(k,c)).pack(side="right")
+
+        def details(self, role, item):
+            title,source,digest,size=MUSE_FILES[role]
+            values=[("Expected file",source),("Expected SHA-256",digest)]
+            if size:
+                values.extend([("Pinned bytes",f"{size:,}"),("Vision revision",VISION_REVISION)])
+            if role=="cuda":
+                values.append(("Declared library names",", ".join(sorted(CUDA_REQUIRED))))
+            if item:
+                values.extend([("Selected bytes",f"{item['size']:,}"),("Observed SHA-256",item["sha256"]),
+                               ("Comparison",muse_status(item)),("At",item["at"]),
+                               ("Reference SHA-256",item["reference"])])
+            text="\n\n".join(f"{key}\n{value}" for key,value in values)
+            self.readonly(title,text)
+
+        def readonly(self,title,text):
+            win=tk.Toplevel(self)
+            win.title(title)
+            win.configure(bg=PANEL,padx=16,pady=16)
+            win.transient(self.winfo_toplevel())
+            label(win,title,17,FG,True).pack(fill="x",pady=(0,12))
+            pane=strip(win)
+            reader=tk.Text(pane,wrap="word",height=19,width=78,padx=13,pady=12,bg=DEEP,
+                           fg=FG,selectbackground="#345669",relief="flat",font="TkFixedFont")
+            scroll=ttk.Scrollbar(pane,orient="vertical",command=reader.yview)
+            reader.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right",fill="y")
+            reader.pack(side="left",fill="both",expand=True)
+            reader.insert("1.0",text)
+            reader.config(state="disabled")
+            button(win,"Close",win.destroy).pack(anchor="e",pady=(12,0))
+            win.bind("<Escape>", lambda e:win.destroy())
+
+        def cancel(self):
+            self.stop_check()
+            self.display("Check files")
+            self.activity.config(text="Cancelled   /   No receipt added",fg=GOLD)
+
+        def choose(self,role):
+            if self.worker_cancel is not None:
+                return
+            path=filedialog.askopenfilename(parent=self,title="Check "+MUSE_FILES[role][0])
+            if not path:
+                return
+            self.start_check(role,Path(path))
+
+        def start_check(self,role,path):
+            self.stop_check()
+            finished=queue.SimpleQueue()
+            cancelled=threading.Event()
+            self.worker_cancel=cancelled
+            latest=[0.]
+            title=MUSE_FILES[role][0]
+            for b in self.pickers:
+                b.configure(state="disabled")
+            self.stop_button.pack(side="right")
+            self.activity.config(text="Reading   /   "+title,fg=CYAN)
+            self.progress.config(value=0)
+
+            def progress(fraction):
+                if cancelled.is_set():
+                    raise InterruptedError("Cancelled")
+                latest[0]=fraction
+
+            def run():
+                try:
+                    completed=muse_check_file(role,path,progress)
+                except Exception as exc:
+                    completed=exc
+                finished.put(completed)
+
+            def poll():
+                self.pending=None
+                if cancelled.is_set():
+                    return
+                try:
+                    result=finished.get_nowait()
+                except queue.Empty:
+                    self.activity.config(text=f"{title}   /   {latest[0]:.1%} read")
+                    self.progress.config(value=latest[0]*100)
+                    self.pending=self.after(60,poll)
+                    return
+                self.worker_cancel=None
+                if isinstance(result,Exception):
+                    self.display("Check files")
+                    self.activity.config(text="Check interrupted   /   No receipt added",fg=GOLD)
+                    messagebox.showerror("Cannot check file",str(result),parent=self)
+                    return
+                muse_log(self.project,result)
+                text=title+"   /   "+muse_status(result)
+                self.commit("Muse receipt · "+text)
+                self.display("Check files")
+                self.activity.config(text=text,fg=MINT if muse_status(result)=="Matched" else GOLD)
+                self.progress.config(value=100)
+            threading.Thread(target=run,daemon=True).start()
+            self.pending=self.after(40,poll)
+
+        def reference(self):
+            box=panel(self.content,16)
+            box.pack(fill="x",pady=(0,12))
+            top=strip(box)
+            label(top,MODEL_ALIAS,18,FG,True).pack(side="left")
+            button(top,"Export manifest",lambda:self.save_json("muse-reference.json",muse_manifest())).pack(side="right")
+            button(top,"Compare file",self.compare,True).pack(side="right",padx=7)
+            label(box,"Compare exported JSON or the tracked declarations in a local copy of muse_engine.py. "
+                      "The comparison never imports the selected file or changes project settings.",12,MUTED,
+                      wraplength=810).pack(anchor="w",pady=(10,6))
+            self.comparison=label(box,"No comparison yet",13,CYAN,True,wraplength=805)
+            self.comparison.pack(anchor="w",pady=5)
+            for title,rows in [
+                    ("Source and version",[("Source",MUSE_REFERENCE_REPO+"   /   forge/muse_engine.py"),
+                      ("Revision",MUSE_REFERENCE_REV),("Reference SHA-256",muse_reference_id()),
+                      ("Source dependency",MUSE_ENTROPY_MODULE+"   ·   recorded only")]),
+                    ("Artifact references",[("Model",MUSE_GGUF),("DFlash",DRAFT_NAME),("Vision",VISION_FILE),
+                      ("Vision revision",VISION_REVISION),("Vision bytes",f"{VISION_BYTES:,}"),
+                      ("CUDA archive",CUDA_ARCHIVE),("Libraries",", ".join(sorted(CUDA_REQUIRED)))])]:
+                frame=panel(self.content,14)
+                frame.pack(fill="x",pady=(0,10))
+                label(frame,title,15,FG,True).pack(fill="x",pady=(0,6))
+                for key,value in rows:
+                    row=strip(frame,4)
+                    label(row,key,12,MUTED,width=23).pack(side="left")
+                    label(row,value,12,FG,wraplength=655).pack(side="left",anchor="w")
+            button(self.content,"View all reference values",lambda:self.readonly("Pinned reference",
+                       json.dumps(muse_manifest(),indent=2))).pack(anchor="e")
+
+        def compare(self):
+            path=filedialog.askopenfilename(parent=self,title="Select reference data",
+                        filetypes=[("Reference","*.json *.py"),("All files","*")])
+            if not path:
+                return
+            try:
+                result=muse_compare(Path(path))
+                changes=result["changes"]
+                message=f"{result['scope']}   /   "+(f"{len(changes)} difference(s)" if changes else "Matched")
+                self.comparison.config(text=message,fg=GOLD if changes else MINT)
+                self.readonly("Comparison",message+"\n\nSelected file SHA-256\n"+result["sha256"]+
+                             "\n\n"+"\n".join(changes)+"\n\nOnly tracked values are compared. Use Check files for exact byte identity.")
+            except (ValueError,OSError,RecursionError) as exc:
+                self.comparison.config(text="Comparison unavailable",fg=GOLD)
+                messagebox.showerror("Cannot compare",str(exc),parent=self)
+
+        def save_json(self,name,data):
+            path=filedialog.asksaveasfilename(parent=self,initialfile=name,defaultextension=".json")
+            if not path:
+                return
+            try:
+                with Path(path).open("xb") as out:
+                    out.write((json.dumps(data,indent=2,ensure_ascii=False)+"\n").encode("utf-8"))
+                self.notify("Saved "+name)
+            except FileExistsError:
+                self.notify("File already exists. Choose a new name.")
+            except OSError as exc:
+                messagebox.showerror("Export failed",str(exc),parent=self)
+
+        def history(self):
+            box=panel(self.content,16)
+            box.pack(fill="x")
+            row=strip(box)
+            label(row,"Receipt history",17,FG,True).pack(side="left")
+            items=self.state_data["checks"]
+            if items:
+                button(row,"Export receipts",lambda:self.save_json("muse-receipts.json",
+                       muse_receipts(self.project)),True).pack(side="right")
+            label(box,"Latest 120 completed checks. Double-click a row for both hashes. "
+                      "Exports omit local paths, reviewer notes and file contents.",12,MUTED,
+                      wraplength=810).pack(anchor="w",pady=(9,12))
+            if not items:
+                self.empty=label(box,"No checks saved in this project. Select a local artifact in Check files.",14,CYAN)
+                self.empty.pack(anchor="w",pady=12)
+                return
+            frame=strip(box)
+            cols=("When (UTC)","Artifact","Result","Bytes","Observed SHA-256")
+            table=ttk.Treeview(frame,columns=cols,show="headings",height=13,selectmode="browse")
+            for name,width in zip(cols,(158,128,120,110,172)):
+                table.heading(name,text=name,anchor="w")
+                table.column(name,width=width,anchor="w")
+            sb=ttk.Scrollbar(frame,orient="vertical",command=table.yview)
+            table.configure(yscrollcommand=sb.set)
+            sb.pack(side="right",fill="y")
+            table.pack(side="left",fill="both",expand=True)
+            table.tag_configure("ok",foreground=MINT)
+            table.tag_configure("changed",foreground=GOLD)
+            for idx,item in enumerate(items):
+                result=muse_status(item)
+                table.insert("","end",iid=str(idx),values=(item["at"][:19].replace("T"," "),
+                           MUSE_FILES[item["role"]][0], result, f"{item['size']:,}", item["sha256"][:18]+"…"),
+                           tags=("ok" if result=="Matched" else "changed",))
+            def inspect(event):
+                if table.selection():
+                    c=items[int(table.selection()[0])]
+                    self.details(c["role"],c)
+            table.bind("<Double-1>",inspect)
+            table.bind("<Return>",inspect)
+
+
+    def muse_self_checks(check,rejected):
+        # Synthetic payloads exercise the comparator without model binaries or downloads.
+        base=muse_manifest()
+        check(list(PROFILES)==["fast","studio","deep"] and
+              [v["context"] for v in PROFILES.values()]==[32768,65536,131072],"Muse profile limits")
+        check(all(re.fullmatch("[a-f0-9]{64}",v[2]) for v in MUSE_FILES.values()),"Muse digest format")
+        changed=copy.deepcopy(base)
+        changed["pins"]["PROFILES"]["deep"]["initial"]+=1
+        fields=muse_differences(base,changed)
+        check(len(fields)==1 and "PROFILES.deep.initial" in fields[0],"Muse single-field comparison")
+        declarations=b'import quantum_entropy\nCUDA_ARCHIVE="test"\nCUDA_URL="prefix/"+CUDA_ARCHIVE\n'
+        fields=muse_source_pins(declarations + b'VISION_BYTES = unknown_function()\nraise RuntimeError()')
+        check(fields["imports_quantum_entropy"] and fields["CUDA_URL"]=="prefix/test" and
+              fields["VISION_BYTES"] is None,"Muse source comparison reads declarations only")
+        check(rejected(lambda:muse_source_pins(b'MODEL_ALIAS="a"\nMODEL_ALIAS="b"')),"Muse duplicate declarations")
+        project=sample_project()
+        check(muse_state(project)["profile"]=="fast","Muse default for earlier projects")
+        state=muse_state(project)
+        state.update(profile="studio",forecast=dict(source="manual",manual=1200,output=500,headroom=10))
+        check(decode_project(encode_project(project))["muse"]==state,"Muse plan persistence")
+        estimate=muse_estimate("fast",1200,500,10,tps=100,token_price=0,gpu_price=0)
+        check(estimate["reserved"]==3277 and estimate["billable"]==3748 and
+              estimate["seconds"]==37.48 and estimate["fits"],"Muse forecast arithmetic")
+        check(not muse_estimate("fast",1,16001,0)["fits"] and not muse_estimate("deep",130000,1)["fits"],
+              "Muse output and context bounds")
+        check(rejected(lambda:muse_estimate("studio",-1,1)) and
+              rejected(lambda:muse_estimate("studio",0,1,tps=0)),"Muse invalid forecast rejection")
+        receipt=dict(role="vision", size=VISION_BYTES, sha256=VISION_SHA256, at=stamp(),
+                     reference=muse_reference_id(), nameMatches=False)
+        check(muse_status(receipt)=="Matched" and muse_status(dict(receipt,size=1))=="Size differs",
+              "Muse vision size and digest rules with synthetic metadata")
+        check(muse_status(dict(receipt,sha256="0"*64))=="Hash differs" and
+              muse_status(dict(receipt,reference="1"*64))=="Older reference","Muse receipt drift")
+        for _ in range(122):
+            muse_log(project,dict(receipt))
+        check(len(state["checks"])==120,"Muse receipt retention")
+        check("records" not in muse_receipts(project) and
+              rejected(lambda:muse_validate({"muse":dict(state,checks=[dict(receipt,path="private")])})),
+              "Muse receipt export fields")
+        check(thaw(freeze(project,"Receipt check"))["muse"]==state,"Muse milestone restore")
+
+
     # Native shell. All imports below are confined to the --studio entry point.
     from tkinter import filedialog, messagebox, simpledialog, ttk
     from tkinter import font as tkfont
@@ -3496,11 +4319,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             logo.create_text(55, 28, anchor="w", text="Daybreak", fill=FG, font=(UI_FONT,-21,"bold"))
             logo.create_text(56, 48, anchor="w", text="REVIEW STUDIO", fill=MUTED, font=(UI_FONT,-10,"bold"))
             for i, page in enumerate(PAGES):
-                if i in (0, 4, 6):
-                    text = {0:"WORKSPACE", 4:"OPERATIONS", 6:"PROJECT"}[i]
+                if i in (0, 4, 7):
+                    text = {0:"WORKSPACE", 4:"OPERATIONS", 7:"PROJECT"}[i]
                     label(self.rail, text, 10, MUTED, True).pack(fill="x", padx=20, pady=(15, 7))
                 current = self.page == page
-                tk.Button(self.rail, text=f"{i+1:02}     {page}", anchor="w", padx=14, pady=10,
+                tk.Button(self.rail, text=f"{i+1:02}     {page}", anchor="w", padx=14, pady=8,
                           bg="#12352f" if current else DEEP, fg=MINT if current else "#b2c1d7",
                           activebackground=EDGE, activeforeground=FG, font=(UI_FONT,-14,"bold" if current else "normal"),
                           relief="flat", bd=0, highlightthickness=0, cursor="hand2",
@@ -3533,11 +4356,15 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.paper.xview_moveto(0)
             row = strip(self.body, (0,15))
             title = {"Atlas":"Review atlas","Budget":"Token budget","Context":"Review context",
-                     "Capture":"Evidence capture","Orchestra":"Model orchestra","Chronicle":"Review chronicle",
+                     "Capture":"Evidence capture","Orchestra":"Model orchestra","Muse":"Muse Glimmer","Chronicle":"Review chronicle",
                      "Reports":"Reports and receipts","Settings":"Workspace settings"}[page]
             label(row, title, 26, FG, True).pack(side="left")
             button(row, "＋  Milestone", self.snapshot).pack(side="right")
-            if page in {"Context","Budget","Orchestra","Capture","Chronicle"}:
+            if page in ("Muse", "Orchestra"):
+                target = "Muse" if page=="Orchestra" else "Orchestra"
+                button(row, "Muse settings" if target=="Muse" else "Compare reviews",
+                       lambda: self.show(target)).pack(side="right", padx=8)
+            if page in {"Context","Budget","Orchestra","Muse","Capture","Chronicle"}:
                 self.record_strip()
             common = (self.body, self.p, self.r, self.commit, self.notify)
             if page == "Atlas":
@@ -3550,6 +4377,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.desk = CaptureDesk(*common, lambda i:self.show("Capture",i), lambda:self.show("Context"))
             elif page == "Orchestra":
                 self.desk = ModelDesk(*common)
+            elif page == "Muse":
+                self.desk = MuseDesk(*common)
             elif page == "Chronicle":
                 self.chronicle()
             elif page == "Reports":
@@ -3600,7 +4429,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                     if value in name.lower():
                         lst.insert("end", "   →   "+name)
                         choices.append(lambda n=name:self.show(n))
-                target = self.page if self.page in ("Context","Capture","Budget","Chronicle","Orchestra") else "Context"
+                target = self.page if self.page in ("Context","Capture","Budget","Chronicle","Orchestra","Muse") else "Context"
                 for i, r in sorted(enumerate(self.p["records"]), key=lambda v:not v[1].get("pinned")):
                     if value in " ".join(str(r[k]) for k in ("id","path","owner","rule","title")).casefold():
                         lst.insert("end", ("   ★   " if r.get("pinned") else "        ")+r["id"]+"    "+short(r["path"],48))
@@ -4346,6 +5175,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             except ValueError:
                 return True
             return False
+        muse_self_checks(check,rejected)
         p=sample_project()
         check(decode_project(encode_project(p))==p, "project round trip")
         check(len(aggregate(p))==42, "file grouping")
@@ -4389,9 +5219,21 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
     def studio_entry(argv):
         parser=argparse.ArgumentParser(prog="main.py --studio",description="Native offline review of existing reports.")
         parser.add_argument("report",nargs="?",type=Path,help="Existing JSON, SARIF, Markdown or text report")
-        parser.add_argument("--self-test",action="store_true",help="Run synthetic application checks without a display")
-        parser.add_argument("--capsule",type=Path,help="Write a ZIP of synthetic Studio checks, logs and a version manifest")
+        mode=parser.add_mutually_exclusive_group()
+        mode.add_argument("--muse-manifest",action="store_true",help="Print the offline Muse reference as JSON")
+        mode.add_argument("--muse-compare",type=Path,metavar="FILE",help="Compare a manifest or Muse Python reference without executing it")
+        mode.add_argument("--muse-check",metavar=("ROLE","FILE"),nargs=2,
+                          help="Check one file against a pin. Roles are "+", ".join(MUSE_FILES))
+        mode.add_argument("--self-test",action="store_true",help="Run synthetic application checks without a display")
+        mode.add_argument("--capsule",type=Path,help="Write a ZIP of synthetic Studio checks, logs and a version manifest")
         args=parser.parse_args(argv)
+        if args.muse_manifest or args.muse_compare or args.muse_check:
+            if args.report:
+                parser.error("Choose either a review report or a Muse comparison.")
+            try:
+                return muse_cli(args)
+            except (ValueError,OSError,RecursionError) as exc:
+                parser.error(str(exc))
         if args.capsule:
             try:
                 return regression_capsule(args.capsule)
