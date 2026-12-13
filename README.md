@@ -1,6 +1,224 @@
 # Daybreak Super Scanner
 
-`main.py` is now the unified launcher for three interfaces. Its scanner core runs
+## Native Review Studio
+
+**One Python file. Six connected workspaces. No Daybreak API needed.**
+
+Open an existing report, select a file on the terrain, and follow its review through
+a decision, an evidence receipt and a dated milestone. The Studio runs locally.
+Its model panels accept saved reviews, and its GPU panel is a planner. It does
+not contact a provider, execute supplied artifacts or validate exploits.
+
+### Start here
+
+```bash
+python3 main.py --studio
+python3 main.py --studio existing-report.json
+```
+
+Use Python 3.10 or later with Tk and a desktop display. The review workspace
+lives in [main.py](main.py). It needs no browser, JavaScript, API credentials or
+third-party GUI package. The optional `cryptography` package enables encrypted
+project backups. The existing CustomTkinter application also has a **Review Studio**
+tab that opens the same native window. Its separate dependencies still apply.
+
+1. **Try the sample.** Rotate the terrain, switch to Coverage, and press Play.
+   The two states in the sample are synthetic. Opening your own report replaces
+   the sample.
+2. **Bring in a report.** Choose **Import report** for Daybreak JSON, a Codex
+   findings export, SARIF 2.1.0, or a text or Markdown review. Use **Open** for a
+   saved Studio project. The workspace accepts up to 5,000 records and 10 MiB
+   per input report.
+3. **Pick a block.** The inspector shows the current record, owner, linked
+   evidence, assessment count and allowance. Open Context for other records in
+   that file. The file index reaches obscured blocks and other groups of 500.
+4. **Make a decision.** Use **Context → Edit review**, then **Capture** to link
+   evidence. Resolve or accept the record with a written decision. Review the
+   summary before approving a local handoff under **Reports**.
+5. **Save the project.** Choose a passphrase for an encrypted copy. Keep original
+   artifacts and a trusted copy of their receipts separately. A milestone is
+   retained inside a project, so save the project to keep it across sessions.
+
+### How the workspaces connect
+
+| Workspace | Main control | What changes |
+| --- | --- | --- |
+| **Atlas** | Rotate, zoom, click, Shift-drag | Select a file, pin a group or paint a budget |
+| **Budget** | File slider and operation plan | Change allowances, record usage and estimate costs |
+| **Context** | Folder tree and section minimap | Annotate, cite, cache an excerpt or document a decision |
+| **Capture** | Evidence graph and radar | Link notes, commits, screenshots and test receipts |
+| **Orchestra** | Review columns and memory plan | Compare saved assessments and plan sequential jobs |
+| **Chronicle** | Milestone slider and review comparison | Compare, replay or restore a checkpoint |
+| **Reports** | Export cards and approval control | Write a local report, evidence index or approved handoff |
+| **Settings** | Display controls and automatic outputs | Change contrast, compact mode and local persistence |
+
+### Reading the terrain
+
+Each block represents a file mentioned in the report. Blocks sharing a directory
+sit together. Footprint is decorative. Height follows the chosen metric unless
+**Use recorded file size for height** is selected. That option uses the square
+root of relative file size. A missing size gets minimum height. Report paths
+are labels and are never opened to infer sizes.
+
+**Decisions** combines the following states. The first applicable rule wins.
+
+| Color | Meaning |
+| --- | --- |
+| 🟪 Violet | Contradictory decision labels or divergent reviews |
+| 🟩 Emerald | Every record for the file is resolved |
+| 🟦 Cyan | All records are closed, including accepted decisions |
+| 🟥 Crimson | A reported critical item is present in a file still under review |
+| ⬜ Silver | Reported severity is unknown |
+| 🟨 Amber | No supporting items are linked |
+| 🟧 Orange | Documentation or remediation is pending |
+
+The independent **Severity** layer shows the highest supplied severity for a file,
+including closed records. Prefer Daybreak JSON for exact levels. Where SARIF
+provides only a level, error maps to High, warning to Medium, and note or none to
+Info. The original level remains in the record. **Coverage** counts resolved and
+accepted records. **Evidence** measures documentation completeness. **Ownership**
+uses stable colors for owner labels. **Usage** and **Repetition** use recorded
+tokens. No layer predicts undiscovered issues.
+
+### Feature checklist
+
+Checked items describe behavior provided by this build. Open items identify
+limits or missing live integrations. The checklist records implementation
+status, not a certification of every display configuration.
+
+#### 1–6 · Visual review
+
+- [x] **01 · Severity surface.** Graded tile heights and shaded faces display existing labels.
+- [x] **02 · Coverage heatmap.** File closure ratios distinguish partial from completed review.
+- [x] **03 · Repository terrain.** Group by folder, rotate, zoom and switch to supplied file sizes.
+- [x] **04 · Evidence overlay.** Compare documentation quality and inspect linked item counts.
+- [x] **05 · Uncertainty shading.** Enable subdued colors and hatching for disputed, unknown or unsupported entries.
+- [x] **06 · Revision playback.** Compare compatible saved reports and animate severity or closure over labeled milestones. No Git history is fetched.
+
+#### 7–12 · Token planning
+
+- [x] **07 · File wallets.** One allowance per file across all associated records.
+- [x] **08 · Token painting.** Click a block or Shift-drag a region to apply a limit. Escape ends paint mode.
+- [x] **09 · Budget redistribution.** Release unused tokens on closure and balance available funds among open files.
+- [x] **10 · Reusable briefs.** Save deterministic text excerpts with section citations and content hashes.
+- [x] **11 · Usage heatmaps.** Inspect logged allowance use and repeated-input ratios. Input and output are recorded separately.
+- [x] **12 · Cost simulator.** Estimate token cost, GPU time and hourly rental cost from editable rates.
+
+| Operation | Initial allocation |
+| --- | ---: |
+| Project documentation | 20,000 |
+| Existing evidence organization | 25,000 |
+| File review summaries | 40,000 |
+| Remediation explanations | 35,000 |
+| Independent patch review | 30,000 |
+| Final report | 15,000 |
+| Emergency reserve | 15,000 |
+| **Total** | **180,000** |
+
+The operation plan and file wallets describe the same pool. The simulator
+excludes the reserve. Estimated seconds equal active tokens divided by the
+entered throughput. Combined cost includes the blended price per million tokens
+and estimated GPU hours times the entered hourly rate. Use a zero rate for any
+cost that does not apply. File limits cannot fall below logged usage. A region
+that would exceed the pool is rejected as a unit. These are local planning limits,
+with no outside billing enforcement.
+
+#### 13–18 · Context and navigation
+
+- [x] **13 · Document sections.** Prefer headings, paragraphs and sentences, with a bounded fallback for long uninterrupted text.
+- [x] **14 · Nested explorer.** Traverse folders, files, records, notes, bookmarks and evidence.
+- [x] **15 · Section passport.** Inspect the project citation, format version, SHA-256 digest, history and token charges.
+- [x] **16 · Context minimap.** Click or drag to jump through annotated report sections.
+- [x] **17 · Content cache.** Reuse saved briefs for unchanged text in a project, including after reopening.
+- [x] **18 · Cross-references.** Copy a citation such as `DB-0001·01` into a note and follow it within that project.
+
+#### 19–24 · Evidence and history
+
+- [x] **19 · Capture cards.** Pin and reuse comments, existing test outputs, screenshot receipts and change references. File contents are excluded.
+- [x] **20 · Evidence graph.** Follow the selected record’s links to supporting cards.
+- [x] **21 · Activity replay.** Scrub events for saved decisions, reviews and evidence changes. The log retains the latest 1,500 actions.
+- [x] **22 · Freeze frames.** Store digest-checked state under a revision label and take a recovery checkpoint before restoring. These are application-level snapshots. Store trusted copies separately for tamper resistance.
+- [x] **23 · Disagreement checks.** Compare structured review verdicts, imported statuses, decision labels and closure status. Free-form text is not interpreted automatically.
+- [x] **24 · Completeness radar.** Track provenance, summary, owner, decision and hashed test evidence as five equal checks.
+
+#### 25–30 · Models and cloud operations
+
+- [ ] **25 · Hosted Muse Glimmer librarian.** Local glossary, cached excerpts and approved handoffs work offline. No DigitalOcean service is provisioned.
+- [x] **26 · Model parliament.** Compare dated work through independent Local Codex, Muse Glimmer and OpenAI note columns. Import text or paste it, assign verdicts and approve individual exports.
+- [ ] **27 · Live VRAM scheduler.** The local planner estimates fit, memory reserve, job duration and cooldown. Reordering and pause affect the plan only. There is no hardware telemetry or inference control.
+- [x] **28 · Local Codex continuity.** Import saved findings and notes, review decisions and export approved documentation without a Daybreak API. No account access is required.
+- [ ] **29 · Managed cloud regression environments.** A portable test capsule runs built-in Studio checks in a temporary working directory on the current machine. It does not provision an isolated cloud machine.
+- [x] **30 · Automatic local reporting.** Saved actions update the project log and documentation state. Enable automatic progress HTML under Settings. Export the evidence index or approved records when needed.
+
+### Extra controls and safeguards
+
+- [x] Adjustable gradient midpoint, optional hatching, file-size elevation and compact layout.
+- [x] Synchronized terrain, file index, inspector and selected record across workspaces.
+- [x] Project-local layout preferences, record pins and section bookmarks.
+- [x] Live recalculation of manual token and VRAM inputs with per-model colors.
+- [x] Side-by-side decision comparison and milestone replay.
+- [x] Review handoff approval that expires when underlying decision data changes.
+- [x] Atomic project writes, optional encrypted backups and original-report checksum comparison.
+- [x] Portable, aggregate-only printable progress reports and a CSV token ledger.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl / Cmd + K | Find a file, owner, record or workspace |
+| Ctrl / Cmd + I | Import an existing report |
+| Ctrl / Cmd + O | Open a saved project |
+| Ctrl / Cmd + S | Save a project |
+| Ctrl / Cmd + M | Capture a milestone |
+| Shift-drag on terrain | Pin records, or paint allowances while the brush is active |
+| Escape | End painting |
+
+### Revision comparison and privacy
+
+**Chronicle → Compare new report** matches records by path and source identifier.
+Without an identifier, the key uses path, rule, line and title. Both sets must
+be identical and unambiguous. The operation preserves the prior milestone,
+updates reported severity and records the incoming status. Local decisions and
+original text remain intact. Import a changed record set as its own project.
+
+A project can hold up to 100 milestones. The full-project limit is 100 MiB and a
+single uncompressed checkpoint is limited to 48 MiB. The app can read earlier
+Studio v1 project files. Count-only milestones from that version support comparison,
+without full state restoration.
+
+Optional encryption uses AES-GCM with a passphrase of at least 12 characters.
+If required, install `cryptography` in the Python environment you use to run
+Studio. Unencrypted projects, exported milestones and optional autosaves contain
+review data. A passphrase on a manual backup does not encrypt separate exports.
+Paths, notes and model text may be sensitive. Check them before sharing. Keep the
+original evidence files and trusted digests separately.
+
+### Receipts and built-in checks
+
+The standalone receipt command records the file size, SHA-256 and 1 MiB block
+hashes for an existing report and optional tests and review notes. It refuses to
+overwrite an existing receipt. Supply the same roles on both commands.
+
+```bash
+python3 main.py --receipt create receipt.json --report report.json --tests results.xml --review notes.md
+python3 main.py --receipt check receipt.json --report report.json --tests results.xml --review notes.md --page 1
+python3 main.py --studio --self-test
+python3 main.py --studio --capsule studio-checks.zip
+```
+
+A receipt check covers all bytes even when showing one page. Exit codes are 0
+for a match, 1 for a mismatch and 2 for a usage or I/O error. The GUI’s file
+receipt export is a separate index format. A digest confirms byte consistency
+with the reference. It cannot establish that tests passed or that a reported
+issue is valid.
+
+The self-test uses synthetic inputs and needs Tk installed but no graphical
+display. The capsule contains a manifest with the source digest and version
+information, plus standard output and error logs. It only runs the built-in
+review checks. The temporary directory is a working directory, not a sandbox.
+Use a fresh ZIP filename each time.
+
+## Existing scanner interfaces
+
+`main.py` also launches the three existing scanner interfaces. Its scanner core runs
 14 local evidence engines without executing target code or sending source
 off-machine.
 

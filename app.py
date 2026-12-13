@@ -4,6 +4,8 @@ import html
 import json
 import os
 import queue
+import subprocess
+import sys
 import threading
 import concurrent.futures
 from enum import Enum
@@ -423,6 +425,14 @@ class App(ctk.CTk):
         self._build_review_tab(review)
         self._build_local_tab(local)
 
+        studio = self.tabs.add("Review Studio")
+        ctk.CTkLabel(studio, text="Daybreak Review Studio",
+                     font=ctk.CTkFont(size=22, weight="bold")).pack(pady=(48, 10))
+        ctk.CTkLabel(studio, text="Open the native review workspace, then import a saved report. "
+                     "The workspace runs offline in a separate window.", wraplength=540).pack(pady=8)
+        ctk.CTkButton(studio, text="Open Review Studio", width=200, height=38,
+                      command=self._open_review_studio).pack(pady=18)
+
         bottom = ctk.CTkFrame(self)
         bottom.grid(row=2, column=0, padx=12, pady=(6,12), sticky="ew")
         bottom.grid_columnconfigure(1, weight=1)
@@ -431,6 +441,12 @@ class App(ctk.CTk):
         self.progress = ctk.CTkProgressBar(bottom, mode="indeterminate")
         self.progress.grid(row=0, column=1, padx=8, pady=8, sticky="ew")
         self.progress.set(0)
+
+    def _open_review_studio(self):
+        try:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve().with_name("main.py")), "--studio"])
+        except OSError as exc:
+            messagebox.showerror("Review Studio", str(exc), parent=self)
 
     def _common_prompt_box(self, parent, row: int):
         ctk.CTkLabel(parent, text="Operator preference (untrusted, lower-priority than security protocol)").grid(row=row, column=0, columnspan=3, padx=8, pady=(8,2), sticky="w")
