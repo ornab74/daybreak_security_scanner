@@ -1,5 +1,14 @@
 # Daybreak Super Scanner
 
+## Documentation
+
+- [Future-model and maintainer handbook](docs/AI-MAINTAINER-GUIDE.md)
+- [Operator guide](docs/operator-guide.md)
+- [Credential setup](docs/credential-setup.md)
+- [Native UI installation and rendering recovery](docs/ui-installation.md)
+- [Security and encrypted storage](docs/security-and-storage.md)
+- [Provider and program integrations](docs/integrations.md)
+
 ## Native Review Studio
 
 Explore an existing report, review the evidence behind each decision, and
@@ -26,7 +35,7 @@ python3 main.py --studio existing-report.json
 ```
 
 The first command opens a small sample. The second imports your report.
-All ten Studio views live in [main.py](main.py). The optional `cryptography`
+All eleven unified views live in [main.py](main.py). The optional `cryptography`
 package enables encrypted project backups. You can also open Studio from the
 **Review Studio** tab in the CustomTkinter app, which has separate dependencies.
 
@@ -54,6 +63,7 @@ It does not contact a provider, execute supplied artifacts or validate exploits.
 
 | Workspace | Main control | What changes |
 | --- | --- | --- |
+| **Operations** | Scanners, manifests, KVMCTF Lab and provider shortcuts | Run bounded analysis and open shared configuration |
 | **Atlas** | Rotate, zoom, click, Shift-drag | Select a file, pin a group or paint a budget |
 | **Budget** | File slider and operation plan | Change allowances, record usage and estimate costs |
 | **Context** | Folder tree and section minimap | Annotate, cite, cache an excerpt or document a decision |
@@ -63,7 +73,36 @@ It does not contact a provider, execute supplied artifacts or validate exploits.
 | **Infinity Loop** | Reading list, timer and four trend charts | Resume reading and track changes to saved documentation |
 | **Chronicle** | Milestone slider and review comparison | Compare, replay or restore a checkpoint |
 | **Reports** | Export cards and approval control | Write a local report, evidence index or approved handoff |
-| **Settings** | Display controls and automatic outputs | Change contrast, compact mode and local persistence |
+| **Settings** | Services, models, credentials, display and automatic outputs | Configure providers and change workspace persistence and appearance |
+
+### Live inter-model Orchestra
+
+Section **06 · Orchestra** accepts exact custom OpenAI model IDs and an
+independent thinking level for each seat. Its bounded exchange is:
+
+1. **Scout draft** — source-grounded hypotheses and falsification checks.
+2. **Challenger review** — rejection of unsupported claims and ranked validation.
+3. **Scout revision** — disagreements preserved in a conservative validation matrix.
+
+The default KVMCTF pairing is `gpt-6.3-astra` at medium thinking with
+`gpt-5.6-sol` at medium thinking. Daybreak never silently substitutes another
+model. Separate Scout and Challenger panes display text deltas plus lifecycle
+events, elapsed time and delta counts. Each seat has visible thumbs feedback;
+feedback chosen during a run is attached to the final stage receipt.
+
+Choose a 3, 5, 7 or 9 turn budget. Longer runs pause at odd-turn checkpoints
+for an explicit continuation decision. **Stop · Send to Atlas** creates an
+unverified scan-surface record with evidence hashes and a next check rather
+than promoting a model claim. A three-wire PennyLane RGB controller maps recent
+feedback into a visible prompt-level exploration profile. It never represents
+quantum intelligence and never sends an unsupported API `temperature` to a
+reasoning model. Metadata-only stream events are logged privately under the
+Daybreak data directory.
+
+The gradient surface measures structural use of evidence, uncertainty, next
+checks, and challenge language; it is explicitly not a truth or severity
+score. Exchange JSON includes per-stage hashes and always remains
+`submission_ready: false` until independent runtime evidence exists.
 
 ### Gradient Atlas
 
@@ -582,11 +621,15 @@ python3 main.py --list-ideas
   responsive finding details, redacted source context, live rescans, severity and
   confidence filters, text search, three sort modes, baseline visibility, and
   timestamped JSON/SARIF export. Press `?` inside it for help.
-- `--gui` launches the CustomTkinter security workbench. Its **Local Super Scan**
-  tab runs the same 14 deterministic engines as CLI/TUI without an API key, with
-  severity/confidence filters, color-coded evidence, and JSON/SARIF export. The
-  other tabs retain the layered AI dependency, manifest, source, patch, and
-  adversarial-verification workflows.
+- `--gui` launches one unified green Operations shell. The former standalone
+  workbench is embedded there, so Command Center, **Local Super Scan**, KVMCTF
+  Lab, Vector Workbench, credentials, providers, and the Gradient Atlas no
+  longer open competing blue/green applications. **Self-scan Daybreak →
+  Gradient Atlas** runs the same 14 deterministic engines as CLI/TUI without
+  transmitting source, writes a local review artifact, and opens that evidence
+  in the Atlas in the same window. A clean scan is represented as coverage
+  evidence rather than fabricated findings or proof that no vulnerability
+  exists.
 
 ## Visual tour
 
@@ -1215,8 +1258,13 @@ The GUI also supports encrypted provider profiles through **Provider settings**.
 contains the provider label, HTTPS base endpoint, exact model identifier, protocol dialect,
 and API key. The complete JSON profile is encrypted as a single AES-256-GCM authenticated
 blob before SQLite receives it; SQLite stores only an integer ID, random nonce, ciphertext,
-and timestamp. The encryption key remains in the operating-system credential vault. This
-means even endpoint and model metadata are not exposed as plaintext database columns.
+and timestamp. The encryption key remains in the operating-system credential vault when one
+is available. On minimal Linux desktops without a credential service, Daybreak uses an
+owner-only local master-key file (0700 parent directory, 0600 key) and still stores each
+profile as an AES-256-GCM authenticated ciphertext. It migrates that key into the OS vault if
+one later becomes available. This means even endpoint and model metadata are not exposed as
+plaintext database columns, though the fallback inherits the security of the local user
+account and disk.
 
 Built-in starting points are:
 
@@ -1262,6 +1310,121 @@ handles `model_not_found` once and uses `gpt-4.1-mini` for the remainder of that
 session. Override this compatibility fallback with
 `DAYBREAK_FALLBACK_MODEL="your-model"`. Only model-availability errors trigger it;
 authentication, billing, permission, and invalid-request failures remain visible.
+
+## KVMCTF Lab
+
+The CustomTkinter workbench includes a **KVMCTF Lab** tab for an authorized
+Google KVMCTF research workflow. It can verify the configured DigitalOcean and
+OpenAI HTTP secrets, preview a non-GPU build node, provision that reviewed node
+after an explicit billing confirmation, and generate a schema-validated
+research plan through OpenAI.
+
+The Operations footer distinguishes service configuration from proof of a KVM finding. An
+online indicator means the OpenAI and DigitalOcean bindings are available to the app;
+**Check connections** performs the live authentication test. The mission receipt deliberately
+remains `defer` until `/dev/kvm`, the guest trigger, host impact, and upstream-mainline
+reproduction are separately demonstrated. No credential, public IP, or private key is written
+to that receipt.
+
+After **Check connections**, **Run full preflight** produces
+`/workspace/kvmctf-research/mission-preflight.json`. It reruns all 14 local scanner engines,
+validates the saved plan and conservative mission receipt, resolves and hashes every declared
+Linux source line, confirms the active analysis node, and records whether `/dev/kvm` is usable.
+`workflow_ready` describes those operational prerequisites only. `submission_ready` remains
+false until runtime guest reachability, host impact, and upstream-mainline reproduction have
+separate evidence.
+
+After a passing preflight, **Freeze evidence** writes the owner-only
+`/workspace/kvmctf-research/evidence-manifest.json`. The manifest hashes the bounded research
+plan, conservative mission receipt, and preflight into a deterministic artifact-set digest. It
+rejects symbolic links, missing files, paths outside the research directory, and oversized
+artifacts. A frozen manifest proves artifact integrity only: it retains `submission_ready=false`
+and `policy_decision=defer` until the runtime gates are independently satisfied.
+**Verify evidence** re-hashes every indexed artifact and writes the private
+`evidence-verification.json` receipt. It fails closed on missing files, links, paths outside the
+research root, duplicate records, size changes, digest changes, or a modified artifact-set hash.
+This detects drift relative to the local manifest; it is not a digital signature and does not
+prove authorship or exploitability.
+
+The **Gradient Research Atlas** turns that plan into an operational review
+surface. Every KVM subsystem is split into five independent edge classes:
+state transitions, lifetime, concurrency, validation asymmetry, and error
+unwinding. This makes progress granular instead of treating an entire subsystem
+as one checkbox. In the Atlas, the combined gradient is deliberately semantic:
+
+- horizontal movement is hypothesis closure (resolved or explicitly accepted);
+- vertical movement is evidence completeness (identity, summary, owner, decision
+  notes, and a hashed test receipt);
+- height can be switched independently to reading progress, evidence, usage, or
+  repetition, while unknown hypotheses remain visually marked as uncertain.
+
+Negative results count as useful work when they include the exact kernel
+revision, configuration, input or harness, outcome, and artifact hashes. The
+Atlas does not convert visual prominence into a vulnerability claim.
+
+The **Pressure** layer is intentionally inverted: tall, warm records are the
+ones missing runtime proof, not the ones presumed most severe. The inspector
+shows the highest-priority bounded experiment needed to reduce that pressure.
+Orchestra handoffs preserve this queue, so fluent model output cannot silently
+become evidence.
+
+The **Paths** layer turns individual hypotheses into a directed,
+dual-intelligence attack graph. Blocks are falsifiable gates rather than
+confirmed vulnerabilities. Warmth is missing proof, while height is
+**uncertainty-collapse leverage**: a tall gate is worth testing first because a
+negative result retires more downstream reasoning. Violet wires carry model
+inference and mint wires carry independently recorded human proof; dashed
+channels are weak. Selecting a gate exposes both channels, its leverage, and
+the next bounded experiment without blending model confidence into evidence.
+Ideas can be chained with typed `enables`, `fork`, and `falsifies` links.
+**Fork idea** preserves the parent and creates an evidence-empty alternative;
+**Capture PoC** opens the evidence dialog directly in PoC mode; the same
+workflow also distinguishes reproduction, runtime-proof, and crash-evidence
+receipts instead of flattening them into generic notes.
+Verified PoCs appear as mint satellite diamonds, while unhashed experiments
+remain cyan. A falsifying edge is allowed to collapse downstream reasoning but
+never deletes the underlying records or receipts.
+
+Configure these as Codex Cloud HTTP secrets, each limited to its named domain:
+
+- `DIGITAL_OCEAN_PAT` → `api.digitalocean.com`
+- `OPENAI_API_KEY` → `api.openai.com`
+
+AWS uses Signature Version 4, so a proxy-substituted HTTP secret is not enough:
+the client must possess signing credentials locally. Daybreak's centralized
+Credentials dialog accepts an access-key ID, secret, optional session token,
+and region as one AES-GCM encrypted record. Prefer short-lived IAM Identity
+Center or STS credentials, never the root user. **Check connections** calls
+only STS `GetCallerIdentity`; AWS resource creation is intentionally absent
+until identity, cost, and testing-policy boundaries have been reviewed.
+
+The same credentials hub includes read-only HackerOne and Bugcrowd connectors.
+HackerOne uses `HACKERONE_API_IDENTIFIER` and `HACKERONE_API_TOKEN`; Bugcrowd
+uses `BUGCROWD_API_TOKEN`. The Scope Desk reads visible programs and open work,
+normalizes only bounded summaries, and stores its latest snapshot as an
+AES-GCM-encrypted SQLite row. It cannot submit reports, mutate programs, clone
+repositories, or begin testing. Bugcrowd API availability depends on the API
+access granted to the account and fails visibly when the submissions resource
+is not exposed.
+
+Local secrets and application state are consolidated in
+`daybreak-vault.sqlite3`. SQLite supplies transactions and indexing; every
+payload is independently AES-GCM encrypted with its logical record key as AAD.
+Legacy encrypted JSON credentials and the older provider database are imported
+on first use without deleting their source files. Generic JSON evidence can be
+imported with `SecureVault.import_json()`; the original remains untouched so
+the operator can verify migration before any cleanup.
+
+The DigitalOcean node installs kernel build and analysis prerequisites. Standard
+Droplets do not guarantee nested virtualization, so the tab treats them as
+build/analysis nodes. Run local exploit validation only on an operator-owned KVM
+host or in the official KVMCTF guest during a reserved slot.
+
+Droplet creation is never automatic. The GUI displays the complete non-secret
+request and asks for confirmation immediately before the billable API call. A
+DigitalOcean SSH key ID is required; **Check connections** authenticates both
+services, inventories active nodes, and selects an existing `daybreak…` key for
+the reviewed request without displaying any private key material.
 
 ## Production hardening ideas
 

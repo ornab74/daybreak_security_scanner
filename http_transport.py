@@ -4,6 +4,7 @@ from __future__ import annotations
 import email.utils
 import os
 import random
+import ssl
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -38,7 +39,13 @@ class RetryPolicy:
 
 
 def build_httpx_client():
-    """Create the only HTTP connection pool used by the OpenAI SDK."""
+    """Create the only HTTP connection pool used by the OpenAI SDK.
+
+    Use the operating system trust store instead of certifi's private snapshot.
+    Managed desktops commonly install a local proxy CA in that store; retaining
+    full certificate verification avoids both false offline states and insecure
+    certificate-validation bypasses.
+    """
     import httpx
 
     timeout = httpx.Timeout(
@@ -57,8 +64,8 @@ def build_httpx_client():
         timeout=timeout,
         limits=limits,
         follow_redirects=False,
-        transport=httpx.HTTPTransport(retries=0),
         headers={"User-Agent": "Daybreak-Security-Workbench/4.1"},
+        verify=ssl.create_default_context(),
         trust_env=True,
     )
 
