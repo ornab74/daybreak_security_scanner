@@ -1,0 +1,76 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadEc2InventoryAndPricingInputs",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:Describe*",
+        "ec2:GetConsoleOutput"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "LaunchOnlyTaggedResearchBareMetal",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1",
+          "ec2:InstanceType": [
+            "m5zn.metal",
+            "c5n.metal"
+          ],
+          "aws:RequestTag/ManagedBy": "Daybreak",
+          "aws:RequestTag/Purpose": "Authorized-KVM-Research"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": [
+            "ManagedBy",
+            "Purpose",
+            "Name"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "TagOnlyAtResearchLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:us-east-1:*:instance/*",
+        "arn:aws:ec2:us-east-1:*:volume/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": "RunInstances",
+          "aws:RequestTag/ManagedBy": "Daybreak",
+          "aws:RequestTag/Purpose": "Authorized-KVM-Research"
+        }
+      }
+    },
+    {
+      "Sid": "ManageOnlyDaybreakInstances",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:StartInstances",
+        "ec2:StopInstances",
+        "ec2:RebootInstances",
+        "ec2:TerminateInstances"
+      ],
+      "Resource": "arn:aws:ec2:us-east-1:*:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:ResourceTag/ManagedBy": "Daybreak",
+          "ec2:ResourceTag/Purpose": "Authorized-KVM-Research"
+        }
+      }
+    }
+  ]
+}

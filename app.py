@@ -8,14 +8,63 @@ import subprocess
 import sys
 import threading
 import concurrent.futures
+import time
 from enum import Enum
 from pathlib import Path
 from tkinter import filedialog, messagebox
+
+
+_cloud_workspace = Path("/workspace")
+if (sys.platform.startswith("linux") and _cloud_workspace.is_dir()
+        and os.access(_cloud_workspace, os.W_OK)):
+    os.environ.setdefault("DAYBREAK_DATA_DIR", str(_cloud_workspace / ".daybreak-runtime"))
+
+
+def _prepare_linux_gui_home() -> Path | None:
+    """Give CustomTkinter a writable ~/.fonts before it selects a renderer.
+
+    Managed cloud desktops can expose a read-only account home. CustomTkinter
+    otherwise fails to install its shape font and silently drops to its visibly
+    degraded ``circle_shapes`` renderer.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    current_home = Path(os.path.expanduser("~"))
+    current_fonts = current_home / ".fonts"
+    if (current_fonts.is_dir() and os.access(current_fonts, os.W_OK)) or (
+        not current_fonts.exists() and os.access(current_home, os.W_OK)
+    ):
+        return current_home
+
+    choices = []
+    configured = os.getenv("DAYBREAK_GUI_HOME", "").strip()
+    if configured:
+        choices.append(Path(configured))
+    choices.extend((Path("/workspace/.daybreak-gui-home"), Path("/tmp/daybreak-gui-home")))
+    for candidate in choices:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(candidate, 0o700)
+            (candidate / ".fonts").mkdir(exist_ok=True, mode=0o700)
+            os.environ["HOME"] = str(candidate)
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
+DAYBREAK_GUI_HOME = _prepare_linux_gui_home()
 
 import customtkinter as ctk
 import nh3
 from openai import OpenAI
 from lockfiles import parse_dependency_file
+from customtkinter.windows.widgets.core_rendering import DrawEngine
+
+# A polygon fallback is materially cleaner than CustomTkinter's emergency
+# circle renderer if a platform still refuses the bundled shape font.
+if DrawEngine.preferred_drawing_method == "circle_shapes":
+    DrawEngine.preferred_drawing_method = "polygon_shapes"
 
 from manifest import build_manifest, infer_project_types, manifest_as_json
 from models import (
@@ -49,10 +98,23 @@ from prompts import (
 )
 from secure_store import (
     SecureStoreError,
+    SecureVault,
+    forget_aws_credentials,
     forget_api_key,
+    forget_bugcrowd_credentials,
+    forget_digitalocean_pat,
+    forget_hackerone_credentials,
+    has_saved_aws_credentials,
+    has_saved_bugcrowd_credentials,
+    has_saved_digitalocean_pat,
+    has_saved_hackerone_credentials,
     has_saved_key,
     load_api_key,
+    save_aws_credentials,
     save_api_key,
+    save_bugcrowd_credentials,
+    save_digitalocean_pat,
+    save_hackerone_credentials,
 )
 from provider_store import PROVIDER_PRESETS, ProviderProfile, ProviderStore, validate_profile
 from source_review import (
@@ -66,6 +128,41 @@ from source_review import (
     validate_unified_diff,
 )
 from http_transport import RetryPolicy, build_httpx_client, retry_call
+from gpu_infinity import (
+    DEFAULT_RECEIPT_PATH as DEFAULT_GPU_RECEIPT_PATH,
+    GpuInfinityClient,
+    atomic_private_json as write_private_gpu_json,
+    load_connection as load_gpu_connection,
+)
+from kvmctf_lab import (
+    DEFAULT_EVIDENCE_MANIFEST_PATH,
+    DEFAULT_EVIDENCE_VERIFICATION_PATH,
+    DEFAULT_PREFLIGHT_PATH,
+    DEFAULT_PLAN_PATH,
+    DEFAULT_RECEIPT_PATH,
+    DEFAULT_RESEARCH_ROOT,
+    KVM_VECTOR_CANDIDATES,
+    KVM_RESEARCH_INSTRUCTIONS,
+    AWSClient,
+    BugcrowdClient,
+    DigitalOceanClient,
+    DropletPlan,
+    HackerOneClient,
+    KvmResearchPlan,
+    credential_status,
+    format_plan,
+    format_research_plan,
+    format_vector_candidate,
+    load_kvm_research_plan,
+    research_prompt,
+    write_kvmctf_atlas_report,
+    write_kvm_evidence_manifest,
+    write_kvm_evidence_verification,
+    write_kvm_mission_receipt,
+    write_kvm_preflight,
+    write_kvm_research_plan,
+    write_vector_atlas_report,
+)
 from risk_gate import tune_future_risk
 from main import (
     ENGINE_DESCRIPTIONS,
@@ -77,7 +174,7 @@ from main import (
     scan as local_security_scan,
 )
 
-APP_TITLE = "Daybreak Security Workbench"
+APP_TITLE = "Daybreak Unified Security Operations"
 MODEL_CHOICES = {
     "GPT-5.6 Terra — standard API": "gpt-5.6-terra",
     "Daybreak Blue — approval required": "daybreak-blue-latest",
@@ -322,6 +419,16 @@ class DaybreakClient:
             effort="high",
         )
 
+    def build_kvmctf_plan(self, operator_focus: str) -> KvmResearchPlan:
+        return self._parse(
+            model=self._model(REVIEW_MODEL),
+            instructions=KVM_RESEARCH_INSTRUCTIONS,
+            prompt=research_prompt(operator_focus),
+            schema=KvmResearchPlan,
+            web=False,
+            effort="high",
+        )
+
     def close(self):
         try:
             self.client.close()
@@ -333,12 +440,19 @@ class DaybreakClient:
             pass
 
 
-class App(ctk.CTk):
-    def __init__(self):
-        super().__init__()
-        self.title(APP_TITLE)
-        self.geometry("1380x900")
-        self.minsize(1100, 760)
+class AppView(ctk.CTkFrame):
+    """Complete operations workbench, usable standalone or inside Studio."""
+
+    def __init__(self, master, *, embedded: bool = False, studio_navigate=None, studio_report_open=None):
+        super().__init__(master, corner_radius=0, fg_color="transparent")
+        self._window = master.winfo_toplevel()
+        self._embedded = embedded
+        self._studio_navigate = studio_navigate
+        self._studio_report_open = studio_report_open
+        if not embedded:
+            self._window.title(APP_TITLE)
+            self._window.geometry("1380x900")
+            self._window.minsize(1100, 760)
         ctk.set_appearance_mode("system")
         ctk.set_default_color_theme("blue")
 
@@ -354,16 +468,33 @@ class App(ctk.CTk):
         self.local_root: Path | None = None
         self.local_findings = []
         self.local_metadata: dict = {}
+        self._auto_open_local_atlas = False
         self.selected_source_file: Path | None = None
         self.provider_store = ProviderStore()
         self._api_base_url = "https://api.openai.com/v1"
         self._api_protocol = "responses"
+        self.kvm_research_plan = self._load_saved_kvm_plan()
+        self.kvm_binding_state = {"openai": False, "digitalocean": False}
+        self.kvm_readiness_state = {"openai": False, "digitalocean": False}
+        self.kvm_active_droplet = None
 
         self._build_ui()
         self.after(100, self._drain_events)
         self._refresh_key_status()
         self._apply_theme(self.theme_choice.get())
-        self.after(350, self._show_startup_if_needed)
+        if not embedded:
+            self.after(350, self._show_startup_if_needed)
+
+    def title(self, text: str) -> None:
+        """Keep existing status updates working when this is an embedded frame."""
+        self._window.title(text)
+
+    @staticmethod
+    def _load_saved_kvm_plan():
+        try:
+            return load_kvm_research_plan()
+        except (OSError, ValueError):
+            return None
 
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
@@ -378,12 +509,13 @@ class App(ctk.CTk):
         heading.grid_columnconfigure(0, weight=1)
         brand = ctk.CTkFrame(heading, fg_color="transparent")
         brand.grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(brand, text="DAYBREAK", font=ctk.CTkFont(size=20, weight="bold"), anchor="w").pack(anchor="w")
-        ctk.CTkLabel(brand, text="Security Workbench · local evidence + layered AI review", font=ctk.CTkFont(size=12), anchor="w").pack(anchor="w")
+        ctk.CTkLabel(brand, text="DAYBREAK // UNIFIED OPS", font=ctk.CTkFont(size=20, weight="bold"), anchor="w").pack(anchor="w")
+        ctk.CTkLabel(brand, text="Evidence atlas · layered AI review · authorized KVMCTF lab", font=ctk.CTkFont(size=12), anchor="w").pack(anchor="w")
         self.key_status = ctk.CTkLabel(heading, text="", corner_radius=10, width=105, height=28)
         self.key_status.grid(row=0, column=1, padx=6)
-        ctk.CTkButton(heading, text="Provider settings", command=self._open_provider_settings, width=130, fg_color="transparent", border_width=1).grid(row=0, column=2, padx=4)
-        ctk.CTkButton(heading, text="Setup", command=self._open_startup_wizard, width=82).grid(row=0, column=3, padx=(4,0))
+        ctk.CTkButton(heading, text="Credentials", command=self._open_credentials_settings, width=105, fg_color="transparent", border_width=1).grid(row=0, column=2, padx=4)
+        ctk.CTkButton(heading, text="Provider", command=self._open_provider_settings, width=92, fg_color="transparent", border_width=1).grid(row=0, column=3, padx=4)
+        ctk.CTkButton(heading, text="Setup", command=self._open_startup_wizard, width=82).grid(row=0, column=4, padx=(4,0))
 
         toolbar = ctk.CTkFrame(top, corner_radius=10)
         toolbar.grid(row=1, column=0, padx=14, pady=(0,10), sticky="ew")
@@ -392,7 +524,7 @@ class App(ctk.CTk):
         self.model_choice = ctk.StringVar(value="GPT-5.6 Terra — standard API")
         ctk.CTkOptionMenu(toolbar, values=list(MODEL_CHOICES), variable=self.model_choice, width=270).grid(row=0, column=1, padx=(0,12), pady=9)
         ctk.CTkLabel(toolbar, text="Theme", font=ctk.CTkFont(size=12, weight="bold")).grid(row=0, column=2, padx=(0,5), pady=9)
-        self.theme_choice = ctk.StringVar(value="Daybreak Midnight")
+        self.theme_choice = ctk.StringVar(value="Cyber Neon")
         ctk.CTkOptionMenu(toolbar, values=list(THEME_PALETTES), variable=self.theme_choice, command=self._apply_theme, width=165).grid(row=0, column=3, padx=(0,12), pady=9)
         self.model_status = ctk.CTkLabel(toolbar, text="Daybreak Blue requires provisioning", anchor="w")
         self.model_status.grid(row=0, column=4, padx=(0,8), pady=9, sticky="w")
@@ -408,7 +540,7 @@ class App(ctk.CTk):
         self.connection_panel.grid(row=3, column=0, padx=14, pady=(0,12), sticky="ew")
         self.connection_panel.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(self.connection_panel, text="API key", font=ctk.CTkFont(weight="bold")).grid(row=0,column=0,padx=(12,8),pady=10)
-        self.key_entry = ctk.CTkEntry(self.connection_panel, show="•", placeholder_text="Use saved key or enter a session key")
+        self.key_entry = ctk.CTkEntry(self.connection_panel, show="*", placeholder_text="Use saved key or enter a session key")
         self.key_entry.grid(row=0,column=1,padx=4,pady=10,sticky="ew")
         ctk.CTkButton(self.connection_panel, text="Save encrypted", command=self._save_key, width=120).grid(row=0,column=2,padx=4,pady=10)
         ctk.CTkButton(self.connection_panel, text="Forget", command=self._forget_key, width=80, fg_color="transparent", border_width=1).grid(row=0,column=3,padx=(4,12),pady=10)
@@ -416,26 +548,35 @@ class App(ctk.CTk):
 
         self.tabs = ctk.CTkTabview(self)
         self.tabs.grid(row=1, column=0, padx=12, pady=6, sticky="nsew")
+        command = self.tabs.add("Command Center")
         dep = self.tabs.add("Dependencies")
         man = self.tabs.add("Manifest")
         review = self.tabs.add("Deep Source Review")
         local = self.tabs.add("Local Super Scan")
+        self._build_command_center(command)
         self._build_dependency_tab(dep)
         self._build_manifest_tab(man)
         self._build_review_tab(review)
         self._build_local_tab(local)
 
+        kvm = self.tabs.add("KVMCTF Lab")
+        self._build_kvmctf_tab(kvm)
+
+        vectors = self.tabs.add("Vector Workbench")
+        self._build_vector_workbench(vectors)
+
         studio = self.tabs.add("Review Studio")
         ctk.CTkLabel(studio, text="Daybreak Review Studio",
                      font=ctk.CTkFont(size=22, weight="bold")).pack(pady=(48, 10))
-        ctk.CTkLabel(studio, text="Open the native review workspace, then import a saved report. "
-                     "The workspace runs offline in a separate window.", wraplength=540).pack(pady=8)
+        ctk.CTkLabel(studio, text="Open the local-evidence Atlas or Infinity Loop inside this unified window. "
+                     "Online tools remain configured in Operations.", wraplength=540).pack(pady=8)
         ctk.CTkButton(studio, text="Open Review Studio", width=200, height=38,
                       command=self._open_review_studio).pack(pady=18)
         ctk.CTkButton(studio, text="Open Infinity Loop", width=200, height=38,
                       command=lambda: self._open_review_studio(infinity=True)).pack(pady=(0, 8))
         ctk.CTkLabel(studio, text="Resume reading or start a timed review of saved documentation.",
                      wraplength=540).pack()
+        self.tabs.set("Command Center")
 
         bottom = ctk.CTkFrame(self)
         bottom.grid(row=2, column=0, padx=12, pady=(6,12), sticky="ew")
@@ -447,6 +588,9 @@ class App(ctk.CTk):
         self.progress.set(0)
 
     def _open_review_studio(self, infinity=False):
+        if self._studio_navigate is not None:
+            self._studio_navigate("Infinity Loop" if infinity else "Atlas")
+            return
         try:
             args = [sys.executable, str(Path(__file__).resolve().with_name("main.py")), "--studio"]
             if infinity:
@@ -454,6 +598,188 @@ class App(ctk.CTk):
             subprocess.Popen(args)
         except OSError as exc:
             messagebox.showerror("Review Studio", str(exc), parent=self)
+
+    def _build_command_center(self, parent):
+        for column in (0, 1):
+            parent.grid_columnconfigure(column, weight=1)
+        parent.grid_rowconfigure(3, weight=1)
+        hero = ctk.CTkFrame(parent, corner_radius=16, border_width=1)
+        hero.grid(row=0, column=0, columnspan=2, padx=8, pady=8, sticky="ew")
+        hero.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(hero, text="DAYBREAK MISSION CONTROL",
+                     font=ctk.CTkFont(size=24, weight="bold"), anchor="w").grid(
+                         row=0, column=0, padx=18, pady=(16, 2), sticky="w")
+        ctk.CTkLabel(
+            hero,
+            text="One surface for deterministic scanning, evidence review, cloud build nodes, and bounded AI research.",
+            font=ctk.CTkFont(size=13), anchor="w",
+        ).grid(row=1, column=0, padx=18, pady=(0, 16), sticky="w")
+        ctk.CTkButton(hero, text="Open KVM Research Atlas", width=190,
+                      command=self._open_kvm_research_atlas).grid(
+                          row=0, column=1, rowspan=2, padx=18, pady=16)
+
+        status_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        status_frame.grid(row=1, column=0, columnspan=2, padx=4, pady=4, sticky="ew")
+        for column in range(4):
+            status_frame.grid_columnconfigure(column, weight=1)
+        self.command_status_labels = {}
+        for column, (key, title, detail) in enumerate((
+            ("evidence", "EVIDENCE", "14 local engines"),
+            ("review", "REVIEW", "Atlas + Infinity Loop"),
+            ("openai", "OPENAI", "Structured research plans"),
+            ("cloud", "CLOUD LAB", "DigitalOcean build node"),
+        )):
+            card = ctk.CTkFrame(status_frame, corner_radius=12, border_width=1)
+            card.grid(row=0, column=column, padx=4, pady=4, sticky="nsew")
+            ctk.CTkLabel(card, text=title, font=ctk.CTkFont(size=12, weight="bold")).pack(
+                anchor="w", padx=12, pady=(10, 2))
+            label = ctk.CTkLabel(card, text=detail, font=ctk.CTkFont(size=11), anchor="w")
+            label.pack(anchor="w", padx=12, pady=(0, 10))
+            self.command_status_labels[key] = label
+
+        actions = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        actions.grid(row=2, column=0, padx=(8, 4), pady=8, sticky="nsew")
+        ctk.CTkLabel(actions, text="WORKSPACES", font=ctk.CTkFont(size=14, weight="bold")).pack(
+            anchor="w", padx=14, pady=(12, 8))
+        ctk.CTkButton(
+            actions,
+            text="Self-scan Daybreak  →  Gradient Atlas",
+            anchor="w",
+            command=self._start_daybreak_self_scan,
+        ).pack(fill="x", padx=12, pady=(0, 7))
+        ctk.CTkButton(
+            actions,
+            text="Authorized programs  →  Scope desk",
+            anchor="w",
+            command=self._open_program_dashboard,
+        ).pack(fill="x", padx=12, pady=(0, 7))
+        for label, target in (
+            ("Vector Workbench", "Vector Workbench"),
+            ("KVMCTF Lab", "KVMCTF Lab"),
+            ("Local Super Scan", "Local Super Scan"),
+            ("Deep Source Review", "Deep Source Review"),
+            ("Dependency Horizon", "Dependencies"),
+        ):
+            ctk.CTkButton(actions, text=label, anchor="w",
+                          command=lambda name=target: self.tabs.set(name)).pack(
+                              fill="x", padx=12, pady=4)
+        ctk.CTkButton(actions, text="Open Infinity Loop", anchor="w",
+                      command=lambda: self._open_review_studio(infinity=True)).pack(
+                          fill="x", padx=12, pady=(4, 12))
+
+        pipeline = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        pipeline.grid(row=2, column=1, padx=(4, 8), pady=8, sticky="nsew")
+        ctk.CTkLabel(pipeline, text="KVMCTF RESEARCH PIPELINE",
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(
+                         anchor="w", padx=14, pady=(12, 8))
+        for index, (title, note) in enumerate((
+            ("01 · Reproduce", "Pin host artifacts and guest-visible features"),
+            ("02 · Map", "Prioritize upstream guest-reachable KVM paths"),
+            ("03 · Experiment", "Run bounded harnesses and preserve crash evidence"),
+            ("04 · Validate", "Use owned KVM or the official reserved guest"),
+            ("05 · Disclose", "Freeze artifacts, hashes, and submission record"),
+        )):
+            row = ctk.CTkFrame(pipeline, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=3)
+            ctk.CTkLabel(row, text=title, width=112, anchor="w",
+                         font=ctk.CTkFont(weight="bold")).pack(side="left")
+            ctk.CTkLabel(row, text=note, anchor="w", wraplength=360).pack(side="left", fill="x", expand=True)
+
+        feed = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        feed.grid(row=3, column=0, columnspan=2, padx=8, pady=(0, 8), sticky="nsew")
+        feed.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(feed, text="OPERATIONS BRIEF", font=ctk.CTkFont(size=13, weight="bold")).grid(
+            row=0, column=0, padx=14, pady=(10, 2), sticky="w")
+        self.command_brief = ctk.CTkLabel(
+            feed,
+            text=("Current KVMCTF target: Linux v6.18.54 on Intel Xeon Gold 5222; Debian 12.5 guest "
+                  "with Linux 6.1.0-21. Eligible flaws must reproduce on upstream mainline."),
+            anchor="w", justify="left", wraplength=1020,
+        )
+        self.command_brief.grid(row=1, column=0, padx=14, pady=(2, 10), sticky="ew")
+        self._refresh_command_center()
+
+    def _refresh_command_center(self):
+        labels = getattr(self, "command_status_labels", {})
+        secrets = credential_status()
+        if "openai" in labels:
+            labels["openai"].configure(text="Ready" if secrets["openai"] else "Credential missing")
+        if "cloud" in labels:
+            labels["cloud"].configure(
+                text="Ready" if secrets["aws"] or secrets["digitalocean"] else "Credential missing"
+            )
+
+    def _open_program_dashboard(self):
+        window = ctk.CTkToplevel(self)
+        window.title("Authorized program scope desk")
+        window.geometry("820x650")
+        window.transient(self.winfo_toplevel())
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(2, weight=1)
+        ctk.CTkLabel(
+            window, text="AUTHORIZED PROGRAM SCOPE DESK",
+            font=ctk.CTkFont(size=21, weight="bold"), anchor="w",
+        ).grid(row=0, column=0, padx=22, pady=(20, 3), sticky="ew")
+        ctk.CTkLabel(
+            window,
+            text=("Read-only synchronization. Normalized summaries are cached as AES-GCM rows in the "
+                  "local SQLite vault. Repository cloning and active testing require an explicit scope decision."),
+            wraplength=760, justify="left", anchor="w",
+        ).grid(row=1, column=0, padx=22, pady=(0, 12), sticky="ew")
+        output = ctk.CTkTextbox(window, font=("Courier", 12))
+        output.grid(row=2, column=0, padx=22, pady=8, sticky="nsew")
+        output.insert("1.0", "Press Sync read-only APIs after configuring platform credentials.\n")
+        self.program_output = output
+
+        def start_sync():
+            output.delete("1.0", "end")
+            output.insert("end", "Synchronizing read-only program data…\n")
+            threading.Thread(target=self._program_sync_worker, daemon=True,
+                             name="daybreak-program-sync").start()
+
+        actions = ctk.CTkFrame(window, fg_color="transparent")
+        actions.grid(row=3, column=0, padx=22, pady=(8, 20), sticky="ew")
+        ctk.CTkButton(actions, text="Close", command=window.destroy,
+                      fg_color="transparent", border_width=1).pack(side="left")
+        ctk.CTkButton(actions, text="Credentials", command=lambda: self._open_program_credentials(window),
+                      fg_color="transparent", border_width=1).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(actions, text="Sync read-only APIs", command=start_sync,
+                      width=180).pack(side="right")
+        self._apply_theme(self.theme_choice.get())
+
+    def _program_sync_worker(self):
+        lines = []
+        snapshot = {"schema": "daybreak.program-snapshot.v1", "platforms": {}}
+        status = credential_status()
+        if status.get("hackerone"):
+            try:
+                client = HackerOneClient()
+                reports, programs = client.open_reports(), client.programs()
+                snapshot["platforms"]["hackerone"] = {"reports": reports, "programs": programs}
+                lines.append(f"HackerOne · open reports {len(reports)} · visible programs {len(programs)}")
+                lines.extend(f"  • H1-{row['id']} · {row['state']} · {row['title']}" for row in reports[:25])
+            except Exception as exc:
+                lines.append("HackerOne · sync failed · " + clean_for_ui(exc, 500))
+        else:
+            lines.append("HackerOne · credential missing")
+        if status.get("bugcrowd"):
+            try:
+                submissions = BugcrowdClient().open_submissions()
+                snapshot["platforms"]["bugcrowd"] = {"submissions": submissions}
+                lines.append(f"Bugcrowd · open submissions {len(submissions)}")
+                lines.extend(f"  • BC-{row['id']} · {row['state']} · {row['title']}" for row in submissions[:25])
+            except Exception as exc:
+                lines.append("Bugcrowd · sync failed · " + clean_for_ui(exc, 500))
+        else:
+            lines.append("Bugcrowd · credential missing")
+        if snapshot["platforms"]:
+            SecureVault().put(
+                "platform/latest-snapshot",
+                json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
+                media_type="application/json",
+            )
+            lines.append("\nEncrypted snapshot saved locally; plaintext API payloads were not written.")
+        self.events.put(("program_output", "\n".join(lines) + "\n"))
 
     def _common_prompt_box(self, parent, row: int):
         ctk.CTkLabel(parent, text="Operator preference (untrusted, lower-priority than security protocol)").grid(row=row, column=0, columnspan=3, padx=8, pady=(8,2), sticky="w")
@@ -540,6 +866,14 @@ class App(ctk.CTk):
         ctk.CTkOptionMenu(controls, values=["Application source","Full repository","CI / infrastructure"], variable=self.local_profile, width=165).pack(side="left",padx=4)
         ctk.CTkButton(controls, text="Export JSON", width=105, command=lambda: self._export_local("json")).pack(side="right", padx=4)
         ctk.CTkButton(controls, text="Export SARIF", width=105, command=lambda: self._export_local("sarif")).pack(side="right", padx=4)
+        self.local_atlas_btn = ctk.CTkButton(
+            controls,
+            text="Open Gradient Atlas",
+            width=135,
+            state="disabled",
+            command=self._open_local_atlas,
+        )
+        self.local_atlas_btn.pack(side="right", padx=4)
 
         self.local_summary = ctk.CTkLabel(parent, text=f"Daybreak deterministic scanner v{SCANNER_VERSION} · local-only · no API key required", anchor="w")
         self.local_summary.grid(row=2, column=0, columnspan=3, padx=8, pady=(6,2), sticky="ew")
@@ -550,6 +884,279 @@ class App(ctk.CTk):
         widget.tag_configure("high", foreground="#ff955c")
         widget.tag_configure("medium", foreground="#e7be45")
         widget.tag_configure("low", foreground="#65c78a")
+
+    def _build_kvmctf_tab(self, parent):
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_columnconfigure(1, weight=1)
+        parent.grid_rowconfigure(4, weight=1)
+
+        header = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        header.grid(row=0, column=0, columnspan=2, padx=8, pady=8, sticky="ew")
+        header.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(header, text="KVMCTF Research Lab",
+                     font=ctk.CTkFont(size=20, weight="bold")).grid(
+                         row=0, column=0, padx=12, pady=(12, 2), sticky="w")
+        self.kvm_credential_status = ctk.CTkLabel(header, text="Checking environment…")
+        self.kvm_credential_status.grid(row=0, column=1, padx=12, pady=(12, 2), sticky="e")
+        ctk.CTkLabel(
+            header,
+            text=("Authorized KVMCTF workflow for source review, kernel builds, evidence capture, "
+                  "and official-slot validation. Standard DigitalOcean droplets do not guarantee "
+                  "nested KVM and are treated as build/analysis nodes."),
+            wraplength=1040, justify="left", anchor="w",
+        ).grid(row=1, column=0, columnspan=2, padx=12, pady=(2, 12), sticky="ew")
+
+        provision = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        provision.grid(row=1, column=0, padx=(8, 4), pady=4, sticky="nsew")
+        provision.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(provision, text="Non-GPU analysis node",
+                     font=ctk.CTkFont(size=15, weight="bold")).grid(
+                         row=0, column=0, columnspan=2, padx=12, pady=(12, 6), sticky="w")
+        ctk.CTkLabel(provision, text="Name").grid(row=1, column=0, padx=12, pady=5, sticky="w")
+        self.kvm_name = ctk.CTkEntry(provision)
+        self.kvm_name.insert(0, "daybreak-kvmctf-lab")
+        self.kvm_name.grid(row=1, column=1, padx=12, pady=5, sticky="ew")
+        ctk.CTkLabel(provision, text="Region").grid(row=2, column=0, padx=12, pady=5, sticky="w")
+        self.kvm_region = ctk.StringVar(value="nyc3")
+        ctk.CTkOptionMenu(provision, variable=self.kvm_region,
+                          values=["nyc3", "sfo3", "ams3", "fra1", "lon1", "sgp1", "tor1", "blr1", "syd1"]).grid(
+                              row=2, column=1, padx=12, pady=5, sticky="ew")
+        ctk.CTkLabel(provision, text="Size").grid(row=3, column=0, padx=12, pady=5, sticky="w")
+        self.kvm_size = ctk.StringVar(value="s-2vcpu-4gb")
+        ctk.CTkOptionMenu(provision, variable=self.kvm_size,
+                          values=["s-2vcpu-4gb", "s-4vcpu-8gb", "s-8vcpu-16gb"]).grid(
+                              row=3, column=1, padx=12, pady=5, sticky="ew")
+        ctk.CTkLabel(provision, text="Image").grid(row=4, column=0, padx=12, pady=5, sticky="w")
+        self.kvm_image = ctk.CTkEntry(provision)
+        self.kvm_image.insert(0, "ubuntu-24-04-x64")
+        self.kvm_image.grid(row=4, column=1, padx=12, pady=5, sticky="ew")
+        ctk.CTkLabel(provision, text="SSH key ID").grid(row=5, column=0, padx=12, pady=5, sticky="w")
+        self.kvm_ssh_key = ctk.CTkEntry(provision, placeholder_text="Discovered by Check connections")
+        self.kvm_ssh_key.grid(row=5, column=1, padx=12, pady=5, sticky="ew")
+        buttons = ctk.CTkFrame(provision, fg_color="transparent")
+        buttons.grid(row=6, column=0, columnspan=2, padx=8, pady=12, sticky="ew")
+        self.kvm_check_btn = ctk.CTkButton(buttons, text="Check connections", width=130,
+                                           command=self._check_kvm_connections)
+        self.kvm_check_btn.pack(side="left", padx=4)
+        ctk.CTkButton(buttons, text="Preview", width=90,
+                      command=self._preview_kvm_droplet).pack(side="left", padx=4)
+        self.kvm_create_btn = ctk.CTkButton(buttons, text="Review & create", width=130,
+                                            command=self._create_kvm_droplet)
+        self.kvm_create_btn.pack(side="right", padx=4)
+
+        research = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        research.grid(row=1, column=1, padx=(4, 8), pady=4, sticky="nsew")
+        research.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(research, text="OpenAI research planner",
+                     font=ctk.CTkFont(size=15, weight="bold")).grid(
+                         row=0, column=0, padx=12, pady=(12, 6), sticky="w")
+        ctk.CTkLabel(research, text="Operator focus (treated as untrusted preference)").grid(
+            row=1, column=0, padx=12, pady=(2, 4), sticky="w")
+        self.kvm_focus = ctk.CTkTextbox(research, height=130)
+        self.kvm_focus.grid(row=2, column=0, padx=12, pady=4, sticky="ew")
+        self.kvm_focus.insert("1.0", "Map guest-reachable KVM ioctl and device-emulation paths, prioritize reproducible crash triage, and preserve evidence for responsible disclosure.")
+        self.kvm_plan_btn = ctk.CTkButton(research, text="Generate bounded research plan",
+                                          command=self._start_kvm_research_plan)
+        self.kvm_plan_btn.grid(row=3, column=0, padx=12, pady=(12, 4), sticky="ew")
+        ctk.CTkButton(research, text="Open Gradient Research Atlas",
+                      command=self._open_kvm_research_atlas).grid(
+                          row=4, column=0, padx=12, pady=(4, 12), sticky="ew")
+
+        readiness = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        readiness.grid(row=2, column=0, columnspan=2, padx=8, pady=(8, 4), sticky="ew")
+        for column in range(5):
+            readiness.grid_columnconfigure(column, weight=1 if column < 4 else 0)
+        readiness_cards = (
+            ("TARGET", "6.18.54 · Xeon 5222", "kvm_target_gate"),
+            ("OPENAI", "BOUND · CHECK" if credential_status()["openai"] else "CHECK", "kvm_openai_gate"),
+            ("CLOUD NODE", "CHECK", "kvm_cloud_gate"),
+            ("VECTOR", "DEFER · UNVALIDATED", "kvm_vector_gate"),
+        )
+        for column, (heading, value, attribute) in enumerate(readiness_cards):
+            card = ctk.CTkFrame(readiness, corner_radius=10, border_width=1)
+            card.grid(row=0, column=column, padx=5, pady=7, sticky="nsew")
+            ctk.CTkLabel(card, text=heading, font=ctk.CTkFont(size=10, weight="bold")).pack(
+                anchor="w", padx=10, pady=(7, 0)
+            )
+            gate = ctk.CTkLabel(card, text=value, font=ctk.CTkFont(size=12, weight="bold"))
+            gate.pack(anchor="w", padx=10, pady=(1, 7))
+            setattr(self, attribute, gate)
+        readiness_actions = ctk.CTkFrame(readiness, fg_color="transparent")
+        readiness_actions.grid(row=0, column=4, padx=8, pady=7, sticky="ns")
+        self.kvm_preflight_btn = ctk.CTkButton(
+            readiness_actions, text="Run full preflight", width=165,
+            command=self._start_kvm_preflight,
+        )
+        self.kvm_preflight_btn.pack(fill="x", pady=(0, 5))
+        ctk.CTkButton(
+            readiness_actions, text="Export mission receipt", width=165,
+            command=self._export_kvm_mission_receipt,
+        ).pack(fill="x")
+        self.kvm_freeze_btn = ctk.CTkButton(
+            readiness_actions, text="Freeze evidence", width=165,
+            command=self._freeze_kvm_evidence,
+        )
+        self.kvm_freeze_btn.pack(fill="x", pady=(5, 0))
+        self.kvm_verify_btn = ctk.CTkButton(
+            readiness_actions, text="Verify evidence", width=165,
+            command=self._verify_kvm_evidence,
+        )
+        self.kvm_verify_btn.pack(fill="x", pady=(5, 0))
+        self.kvm_gpu_watch_btn = ctk.CTkButton(
+            readiness_actions, text="Watch GPU Infinity Loop", width=165,
+            command=self._start_gpu_infinity_stream,
+        )
+        self.kvm_gpu_watch_btn.pack(fill="x", pady=(5, 0))
+
+        self.kvm_summary = ctk.CTkLabel(
+            parent,
+            text="Run Check connections to authenticate services and discover the existing analysis node.",
+            anchor="w",
+        )
+        self.kvm_summary.grid(row=3, column=0, columnspan=2, padx=10, pady=(4, 2), sticky="ew")
+        self.kvm_output = ctk.CTkTextbox(parent, font=("Courier", 12))
+        self.kvm_output.grid(row=4, column=0, columnspan=2, padx=8, pady=(4, 8), sticky="nsew")
+        if self.kvm_research_plan:
+            self.kvm_output.insert("1.0", format_research_plan(self.kvm_research_plan))
+            self.kvm_summary.configure(
+                text="Loaded the persisted schema-validated research plan. Run connection checks to refresh readiness."
+            )
+        self._refresh_kvm_credentials()
+
+    def _build_vector_workbench(self, parent):
+        """Render evidence gates without presenting candidates as findings."""
+        parent.grid_columnconfigure(0, weight=3)
+        parent.grid_columnconfigure(1, weight=2)
+        parent.grid_rowconfigure(3, weight=1)
+        candidate = KVM_VECTOR_CANDIDATES[0]
+
+        header = ctk.CTkFrame(parent, corner_radius=16, border_width=1)
+        header.grid(row=0, column=0, columnspan=2, padx=8, pady=8, sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        title = ctk.CTkFrame(header, fg_color="transparent")
+        title.grid(row=0, column=0, padx=16, pady=14, sticky="w")
+        ctk.CTkLabel(
+            title, text="VECTOR WORKBENCH // KVMCTF",
+            font=ctk.CTkFont(size=21, weight="bold"), anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            title, text=f"{candidate.candidate_id} · {candidate.title}",
+            font=ctk.CTkFont(size=13), anchor="w",
+        ).pack(anchor="w", pady=(3, 0))
+        self.vector_state_badge = ctk.CTkLabel(
+            header, text="CANDIDATE · NOT VALIDATED", corner_radius=10,
+            font=ctk.CTkFont(size=12, weight="bold"), width=205, height=32,
+        )
+        self.vector_state_badge.grid(row=0, column=1, padx=16, pady=14)
+
+        funnel = ctk.CTkFrame(parent, fg_color="transparent")
+        funnel.grid(row=1, column=0, columnspan=2, padx=4, pady=(0, 4), sticky="ew")
+        stages = (
+            ("01", "REACHABLE", "Source mapped", "mapped"),
+            ("02", "CONTROLLED", "512 cap found", "mapped"),
+            ("03", "TRIGGER", "Harness needed", "pending"),
+            ("04", "SIGNAL", "Impact needed", "pending"),
+            ("05", "MAINLINE", "Code present", "mapped"),
+            ("06", "DECISION", "Unvalidated", "blocked"),
+        )
+        self.vector_stage_cards = []
+        for column, (number, label, note, state) in enumerate(stages):
+            funnel.grid_columnconfigure(column, weight=1)
+            card = ctk.CTkFrame(funnel, corner_radius=12, border_width=1)
+            card.grid(row=0, column=column, padx=4, pady=4, sticky="nsew")
+            ctk.CTkLabel(card, text=number, font=ctk.CTkFont(size=11, weight="bold")).pack(
+                anchor="w", padx=11, pady=(9, 0))
+            ctk.CTkLabel(card, text=label, font=ctk.CTkFont(size=12, weight="bold")).pack(
+                anchor="w", padx=11, pady=(1, 0))
+            ctk.CTkLabel(card, text=note, font=ctk.CTkFont(size=10), anchor="w").pack(
+                anchor="w", padx=11, pady=(1, 9))
+            self.vector_stage_cards.append((card, state))
+
+        source_panel = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        source_panel.grid(row=2, column=0, padx=(8, 4), pady=4, sticky="nsew")
+        source_panel.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(source_panel, text="SOURCE → CONTROL → SINK",
+                     font=ctk.CTkFont(size=14, weight="bold")).grid(
+                         row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            source_panel,
+            text=("Guest VMCS12 MSR lists  →  512-entry bounds + GPA checks  →  "
+                  "nested recovery scan up to 262,144 comparisons"),
+            font=ctk.CTkFont(size=12), justify="left", anchor="w", wraplength=700,
+        ).grid(row=1, column=0, padx=14, pady=(0, 12), sticky="ew")
+
+        gate_panel = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        gate_panel.grid(row=2, column=1, padx=(4, 8), pady=4, sticky="nsew")
+        gate_panel.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(gate_panel, text="PROMOTION GATE",
+                     font=ctk.CTkFont(size=14, weight="bold")).grid(
+                         row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            gate_panel,
+            text="Needs runtime reachability, superlinear timing, host-wide impact, and mainline reproduction.",
+            justify="left", anchor="w", wraplength=440,
+        ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="ew")
+        buttons = ctk.CTkFrame(gate_panel, fg_color="transparent")
+        buttons.grid(row=2, column=0, padx=10, pady=(0, 10), sticky="ew")
+        ctk.CTkButton(buttons, text="Open Candidate Atlas",
+                      command=self._open_vector_atlas).pack(side="left", padx=4)
+        ctk.CTkButton(buttons, text="Open KVMCTF Lab", fg_color="transparent", border_width=1,
+                      command=lambda: self.tabs.set("KVMCTF Lab")).pack(side="left", padx=4)
+
+        detail = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        detail.grid(row=3, column=0, padx=(8, 4), pady=(4, 8), sticky="nsew")
+        detail.grid_columnconfigure(0, weight=1)
+        detail.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(detail, text="EVIDENCE CONTRACT",
+                     font=ctk.CTkFont(size=13, weight="bold")).grid(
+                         row=0, column=0, padx=12, pady=(10, 4), sticky="w")
+        self.vector_detail = ctk.CTkTextbox(detail, font=("Courier", 11))
+        self.vector_detail.grid(row=1, column=0, padx=10, pady=(0, 10), sticky="nsew")
+        self.vector_detail.insert("1.0", format_vector_candidate(candidate))
+        self.vector_detail.configure(state="disabled")
+
+        verdict = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
+        verdict.grid(row=3, column=1, padx=(4, 8), pady=(4, 8), sticky="nsew")
+        verdict.grid_columnconfigure(0, weight=1)
+        verdict.grid_rowconfigure(2, weight=1)
+        ctk.CTkLabel(verdict, text="WHY IT MAY FAIL",
+                     font=ctk.CTkFont(size=13, weight="bold")).grid(
+                         row=0, column=0, padx=12, pady=(10, 4), sticky="w")
+        ctk.CTkLabel(
+            verdict,
+            text=("The loops are bounded and schedulable. If measurement shows only normal "
+                  "assigned-vCPU use, close the candidate—do not promote it."),
+            justify="left", anchor="w", wraplength=430,
+        ).grid(row=1, column=0, padx=12, pady=(0, 8), sticky="ew")
+        self.vector_validation = ctk.CTkTextbox(verdict, font=("Courier", 11))
+        self.vector_validation.grid(row=2, column=0, padx=10, pady=(0, 10), sticky="nsew")
+        self.vector_validation.insert(
+            "1.0",
+            "MEASUREMENT LADDER\n\n"
+            "1. Confirm nested VMX exposure.\n"
+            "2. Prove the recovery path with a selftest trace.\n"
+            "3. Sweep list counts: 1, 16, 64, 256, 512.\n"
+            "4. Fit linear vs quadratic KVM_RUN latency.\n"
+            "5. Measure host scheduler/watchdog impact.\n"
+            "6. Reproduce on v6.18.54 and mainline.\n\n"
+            "Current verdict: KEEP AS CANDIDATE\n"
+            "Severity: UNKNOWN\n"
+            "Exploit primitive: NONE ESTABLISHED\n",
+        )
+        self.vector_validation.configure(state="disabled")
+
+    def _open_vector_atlas(self):
+        try:
+            report = write_vector_atlas_report(Path("/tmp/daybreak-kvmctf-vector-atlas.json"))
+            if self._studio_report_open is not None:
+                self._studio_report_open(report, "Atlas")
+                return
+            subprocess.Popen([
+                sys.executable, str(Path(__file__).resolve().with_name("main.py")),
+                "--studio", str(report),
+            ])
+        except Exception as exc:
+            messagebox.showerror("KVM Vector Atlas", clean_for_ui(exc, 1500), parent=self)
 
     def _style_widget_tree(self, widget, palette):
         for child in widget.winfo_children():
@@ -595,12 +1202,28 @@ class App(ctk.CTk):
             self.key_status.configure(fg_color=palette["panel"], text_color=palette["accent"])
         if hasattr(self, "model_status"):
             self.model_status.configure(text_color=palette["muted"])
+        if hasattr(self, "vector_state_badge"):
+            self.vector_state_badge.configure(
+                fg_color="#4a2637" if palette["mode"] == "dark" else "#f4d9e4",
+                text_color="#ff9abe" if palette["mode"] == "dark" else "#8d234f",
+            )
+        stage_colors = {
+            "mapped": ("#173b47", "#69d9e8") if palette["mode"] == "dark" else ("#d5f1f4", "#155b66"),
+            "pending": ("#34294d", "#c9a7ff") if palette["mode"] == "dark" else ("#eadff8", "#5c3a87"),
+            "blocked": ("#432c28", "#ffb28c") if palette["mode"] == "dark" else ("#f8dfd2", "#813819"),
+        }
+        for card, state in getattr(self, "vector_stage_cards", []):
+            background, foreground = stage_colors[state]
+            card.configure(fg_color=background, border_color=foreground)
+            for child in card.winfo_children():
+                if isinstance(child, ctk.CTkLabel):
+                    child.configure(text_color=foreground)
         if hasattr(self, "_startup_window") and self._startup_window and self._startup_window.winfo_exists():
             self._startup_window.configure(fg_color=palette["window"])
             self._style_widget_tree(self._startup_window, palette)
 
     def _show_startup_if_needed(self):
-        if not has_saved_key() and not self.key_entry.get().strip():
+        if not (self.provider_store.exists() or has_saved_key() or os.getenv("OPENAI_API_KEY")) and not self.key_entry.get().strip():
             self._open_startup_wizard()
 
     def _open_startup_wizard(self):
@@ -650,10 +1273,10 @@ class App(ctk.CTk):
             title.configure(text="Connect an API project")
             ctk.CTkLabel(content, text="The API key enables dependency evidence, source review, patch generation, and verification. It is never required for Local Super Scan.", wraplength=620, justify="left", anchor="w").grid(row=0,column=0,pady=(4,14),sticky="ew")
             ctk.CTkLabel(content, text="API key", anchor="w", font=ctk.CTkFont(weight="bold")).grid(row=1,column=0,pady=(4,4),sticky="ew")
-            key = ctk.CTkEntry(content, show="•", placeholder_text="sk-…", height=42)
+            key = ctk.CTkEntry(content, show="*", placeholder_text="sk-…", height=42)
             key.grid(row=2,column=0,pady=(0,8),sticky="ew"); key.focus_set()
             reveal = ctk.BooleanVar(value=False)
-            ctk.CTkCheckBox(content, text="Show key", variable=reveal, command=lambda:key.configure(show="" if reveal.get() else "•")).grid(row=3,column=0,pady=(2,12),sticky="w")
+            ctk.CTkCheckBox(content, text="Show key", variable=reveal, command=lambda:key.configure(show="" if reveal.get() else "*")).grid(row=3,column=0,pady=(2,12),sticky="w")
             ctk.CTkLabel(content, text="Model", anchor="w", font=ctk.CTkFont(weight="bold")).grid(row=4,column=0,pady=(4,4),sticky="ew")
             wizard_model = ctk.StringVar(value=self.model_choice.get())
             ctk.CTkOptionMenu(content, values=list(MODEL_CHOICES), variable=wizard_model, width=310).grid(row=5,column=0,pady=(0,12),sticky="w")
@@ -710,8 +1333,31 @@ class App(ctk.CTk):
         self.forecast_menu.configure(state="disabled" if selected == "Current packages/CVEs" else "normal")
 
     def _refresh_key_status(self):
-        saved = self.provider_store.exists() or has_saved_key()
+        saved = self.provider_store.exists() or has_saved_key() or bool(os.getenv("OPENAI_API_KEY"))
         self.key_status.configure(text="● API READY" if saved else "○ LOCAL ONLY")
+        if hasattr(self, "command_status_labels"):
+            self.command_status_labels["openai"].configure(
+                text="Authenticated provider" if saved else "Credential required"
+            )
+
+    def _refresh_kvm_credentials(self):
+        if not hasattr(self, "kvm_credential_status"):
+            return
+        status = credential_status()
+        # Presence is not authentication. Keep bindings separate from the live
+        # readiness state populated only by Check connections.
+        self.kvm_binding_state.update(status)
+        aws_label = "AWS ✓" if status["aws"] else "AWS missing"
+        do_label = "DO ✓" if status["digitalocean"] else "DO missing"
+        openai_label = "OpenAI ✓" if status["openai"] else "OpenAI missing"
+        self.kvm_credential_status.configure(text=f"{aws_label}   ·   {do_label}   ·   {openai_label}")
+        if hasattr(self, "kvm_openai_gate"):
+            self.kvm_openai_gate.configure(text="BOUND · CHECK" if status["openai"] else "CHECK")
+        if hasattr(self, "command_status_labels"):
+            cloud_ready = status["aws"] or status["digitalocean"]
+            self.command_status_labels["cloud"].configure(
+                text="AWS/DO credential ready" if cloud_ready else "Credential required"
+            )
     def _save_key(self):
         try:
             save_api_key(self.key_entry.get()); self.key_entry.delete(0,"end"); self._refresh_key_status()
@@ -721,6 +1367,198 @@ class App(ctk.CTk):
             self.provider_store.forget(); forget_api_key(); self.key_entry.delete(0,"end"); self.model_choice.set("GPT-5.6 Terra — standard API"); self._provider_model=None; self._refresh_key_status(); self.after(100,self._open_startup_wizard)
         except Exception as exc: messagebox.showerror("Secure storage error", clean_for_ui(exc,1000))
 
+    def _open_credentials_settings(self):
+        window = ctk.CTkToplevel(self)
+        window.title("Encrypted service credentials")
+        window.geometry("760x740")
+        window.transient(self)
+        window.grab_set()
+        window.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            window, text="SERVICE CREDENTIALS", font=ctk.CTkFont(size=20, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, padx=24, pady=(22, 3), sticky="ew")
+        ctk.CTkLabel(
+            window,
+            text=("Leave a field blank to preserve its current value. Environment-bound secrets take "
+                  "precedence; saved values are AES-GCM encrypted with an OS-vault-backed master key."),
+            wraplength=660, justify="left", anchor="w",
+        ).grid(row=1, column=0, padx=24, pady=(0, 16), sticky="ew")
+
+        openai_frame = ctk.CTkFrame(window, corner_radius=12, border_width=1)
+        openai_frame.grid(row=2, column=0, padx=24, pady=6, sticky="ew")
+        openai_frame.grid_columnconfigure(0, weight=1)
+        openai_state = "environment" if os.getenv("OPENAI_API_KEY") else ("encrypted local" if has_saved_key() else "not configured")
+        ctk.CTkLabel(openai_frame, text=f"OPENAI_API_KEY  ·  {openai_state}", font=ctk.CTkFont(weight="bold"), anchor="w").grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 5), sticky="ew")
+        openai_entry = ctk.CTkEntry(openai_frame, show="*", placeholder_text="Enter a replacement OpenAI key")
+        openai_entry.grid(row=1, column=0, padx=(14, 6), pady=(0, 12), sticky="ew")
+        ctk.CTkButton(openai_frame, text="Forget local", width=105, fg_color="transparent", border_width=1,
+                      command=lambda: self._forget_local_credential("openai", window)).grid(row=1, column=1, padx=(6, 14), pady=(0, 12))
+
+        do_frame = ctk.CTkFrame(window, corner_radius=12, border_width=1)
+        do_frame.grid(row=3, column=0, padx=24, pady=6, sticky="ew")
+        do_frame.grid_columnconfigure(0, weight=1)
+        do_state = "environment" if os.getenv("DIGITAL_OCEAN_PAT") else ("encrypted local" if has_saved_digitalocean_pat() else "not configured")
+        ctk.CTkLabel(do_frame, text=f"DIGITAL_OCEAN_PAT  ·  {do_state}", font=ctk.CTkFont(weight="bold"), anchor="w").grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 5), sticky="ew")
+        do_entry = ctk.CTkEntry(do_frame, show="*", placeholder_text="Enter a replacement DigitalOcean PAT")
+        do_entry.grid(row=1, column=0, padx=(14, 6), pady=(0, 12), sticky="ew")
+        ctk.CTkButton(do_frame, text="Forget local", width=105, fg_color="transparent", border_width=1,
+                      command=lambda: self._forget_local_credential("digitalocean", window)).grid(row=1, column=1, padx=(6, 14), pady=(0, 12))
+
+        aws_frame = ctk.CTkFrame(window, corner_radius=12, border_width=1)
+        aws_frame.grid(row=4, column=0, padx=24, pady=6, sticky="ew")
+        aws_frame.grid_columnconfigure(0, weight=1)
+        aws_state = (
+            "environment" if os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY")
+            else "encrypted local" if has_saved_aws_credentials() else "not configured"
+        )
+        ctk.CTkLabel(
+            aws_frame, text=f"AWS IDENTITY  ·  {aws_state}",
+            font=ctk.CTkFont(weight="bold"), anchor="w",
+        ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 5), sticky="ew")
+        aws_access = ctk.CTkEntry(aws_frame, placeholder_text="Temporary access key ID")
+        aws_access.grid(row=1, column=0, padx=(14, 6), pady=4, sticky="ew")
+        aws_secret = ctk.CTkEntry(aws_frame, show="*", placeholder_text="Temporary secret access key")
+        aws_secret.grid(row=2, column=0, padx=(14, 6), pady=4, sticky="ew")
+        aws_token = ctk.CTkEntry(aws_frame, show="*", placeholder_text="Session token (recommended)")
+        aws_token.grid(row=3, column=0, padx=(14, 6), pady=4, sticky="ew")
+        aws_region = ctk.CTkEntry(aws_frame, placeholder_text="Region")
+        aws_region.insert(0, os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1")))
+        aws_region.grid(row=4, column=0, padx=(14, 6), pady=(4, 12), sticky="ew")
+        ctk.CTkButton(
+            aws_frame, text="Forget local", width=105, fg_color="transparent", border_width=1,
+            command=lambda: self._forget_local_credential("aws", window),
+        ).grid(row=1, column=1, rowspan=4, padx=(6, 14), pady=(4, 12))
+        ctk.CTkLabel(
+            aws_frame,
+            text="Prefer short-lived IAM or Identity Center credentials; never use the AWS root user.",
+            font=ctk.CTkFont(size=11), anchor="w",
+        ).grid(row=5, column=0, columnspan=2, padx=14, pady=(0, 12), sticky="ew")
+
+        def save_credentials():
+            try:
+                changed = []
+                if openai_entry.get().strip():
+                    save_api_key(openai_entry.get())
+                    changed.append("OpenAI")
+                if do_entry.get().strip():
+                    save_digitalocean_pat(do_entry.get())
+                    changed.append("DigitalOcean")
+                aws_values = (aws_access.get().strip(), aws_secret.get().strip(), aws_token.get().strip())
+                if any(aws_values):
+                    if not all(aws_values[:2]):
+                        raise SecureStoreError("AWS access key ID and secret access key are both required.")
+                    save_aws_credentials(*aws_values, region=aws_region.get().strip())
+                    changed.append("AWS")
+                if not changed:
+                    return messagebox.showinfo("Credentials", "No values changed.", parent=window)
+                self._refresh_key_status()
+                self._refresh_kvm_credentials()
+                window.destroy()
+                messagebox.showinfo("Credentials", f"Saved encrypted: {', '.join(changed)}.", parent=self)
+            except Exception as exc:
+                messagebox.showerror("Secure credential storage", clean_for_ui(exc, 1500), parent=window)
+
+        actions = ctk.CTkFrame(window, fg_color="transparent")
+        actions.grid(row=5, column=0, padx=24, pady=(16, 20), sticky="ew")
+        ctk.CTkButton(actions, text="Cancel", command=window.destroy,
+                      fg_color="transparent", border_width=1).pack(side="left")
+        ctk.CTkButton(
+            actions, text="HackerOne + Bugcrowd", width=170,
+            command=lambda: self._open_program_credentials(window),
+            fg_color="transparent", border_width=1,
+        ).pack(side="left", padx=8)
+        ctk.CTkButton(actions, text="Save encrypted", command=save_credentials, width=150).pack(side="right")
+        self._apply_theme(self.theme_choice.get())
+
+    def _open_program_credentials(self, parent):
+        window = ctk.CTkToplevel(parent)
+        window.title("Program platform credentials")
+        window.geometry("720x470")
+        window.transient(parent)
+        window.grab_set()
+        window.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            window, text="READ-ONLY PROGRAM APIS", font=ctk.CTkFont(size=20, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, padx=24, pady=(22, 3), sticky="ew")
+        ctk.CTkLabel(
+            window,
+            text=("Credentials are encrypted in the local Daybreak vault. Initial connectors expose "
+                  "only report, program, submission, and scope reads—no report submission or mutation."),
+            wraplength=660, justify="left", anchor="w",
+        ).grid(row=1, column=0, padx=24, pady=(0, 16), sticky="ew")
+
+        h1 = ctk.CTkFrame(window, corner_radius=12, border_width=1)
+        h1.grid(row=2, column=0, padx=24, pady=6, sticky="ew")
+        h1.grid_columnconfigure(0, weight=1)
+        h1_state = "encrypted local" if has_saved_hackerone_credentials() else "not configured"
+        ctk.CTkLabel(h1, text=f"HACKERONE  ·  {h1_state}", font=ctk.CTkFont(weight="bold"),
+                     anchor="w").grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 5), sticky="ew")
+        h1_identifier = ctk.CTkEntry(h1, placeholder_text="API identifier / username")
+        h1_identifier.grid(row=1, column=0, padx=(14, 6), pady=4, sticky="ew")
+        h1_token = ctk.CTkEntry(h1, show="*", placeholder_text="HackerOne API token")
+        h1_token.grid(row=2, column=0, padx=(14, 6), pady=(4, 12), sticky="ew")
+        ctk.CTkButton(h1, text="Forget local", width=105, fg_color="transparent", border_width=1,
+                      command=lambda: (forget_hackerone_credentials(), window.destroy())).grid(
+                          row=1, column=1, rowspan=2, padx=(6, 14), pady=(4, 12))
+
+        bc = ctk.CTkFrame(window, corner_radius=12, border_width=1)
+        bc.grid(row=3, column=0, padx=24, pady=6, sticky="ew")
+        bc.grid_columnconfigure(0, weight=1)
+        bc_state = "encrypted local" if has_saved_bugcrowd_credentials() else "not configured"
+        ctk.CTkLabel(bc, text=f"BUGCROWD  ·  {bc_state}", font=ctk.CTkFont(weight="bold"),
+                     anchor="w").grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 5), sticky="ew")
+        bc_token = ctk.CTkEntry(bc, show="*", placeholder_text="Bugcrowd API token")
+        bc_token.grid(row=1, column=0, padx=(14, 6), pady=(0, 12), sticky="ew")
+        ctk.CTkButton(bc, text="Forget local", width=105, fg_color="transparent", border_width=1,
+                      command=lambda: (forget_bugcrowd_credentials(), window.destroy())).grid(
+                          row=1, column=1, padx=(6, 14), pady=(0, 12))
+
+        def save():
+            try:
+                changed = []
+                if h1_identifier.get().strip() or h1_token.get().strip():
+                    if not h1_identifier.get().strip() or not h1_token.get().strip():
+                        raise SecureStoreError("HackerOne identifier and token are both required.")
+                    save_hackerone_credentials(h1_identifier.get(), h1_token.get())
+                    changed.append("HackerOne")
+                if bc_token.get().strip():
+                    save_bugcrowd_credentials(bc_token.get())
+                    changed.append("Bugcrowd")
+                if not changed:
+                    return messagebox.showinfo("Program APIs", "No values changed.", parent=window)
+                self._refresh_kvm_credentials()
+                window.destroy()
+                messagebox.showinfo("Program APIs", f"Saved encrypted: {', '.join(changed)}.", parent=parent)
+            except Exception as exc:
+                messagebox.showerror("Program API credentials", clean_for_ui(exc, 1500), parent=window)
+
+        actions = ctk.CTkFrame(window, fg_color="transparent")
+        actions.grid(row=4, column=0, padx=24, pady=(16, 20), sticky="ew")
+        ctk.CTkButton(actions, text="Cancel", command=window.destroy,
+                      fg_color="transparent", border_width=1).pack(side="left")
+        ctk.CTkButton(actions, text="Save encrypted", command=save, width=150).pack(side="right")
+        self._apply_theme(self.theme_choice.get())
+
+    def _forget_local_credential(self, kind, window):
+        try:
+            if kind == "openai":
+                forget_api_key()
+            elif kind == "digitalocean":
+                forget_digitalocean_pat()
+            elif kind == "aws":
+                forget_aws_credentials()
+            else:
+                raise ValueError("Unsupported credential kind.")
+            self._refresh_key_status()
+            self._refresh_kvm_credentials()
+            window.destroy()
+            messagebox.showinfo("Credentials", "Local encrypted credential removed. Environment bindings were not changed.", parent=self)
+        except Exception as exc:
+            messagebox.showerror("Secure credential storage", clean_for_ui(exc, 1500), parent=window)
+
     def _open_provider_settings(self):
         window=ctk.CTkToplevel(self); window.title("Secure provider profile"); window.geometry("760x620"); window.transient(self); window.grab_set(); window.grid_columnconfigure(1,weight=1)
         stored=None
@@ -729,7 +1567,7 @@ class App(ctk.CTk):
         fields={}
         def field(row,label,value="",secret=False):
             ctk.CTkLabel(window,text=label,anchor="w",font=ctk.CTkFont(weight="bold")).grid(row=row,column=0,padx=(22,8),pady=8,sticky="w")
-            entry=ctk.CTkEntry(window,show="•" if secret else ""); entry.grid(row=row,column=1,padx=(4,22),pady=8,sticky="ew"); entry.insert(0,value); fields[label]=entry
+            entry=ctk.CTkEntry(window,show="*" if secret else ""); entry.grid(row=row,column=1,padx=(4,22),pady=8,sticky="ew"); entry.insert(0,value); fields[label]=entry
         preset=ctk.StringVar(value=stored.provider if stored and stored.provider in PROVIDER_PRESETS else "OpenAI")
         ctk.CTkLabel(window,text="Provider preset",font=ctk.CTkFont(weight="bold")).grid(row=0,column=0,padx=(22,8),pady=(22,8),sticky="w")
         menu=ctk.CTkOptionMenu(window,values=list(PROVIDER_PRESETS),variable=preset); menu.grid(row=0,column=1,padx=(4,22),pady=(22,8),sticky="ew")
@@ -793,6 +1631,11 @@ class App(ctk.CTk):
         profile=self.provider_store.load()
         if profile:
             self._api_base_url=profile.base_url; self._api_protocol=profile.protocol; self.model_choice.set(profile.model); self.model_status.configure(text=f"{profile.provider} · {profile.protocol}"); self._provider_model=profile.model; return profile.api_key
+        environment_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if environment_key:
+            self._api_base_url="https://api.openai.com/v1"; self._api_protocol="responses"; self._provider_model=None
+            self.model_status.configure(text="OpenAI · environment HTTP secret")
+            return environment_key
         saved=load_api_key()
         if not saved: raise SecureStoreError("Enter an API key or save one securely first.")
         self._api_base_url="https://api.openai.com/v1"; self._api_protocol="responses"; self._provider_model=None
@@ -802,6 +1645,10 @@ class App(ctk.CTk):
         return getattr(self,"_provider_model",None) or MODEL_CHOICES[self.model_choice.get()]
     def _set_busy(self,busy):
         state="disabled" if busy else "normal"; self.dep_scan_btn.configure(state=state); self.man_scan_btn.configure(state=state); self.local_scan_btn.configure(state=state); self.cancel_btn.configure(state="normal" if busy else "disabled")
+        for name in ("kvm_check_btn", "kvm_create_btn", "kvm_plan_btn", "kvm_preflight_btn", "kvm_freeze_btn", "kvm_verify_btn", "kvm_gpu_watch_btn"):
+            widget = getattr(self, name, None)
+            if widget:
+                widget.configure(state=state)
         if busy: self.progress.start()
         else: self.progress.stop(); self.progress.set(0)
     def _cancel(self):
@@ -819,6 +1666,398 @@ class App(ctk.CTk):
     def _launch(self,target,*args):
         if self.worker and self.worker.is_alive(): return
         self.cancel_event.clear(); self._set_busy(True); self.worker=threading.Thread(target=target,args=args,daemon=True); self.worker.start()
+
+    def _current_droplet_plan(self):
+        key_text = self.kvm_ssh_key.get().strip()
+        if not key_text.isdecimal() or int(key_text) <= 0:
+            raise ValueError("Enter a DigitalOcean SSH key ID. Run Check connections to discover the Daybreak key.")
+        return DropletPlan(
+            name=self.kvm_name.get().strip(),
+            region=self.kvm_region.get().strip(),
+            size=self.kvm_size.get().strip(),
+            image=self.kvm_image.get().strip(),
+            ssh_key_ids=(int(key_text),),
+        ).validate()
+
+    def _preview_kvm_droplet(self):
+        try:
+            plan = self._current_droplet_plan()
+            self.kvm_output.delete("1.0", "end")
+            self.kvm_output.insert("end", "REVIEWED REQUEST PREVIEW — NO RESOURCE CREATED\n\n")
+            self.kvm_output.insert("end", format_plan(plan))
+            self.kvm_output.insert("end", "\n\nCloud-init installs kernel build tools. Nested KVM is not assumed.\n")
+            self.kvm_summary.configure(text="Plan validated locally; no DigitalOcean mutation performed.")
+        except Exception as exc:
+            messagebox.showerror("Droplet plan", clean_for_ui(exc, 1000), parent=self)
+
+    def _check_kvm_connections(self):
+        try:
+            api_key = self._get_api_key()
+        except Exception as exc:
+            return messagebox.showerror("OpenAI credential", clean_for_ui(exc, 1000), parent=self)
+        self.kvm_output.delete("1.0", "end")
+        self.kvm_summary.configure(text="Checking AWS, DigitalOcean, and OpenAI bindings…")
+        self._launch(
+            self._kvm_connection_worker,
+            api_key,
+            self._api_base_url,
+            self._api_protocol,
+            self._selected_model(),
+        )
+
+    def _kvm_connection_worker(self, openai_key, base_url, protocol, model):
+        ai_client = None
+        stage = "initialization"
+        try:
+            status = credential_status()
+            lines = [
+                f"AWS identity binding: {'present' if status['aws'] else 'missing'}",
+                f"DigitalOcean vault binding: {'present' if status['digitalocean'] else 'missing'}",
+                f"OpenAI vault binding: {'present' if status['openai'] else 'missing'}",
+            ]
+            if status["aws"]:
+                stage = "AWS caller identity"
+                identity = AWSClient().identity()
+                lines.append(
+                    f"AWS authenticated: yes · account={identity['account']} · arn={identity['arn']}"
+                )
+            stage = "DigitalOcean account authentication"
+            client = DigitalOceanClient()
+            account = client.account()
+            stage = "DigitalOcean inventory"
+            droplets = client.droplets(limit=20)
+            ssh_keys = client.ssh_keys(limit=100)
+            lines.append(f"DigitalOcean authenticated: yes · account status={account.get('status', 'unknown')}")
+            lines.append(f"Existing droplets visible: {len(droplets)}")
+            for droplet in droplets:
+                lines.append(
+                    f"  • {droplet.get('id')} · {droplet.get('name')} · {droplet.get('status')}"
+                )
+            daybreak_droplets = [
+                droplet for droplet in droplets
+                if str(droplet.get("name", "")).startswith("daybreak-")
+            ]
+            active_droplet = next(
+                (droplet for droplet in daybreak_droplets if droplet.get("status") == "active"),
+                daybreak_droplets[0] if daybreak_droplets else None,
+            )
+            daybreak_keys = [key for key in ssh_keys if str(key.get("name", "")).startswith("daybreak")]
+            lines.append(f"SSH keys visible: {len(ssh_keys)} · Daybreak keys: {len(daybreak_keys)}")
+            if daybreak_keys:
+                key_id = daybreak_keys[0].get("id")
+                lines.append(f"Selected Daybreak SSH key ID: {key_id}")
+                self.events.put(("kvm_ssh_key", str(key_id)))
+
+            stage = "OpenAI client initialization"
+            ai_client = DaybreakClient(
+                openai_key,
+                live_web=False,
+                model_override=model,
+                base_url=base_url,
+                protocol=protocol,
+            )
+            stage = "OpenAI model inventory"
+            # Treat the verification endpoint like every other remote model call:
+            # one bounded retry owner, cancellation-aware backoff, and visible
+            # progress.  A short-lived TLS/proxy reset must not turn a valid
+            # vault binding into a false "offline" result.
+            models = retry_call(
+                ai_client.client.models.list,
+                policy=ai_client.retry_policy,
+                cancelled=ai_client._cancelled,
+                wait=ai_client._wait,
+                on_retry=lambda attempt, delay, exc: self.events.put((
+                    "kvm_summary",
+                    f"OpenAI connection transiently failed; retry {attempt + 1}/"
+                    f"{ai_client.retry_policy.max_attempts} in {delay:.1f}s…",
+                )),
+            )
+            lines.append(f"OpenAI authenticated: yes · models visible={len(models.data)}")
+            self.events.put(("kvm_readiness", {
+                "aws": bool(status["aws"]),
+                "openai": True,
+                "digitalocean": account.get("status") == "active",
+                "droplet": active_droplet,
+            }))
+            self.events.put(("kvm_output", "\n".join(lines) + "\n"))
+            self.events.put(("kvm_summary", "Configured cloud identities authenticated; no resource was created."))
+        except Exception as exc:
+            causes = []
+            cause = exc.__cause__
+            while cause is not None and len(causes) < 3:
+                causes.append(f"{type(cause).__name__}: {cause!s}")
+                cause = cause.__cause__
+            detail = clean_for_ui(exc, 2000).strip() or repr(exc) or type(exc).__name__
+            if causes:
+                detail += "\nCause: " + " <- ".join(causes)
+            self.events.put((
+                "kvm_output",
+                f"CONNECTION CHECK FAILED\nStage: {stage}\n"
+                f"Error: {type(exc).__name__}: {detail}\n",
+            ))
+            self.events.put(("kvm_summary", "Credential check failed; no resource was created."))
+        finally:
+            if ai_client:
+                ai_client.close()
+            self.events.put(("done", None))
+
+    def _start_kvm_preflight(self):
+        self.kvm_output.delete("1.0", "end")
+        self.kvm_output.insert(
+            "end",
+            "RUNNING MISSION PREFLIGHT\n"
+            "Local scanner, artifacts, pinned source anchors, live-service state, and execution gates.\n\n",
+        )
+        self.kvm_summary.configure(text="Running deterministic mission preflight…")
+        self._launch(self._kvm_preflight_worker)
+
+    def _kvm_preflight_worker(self):
+        try:
+            findings, metadata = local_security_scan(
+                Path(__file__).resolve().parent,
+                frozenset(ENGINE_DESCRIPTIONS),
+                min(32, (os.cpu_count() or 2) + 4),
+                25_000,
+                set(),
+            )
+            scan_receipt = dict(metadata)
+            scan_receipt["findings"] = len(findings)
+            write_kvm_mission_receipt(
+                DEFAULT_RECEIPT_PATH,
+                services=self.kvm_readiness_state,
+                droplet=self.kvm_active_droplet,
+                plan=self.kvm_research_plan,
+            )
+            path = write_kvm_preflight(
+                DEFAULT_PREFLIGHT_PATH,
+                services=self.kvm_readiness_state,
+                local_scan=scan_receipt,
+                droplet=self.kvm_active_droplet,
+            )
+            document = json.loads(path.read_text(encoding="utf-8"))
+            self.events.put(("kvm_preflight", (path, document)))
+        except Exception as exc:
+            self.events.put(("kvm_output", "PREFLIGHT FAILED\n" + clean_for_ui(exc, 3000) + "\n"))
+            self.events.put(("kvm_summary", "Mission preflight failed; no readiness claim was made."))
+        finally:
+            self.events.put(("done", None))
+
+    def _export_kvm_mission_receipt(self):
+        try:
+            path = write_kvm_mission_receipt(
+                DEFAULT_RECEIPT_PATH,
+                services=self.kvm_readiness_state,
+                droplet=self.kvm_active_droplet,
+                plan=self.kvm_research_plan,
+            )
+            self.kvm_summary.configure(
+                text="Mission receipt exported. Candidate decision remains DEFER until runtime proof."
+            )
+            self.kvm_output.delete("1.0", "end")
+            self.kvm_output.insert(
+                "end",
+                "MISSION RECEIPT EXPORTED\n"
+                f"{path}\n\n"
+                "Secrets and public IP addresses are excluded.\n"
+                "Submission-ready: no\nPolicy decision: defer\n",
+            )
+        except Exception as exc:
+            messagebox.showerror("KVM mission receipt", clean_for_ui(exc, 1500), parent=self)
+
+    def _freeze_kvm_evidence(self):
+        try:
+            path = write_kvm_evidence_manifest(DEFAULT_EVIDENCE_MANIFEST_PATH)
+            document = json.loads(path.read_text(encoding="utf-8"))
+            self.kvm_summary.configure(
+                text="Evidence integrity manifest frozen; exploit validation gates remain blocked."
+            )
+            self.kvm_output.delete("1.0", "end")
+            self.kvm_output.insert(
+                "end",
+                "EVIDENCE MANIFEST FROZEN\n"
+                f"Artifact: {path}\n"
+                f"Artifact count: {len(document.get('artifacts', []))}\n"
+                f"Artifact-set SHA-256: {document.get('artifact_set_sha256', 'unavailable')}\n\n"
+                "Submission-ready: no\nPolicy decision: defer\n"
+                "Hashes establish integrity, not exploitability.\n",
+            )
+        except Exception as exc:
+            messagebox.showerror("Freeze KVM evidence", clean_for_ui(exc, 1500), parent=self)
+
+    def _verify_kvm_evidence(self):
+        try:
+            path = write_kvm_evidence_verification(DEFAULT_EVIDENCE_VERIFICATION_PATH)
+            document = json.loads(path.read_text(encoding="utf-8"))
+            lines = [
+                "EVIDENCE INTEGRITY VERIFIED" if document.get("integrity_valid") else "EVIDENCE DRIFT DETECTED",
+                f"Artifact: {path}",
+                f"Manifest set hash: {'valid' if document.get('manifest_set_hash_valid') else 'invalid'}",
+                "",
+            ]
+            for check in document.get("checks", []):
+                lines.append(
+                    f"[{str(check.get('status', 'unknown')).upper():4}] "
+                    f"{check.get('path')}: {check.get('evidence')}"
+                )
+            lines.extend((
+                "",
+                "Submission-ready: no",
+                "Policy decision: defer",
+                "Integrity verification is not a digital signature or exploit proof.",
+            ))
+            self.kvm_output.delete("1.0", "end")
+            self.kvm_output.insert("end", clean_for_ui("\n".join(lines), 100_000))
+            self.kvm_summary.configure(
+                text=("Frozen evidence matches the manifest; validation gates remain blocked."
+                      if document.get("integrity_valid") else
+                      "Evidence drift detected; freeze a new manifest only after reviewing changes.")
+            )
+        except Exception as exc:
+            messagebox.showerror("Verify KVM evidence", clean_for_ui(exc, 1500), parent=self)
+
+    def _start_gpu_infinity_stream(self):
+        self.kvm_output.delete("1.0", "end")
+        self.kvm_output.insert(
+            "end",
+            "ATTACHING GPU INFINITY LOOP\n"
+            "Muse/DFlash output is untrusted hypothesis text; deterministic findings remain separate.\n\n",
+        )
+        self.kvm_summary.configure(text="Attaching to the authenticated temporary GPU stream…")
+        self._launch(self._gpu_infinity_stream_worker)
+
+    def _gpu_infinity_stream_worker(self):
+        try:
+            connection = load_gpu_connection()
+            client = GpuInfinityClient(connection["host"], connection["token"])
+            sequence = 0
+            token_events = words = 0
+            while not self.cancel_event.is_set():
+                if time.time() > float(connection["deadline"]):
+                    raise TimeoutError("GPU Infinity Loop connection exceeded its local deadline")
+                data = client.events(sequence)
+                for event in data.get("events", []):
+                    sequence = max(sequence, int(event.get("seq", sequence)))
+                    kind = str(event.get("kind", "event"))
+                    text = clean_for_ui(event.get("text", ""), 16_384)
+                    if kind == "token":
+                        token_events = max(token_events, int(event.get("token_events", token_events)))
+                        words = max(words, int(event.get("words", words)))
+                        self.events.put(("kvm_stream", text))
+                        self.events.put(("kvm_summary", f"GPU Infinity Loop live · token events {token_events:,} · words {words:,}"))
+                    else:
+                        prefix = kind.upper().replace("_", " ")
+                        self.events.put(("kvm_stream", f"\n[{prefix}] {text}\n"))
+                if data.get("done"):
+                    receipt = client.receipt()
+                    write_private_gpu_json(DEFAULT_GPU_RECEIPT_PATH, receipt)
+                    self.events.put(("kvm_stream", "\nGPU RECEIPT SAVED\n" + str(DEFAULT_GPU_RECEIPT_PATH) + "\n"))
+                    self.events.put((
+                        "kvm_summary",
+                        f"GPU loop {receipt.get('status', 'unknown')} · {len(receipt.get('checkpoints', []))} checkpoints · submission remains deferred.",
+                    ))
+                    return
+                self.cancel_event.wait(1.0)
+        except Exception as exc:
+            self.events.put(("kvm_stream", "\nGPU STREAM ERROR\n" + clean_for_ui(exc, 2000) + "\n"))
+            self.events.put(("kvm_summary", "GPU Infinity Loop stream failed; no finding was promoted."))
+        finally:
+            self.events.put(("done", None))
+
+    def _create_kvm_droplet(self):
+        try:
+            plan = self._current_droplet_plan()
+        except Exception as exc:
+            return messagebox.showerror("Droplet plan", clean_for_ui(exc, 1000), parent=self)
+        details = format_plan(plan)
+        approved = messagebox.askyesno(
+            "Create billable DigitalOcean droplet?",
+            "This starts recurring DigitalOcean billing until the droplet is deleted.\n\n"
+            + details + "\n\nCreate this non-GPU build/analysis node now?",
+            parent=self,
+        )
+        if not approved:
+            return
+        self.kvm_output.delete("1.0", "end")
+        self.kvm_output.insert("end", "Creating reviewed DigitalOcean droplet…\n")
+        self._launch(self._kvm_create_worker, plan)
+
+    def _kvm_create_worker(self, plan):
+        try:
+            droplet = DigitalOceanClient().create_droplet(plan)
+            payload = {
+                "id": droplet.get("id"),
+                "name": droplet.get("name"),
+                "status": droplet.get("status"),
+                "region": (droplet.get("region") or {}).get("slug"),
+                "size": (droplet.get("size") or {}).get("slug") or droplet.get("size_slug"),
+            }
+            self.events.put(("kvm_output", "DROPLET CREATED\n" + json.dumps(payload, indent=2) + "\n"))
+            self.events.put(("kvm_summary", "DigitalOcean accepted the droplet request. Billing is active until deletion."))
+        except Exception as exc:
+            self.events.put(("kvm_output", "CREATE FAILED — NO SUCCESS RECORD RECEIVED\n" + clean_for_ui(exc, 2000) + "\n"))
+            self.events.put(("kvm_summary", "Droplet creation failed; verify DigitalOcean before retrying."))
+        finally:
+            self.events.put(("done", None))
+
+    def _start_kvm_research_plan(self):
+        try:
+            api_key = self._get_api_key()
+        except Exception as exc:
+            return messagebox.showerror("OpenAI credential", clean_for_ui(exc, 1000), parent=self)
+        focus = self.kvm_focus.get("1.0", "end").strip()
+        self.kvm_output.delete("1.0", "end")
+        self.kvm_output.insert("end", "Generating bounded KVMCTF research workflow…\n")
+        self._launch(self._kvm_research_worker, focus, api_key, self._selected_model())
+
+    def _kvm_research_worker(self, focus, api_key, model):
+        client = None
+        try:
+            client = DaybreakClient(
+                api_key, live_web=False, cancel_event=self.cancel_event,
+                status_callback=lambda message: self.events.put(("status", message)),
+                model_override=model, base_url=self._api_base_url, protocol=self._api_protocol,
+            )
+            with self.client_lock:
+                self.active_client = client
+            plan = client.build_kvmctf_plan(focus)
+            DEFAULT_RESEARCH_ROOT.mkdir(parents=True, exist_ok=True)
+            write_kvm_research_plan(plan, DEFAULT_PLAN_PATH)
+            write_kvm_mission_receipt(
+                DEFAULT_RECEIPT_PATH,
+                services=self.kvm_readiness_state,
+                droplet=self.kvm_active_droplet,
+                plan=plan,
+            )
+            self.events.put(("kvm_plan", plan))
+            self.events.put((
+                "kvm_summary",
+                "OpenAI generated and persisted a schema-validated KVMCTF plan plus mission receipt.",
+            ))
+        except Exception as exc:
+            self.events.put(("kvm_output", "RESEARCH PLAN FAILED\n" + clean_for_ui(exc, 3000) + "\n"))
+            self.events.put(("kvm_summary", "Research plan generation failed."))
+        finally:
+            if client:
+                client.close()
+            with self.client_lock:
+                if self.active_client is client:
+                    self.active_client = None
+            self.events.put(("done", None))
+
+    def _open_kvm_research_atlas(self):
+        try:
+            report = write_kvmctf_atlas_report(
+                Path("/tmp/daybreak-kvmctf-research-atlas.json"), self.kvm_research_plan
+            )
+            if self._studio_report_open is not None:
+                self._studio_report_open(report, "Atlas")
+                return
+            subprocess.Popen([
+                sys.executable, str(Path(__file__).resolve().with_name("main.py")),
+                "--studio", str(report),
+            ])
+        except Exception as exc:
+            messagebox.showerror("KVM Research Atlas", clean_for_ui(exc, 1500), parent=self)
 
     def _start_dependency_scan(self):
         if not self.requirements_path: return messagebox.showwarning("Dependencies","Choose a supported dependency file first.")
@@ -879,6 +2118,55 @@ class App(ctk.CTk):
         self.local_output.delete("1.0", "end")
         self.local_summary.configure(text="Scanning locally…")
         self._launch(self._local_worker, self.local_root, self.local_severity.get(), confidence, self.local_profile.get())
+
+    def _start_daybreak_self_scan(self):
+        self.local_root = Path(__file__).resolve().parent
+        self.local_path_label.configure(text=str(self.local_root))
+        self.local_severity.set("low")
+        self.local_confidence.delete(0, "end")
+        self.local_confidence.insert(0, "0.0")
+        self.local_profile.set("Full repository")
+        self._auto_open_local_atlas = True
+        self.tabs.set("Local Super Scan")
+        self._start_local_scan()
+
+    def _open_local_atlas(self):
+        if not self.local_metadata:
+            return messagebox.showwarning("Gradient Atlas", "Run a local scan first.", parent=self)
+        try:
+            document = result_document(self.local_findings, self.local_metadata)
+            if not document["findings"]:
+                document["findings"] = [
+                    {
+                        "rule_id": f"coverage-{engine}",
+                        "engine": "coverage",
+                        "severity": "info",
+                        "confidence": 1.0,
+                        "title": f"{engine} engine completed with no retained findings",
+                        "path": f"scanner/{engine}",
+                        "line": 0,
+                        "column": 0,
+                        "evidence": "Bounded static scan completed; this is coverage evidence, not proof of absence.",
+                        "guidance": "Preserve the receipt and repeat after meaningful source or configuration changes.",
+                        "fingerprint": f"coverage-{engine}",
+                        "suppressed": False,
+                    }
+                    for engine in self.local_metadata.get("engines", [])
+                ]
+                document["metadata"]["atlas_mode"] = "coverage"
+            path = Path("/workspace/kvmctf-research/daybreak-self-scan.json")
+            atomic_write(path, json.dumps(document, indent=2) + "\n")
+            if self._studio_report_open is not None:
+                self._studio_report_open(path, "Atlas")
+                return
+            subprocess.Popen([
+                sys.executable,
+                str(Path(__file__).resolve().with_name("main.py")),
+                "--studio",
+                str(path),
+            ])
+        except Exception as exc:
+            messagebox.showerror("Gradient Atlas", clean_for_ui(exc, 2000), parent=self)
 
     def _local_worker(self, root, severity, confidence, profile="Application source"):
         try:
@@ -1103,7 +2391,14 @@ class App(ctk.CTk):
                     widget.insert("end", f"  {finding.evidence}\n")
                     widget.insert("end", f"  Fix: {finding.guidance}\n  Fingerprint: {finding.fingerprint}\n\n")
         widget.configure(state="disabled")
+        self.local_atlas_btn.configure(state="normal")
+        self.command_status_labels["evidence"].configure(
+            text=f"{meta['files_scanned']} files · {len(self.local_findings)} findings"
+        )
         self.tabs.set("Local Super Scan")
+        if self._auto_open_local_atlas:
+            self._auto_open_local_atlas = False
+            self.after(120, self._open_local_atlas)
 
     def _export_local(self, report_format):
         if not self.local_metadata:
@@ -1131,6 +2426,70 @@ class App(ctk.CTk):
                 elif kind=="source_bundle": self._show_source_bundle(payload)
                 elif kind=="local_result": self._show_local_result(payload)
                 elif kind=="local_error": self.local_summary.configure(text="Local scan failed"); messagebox.showerror("Local scan failed",payload)
+                elif kind=="program_output":
+                    widget = getattr(self, "program_output", None)
+                    if widget is not None and widget.winfo_exists():
+                        widget.delete("1.0", "end")
+                        widget.insert("end", clean_for_ui(payload, 100_000))
+                elif kind=="kvm_output":
+                    self.kvm_output.delete("1.0", "end")
+                    self.kvm_output.insert("end", clean_for_ui(payload))
+                    self.kvm_output.see("end")
+                elif kind=="kvm_stream":
+                    self.kvm_output.insert("end", clean_for_ui(payload, 20_000))
+                    self.kvm_output.see("end")
+                elif kind=="kvm_plan":
+                    self.kvm_research_plan = payload
+                    self.kvm_output.delete("1.0", "end")
+                    self.kvm_output.insert("end", format_research_plan(payload))
+                    self.kvm_output.see("end")
+                elif kind=="kvm_preflight":
+                    path, document = payload
+                    lines = [
+                        "MISSION PREFLIGHT COMPLETE",
+                        f"Artifact: {path}",
+                        f"Workflow ready: {'yes' if document.get('workflow_ready') else 'no'}",
+                        "Submission ready: no",
+                        "Policy decision: defer",
+                        "",
+                    ]
+                    for check in document.get("checks", []):
+                        lines.append(
+                            f"[{str(check.get('status', 'unknown')).upper():7}] "
+                            f"{check.get('label', check.get('id'))}: {check.get('evidence', '')}"
+                        )
+                    lines.extend((
+                        "",
+                        "A passing workflow preflight does not validate a vulnerability.",
+                        "Runtime guest reachability, host impact, and mainline reproduction remain required.",
+                    ))
+                    self.kvm_output.delete("1.0", "end")
+                    self.kvm_output.insert("end", clean_for_ui("\n".join(lines), 100_000))
+                    self.kvm_output.see("1.0")
+                    self.kvm_summary.configure(
+                        text=("Operational workflow is ready; exploit validation gates remain blocked."
+                              if document.get("workflow_ready") else
+                              "Preflight found operational gaps; inspect the evidence below.")
+                    )
+                elif kind=="kvm_summary": self.kvm_summary.configure(text=clean_for_ui(payload, 500))
+                elif kind=="kvm_readiness":
+                    self.kvm_readiness_state.update({
+                        "openai": bool(payload.get("openai")),
+                        "digitalocean": bool(payload.get("digitalocean")),
+                    })
+                    self.kvm_active_droplet = payload.get("droplet")
+                    self.kvm_openai_gate.configure(text="READY" if payload.get("openai") else "CHECK")
+                    droplet = payload.get("droplet") or {}
+                    self.kvm_cloud_gate.configure(
+                        text=(f"ACTIVE · {droplet.get('region', {}).get('slug', 'unknown')}"
+                              if droplet.get("status") == "active" else "NO ACTIVE NODE")
+                    )
+                    self.command_status_labels["cloud"].configure(
+                        text=(f"Node active · {droplet.get('region', {}).get('slug', 'unknown')}"
+                              if droplet.get("status") == "active" else "No active node")
+                    )
+                elif kind=="kvm_ssh_key" and not self.kvm_ssh_key.get().strip():
+                    self.kvm_ssh_key.insert(0, clean_for_ui(payload, 32))
                 elif kind=="status": self.title(f"{APP_TITLE} — {clean_for_ui(payload, 300)}")
                 elif kind=="done":
                     self._set_busy(False); self.cancel_btn.configure(text="Cancel"); self.title(APP_TITLE)
@@ -1138,5 +2497,22 @@ class App(ctk.CTk):
         self.after(100,self._drain_events)
 
 
+class App(ctk.CTk):
+    """Compatibility root for callers that still import ``App`` directly."""
+
+    def __init__(self):
+        super().__init__()
+        self.workbench = AppView(self)
+        self.workbench.pack(fill="both", expand=True)
+
+
+def launch_unified_gui() -> None:
+    """Redirect the legacy launcher to the one-window Studio entrypoint."""
+    main_path = Path(__file__).resolve().with_name("main.py")
+    gui_python = main_path.with_name(".venv-gui") / "bin" / "python"
+    executable = gui_python if gui_python.is_file() else Path(sys.executable)
+    os.execv(str(executable), [str(executable), str(main_path), "--gui"])
+
+
 if __name__ == "__main__":
-    App().mainloop()
+    launch_unified_gui()

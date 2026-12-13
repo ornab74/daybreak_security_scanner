@@ -12,11 +12,16 @@ from urllib.parse import urlsplit, urlunsplit
 
 from platformdirs import user_data_dir
 
-from secure_store import SecureStoreError, decrypt_secret, encrypt_secret
+from secure_store import DEFAULT_VAULT_DB, SecureStoreError, decrypt_secret, encrypt_secret
 
 APP_NAME = "DaybreakSecurityScanner"
 APP_AUTHOR = "Local"
-DEFAULT_DB = Path(user_data_dir(APP_NAME, APP_AUTHOR)) / "providers.sqlite3"
+_DATA_DIR = Path(
+    os.getenv("DAYBREAK_DATA_DIR", "").strip()
+    or user_data_dir(APP_NAME, APP_AUTHOR)
+)
+LEGACY_DB = _DATA_DIR / "providers.sqlite3"
+DEFAULT_DB = DEFAULT_VAULT_DB
 PROFILE_AAD_PREFIX = b"DaybreakSecurityScanner|provider-profile|v1|"
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 
@@ -120,10 +125,20 @@ class ProviderStore:
 
     def load(self, *, resolve_dns: bool = True) -> ProviderProfile | None:
         if not self.path.exists():
+            if self.path == DEFAULT_DB and LEGACY_DB.exists():
+                legacy = ProviderStore(LEGACY_DB).load(resolve_dns=resolve_dns)
+                if legacy is not None:
+                    self.save(legacy, resolve_dns=resolve_dns)
+                return legacy
             return None
         with self._connect() as db:
             row = db.execute("SELECT nonce,ciphertext FROM profiles WHERE id=1").fetchone()
         if not row:
+            if self.path == DEFAULT_DB and LEGACY_DB.exists():
+                legacy = ProviderStore(LEGACY_DB).load(resolve_dns=resolve_dns)
+                if legacy is not None:
+                    self.save(legacy, resolve_dns=resolve_dns)
+                return legacy
             return None
         try:
             data = json.loads(decrypt_secret(row[0], row[1], aad=PROFILE_AAD_PREFIX + b"1"))

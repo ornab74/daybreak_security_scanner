@@ -1,6 +1,9 @@
 customtkinter>=5.2.2
-openai>=2.0.0
+openai>=3.2.0
 httpx>=0.27.0,<1.0
+# Security floors for OpenAI 3's parallel HTTP stack and the classic HTTPX CA bundle.
+httpx2>=2.12.0
+certifi>=2026.10.18
 cryptography==50.0.0
 keyring>=25.6.0
 nh3>=0.3.0
@@ -8,3 +11,4 @@ platformdirs>=4.3.0
 pydantic>=2.11.0
 packaging>=24.0
 numpy>=2.1.0,<3.0
+pennylane>=0.43,<0.44

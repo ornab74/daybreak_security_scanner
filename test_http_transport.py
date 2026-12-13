@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import unittest
+import ssl
 from datetime import datetime, timezone
+from unittest.mock import patch
 
-from http_transport import RetryPolicy, is_retryable, retry_after_seconds, retry_call
+from http_transport import (
+    RetryPolicy,
+    build_httpx_client,
+    is_retryable,
+    retry_after_seconds,
+    retry_call,
+)
 
 
 class Response:
@@ -19,6 +27,16 @@ class StatusError(Exception):
 
 
 class RetryTests(unittest.TestCase):
+    @patch("httpx.Client")
+    def test_client_preserves_environment_proxy_discovery(self, client):
+        build_httpx_client()
+        kwargs = client.call_args.kwargs
+        self.assertTrue(kwargs["trust_env"])
+        self.assertNotIn("transport", kwargs)
+        self.assertIsInstance(kwargs["verify"], ssl.SSLContext)
+        self.assertEqual(kwargs["verify"].verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(kwargs["verify"].check_hostname)
+
     def test_transient_statuses_only(self):
         self.assertTrue(is_retryable(StatusError(429)))
         self.assertTrue(is_retryable(StatusError(503)))
