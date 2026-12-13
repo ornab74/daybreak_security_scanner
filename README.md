@@ -2,17 +2,21 @@
 
 ## Native Review Studio
 
-**One Python file. Ten connected views. No Daybreak API needed.**
+Explore an existing report, review the evidence behind each decision, and
+save your place across sessions. Review Studio runs locally in one Python file
+and works without a Daybreak API key.
 
-Open an existing report, select a file on the terrain, and follow its review through
-a decision, an evidence receipt and a dated milestone. The Studio runs locally.
-Its model panels accept saved reviews, and its GPU panel is a planner. It does
-not contact a provider, execute supplied artifacts or validate exploits.
+![Gradient Atlas sample of 480 records across 80 files. File averages are 54.0% read, 49.6% closed and 60.3% documented.](docs/review-atlas.png)
 
-For a long review, [open Infinity Loop](#infinity-loop). Read without a timer,
-resume a saved section, or follow changes to your documentation for up to seven days.
+*Gradient Atlas · Synthetic review data* · [Full-size PNG](docs/review-atlas.png) · [Vector SVG](docs/review-atlas.svg)
 
-For an interactive example, [try the Gradient Atlas](#gradient-atlas).
+**Try the interactive demo** with Python 3.10 or later, Tk and a desktop display.
+
+```bash
+python3 main.py --studio --atlas-demo
+```
+
+[Read the chart](#gradient-atlas) · [Open your own report](#start-here) · [Resume a long review](#infinity-loop) · [Export a chart](#export-a-chart)
 
 ### Start here
 
@@ -21,11 +25,13 @@ python3 main.py --studio
 python3 main.py --studio existing-report.json
 ```
 
-Use Python 3.10 or later with Tk and a desktop display. The review workspace
-lives in [main.py](main.py). It needs no browser, JavaScript, API credentials or
-third-party GUI package. The optional `cryptography` package enables encrypted
-project backups. The existing CustomTkinter application also has a **Review Studio**
-tab that opens the same native window. Its separate dependencies still apply.
+The first command opens a small sample. The second imports your report.
+All ten Studio views live in [main.py](main.py). The optional `cryptography`
+package enables encrypted project backups. You can also open Studio from the
+**Review Studio** tab in the CustomTkinter app, which has separate dependencies.
+
+Studio works with saved assessments and estimates GPU requirements locally.
+It does not contact a provider, execute supplied artifacts or validate exploits.
 
 1. **Try the sample.** Rotate the terrain, switch to Coverage, and press Play.
    The two states in the sample are synthetic. Opening your own report replaces
@@ -61,22 +67,20 @@ tab that opens the same native window. Its separate dependencies still apply.
 
 ### Gradient Atlas
 
-![Synthetic review of 80 files showing closure, evidence and reading progress](docs/review-atlas.svg)
+The [sample chart](docs/review-atlas.png) groups files by two percentages.
+Read across for the share of records closed and up for the share of
+documentation checks met. Each number in the grid counts files.
 
-Open **Settings → Open Atlas demo** or run the command below. The demo
-contains 80 synthetic files, 480 records, two restorable milestones and
-12 checklist checkpoints. It opens on **Combined** with reading progress
-as the height of each block.
+For example, the **4** in the rightmost column at **80% evidence** represents
+four files in the 100% coverage and 80% evidence group. Their records are
+closed, but some documentation checks are still open. The chart rounds both
+axes to the nearest ten percentage points.
 
-```bash
-python3 main.py --studio --atlas-demo
-```
-
-**Try this first.** Pick the lightest group in the upper right of the
-Combined chart. Those files have high closure and documentation scores.
-Now select a point near the lower right. That group has high closure
-and fewer completed documentation checks. Open **Context** to read the
-underlying records.
+In the [interactive demo](#native-review-studio), select a point near the
+right edge of **Combined** and open **Context** to inspect the records behind
+it. Block height shows reading progress. Use the timeline to compare the two
+saved milestones, or open **Infinity Loop** to explore 12 review checkpoints.
+You can reopen the demo from **Settings → Open Atlas demo**.
 
 | Control | How to read it |
 | --- | --- |
@@ -102,13 +106,12 @@ the live workspace. Older count-only milestones support limited playback.
 #### Export a chart
 
 Choose **Reports → Atlas chart** for the current project. The SVG contains
-aggregate counts and equally weighted file averages. Grid counts group files
-by closure and documentation scores rounded to the nearest ten percentage
-points. There are no paths, review notes, record IDs, scripts or external loads.
+aggregate counts and equally weighted file averages. It omits paths, review
+notes and record IDs and has no scripts or external loads.
 
 These commands work without a graphical display when Python has Tk installed.
 Use a new output filename for each command. Without an input, the first command
-recreates the synthetic example above. For encrypted projects, unlock the
+recreates the [sample SVG](docs/review-atlas.svg). For encrypted projects, unlock the
 workspace in Studio and export from Reports.
 
 ```bash
