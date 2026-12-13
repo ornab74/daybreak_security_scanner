@@ -22,6 +22,4396 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+# ── Native offline Review Studio ───────────────────────────────────────────────
+# Isolate desktop imports, state and names from all existing command modes.
+if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
+    # Offline report formats and file receipts
+    import argparse
+    import csv
+    import datetime as _export_dt
+    import hashlib
+    import io
+    import json
+    import os
+    import re
+    import sys
+    from collections import Counter
+    from pathlib import Path
+    from urllib.parse import quote as _export_quote
+
+
+    def _export_overview(project: dict) -> str:
+        """Only fixed labels, numeric aggregates and generation time reach the page."""
+        rows = project["records"]
+        total = len(rows)
+        counts = Counter(row["status"] for row in rows)
+        closed = counts["Resolved"] + counts["Accepted"]
+        coverage = round(100 * closed / total) if total else 0
+        files = len({row["path"] for row in rows})
+        evidence = sum(len(row.get("claims", [])) for row in rows)
+        date = _export_dt.datetime.now(_export_dt.timezone.utc).strftime("%d %b %Y · %H:%M UTC")
+        sample = " · SAMPLE DATA" if project.get("demo") else ""
+        cells = []
+        for label, tint in (("Resolved", "#108274"), ("Accepted", "#3e71b8"),
+                            ("In review", "#8355b7"), ("Open", "#c26832")):
+            n = counts[label]
+            width = n * 100 / total if total else 0
+            cells.append(
+                f'<div class="row"><span>{label}</span><div class="track">'
+                f'<i style="width:{width:.3f}%;background:{tint}"></i></div>'
+                f'<b>{n:,}</b><span class="pct">{width:.1f}%</span></div>'
+            )
+        return f"""<!doctype html>
+    <html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">
+    <title>Daybreak · Review progress</title>
+    <style>
+    *{{box-sizing:border-box;print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+    body{{background:#eef4f7;color:#152e42;font:16px/1.55 system-ui,sans-serif;margin:0}}
+    main{{background:white;max-width:850px;margin:4vw auto;padding:6%;border-top:6px solid #117d76;
+          box-shadow:0 12px 70px #0e3a4c0a;font-variant-numeric:tabular-nums}}
+    header,footer{{display:flex;flex-wrap:wrap;gap:8px;justify-content:space-between;color:#506677}}
+    header{{text-transform:uppercase;font-size:12px;letter-spacing:1.1px}}
+    header strong{{color:#147b72}}
+    h1{{font-size:32px;letter-spacing:-1px;line-height:1.18;margin:44px 0 14px}}
+    .hero{{font-size:64px;color:#117d76;line-height:1.05;font-weight:700;letter-spacing:-3px}}
+    p{{margin:10px 0 24px}}
+    section{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}}
+    article{{border-radius:10px;background:#eff5f7;padding:16px;color:#405d70;font-size:14px}}
+    article b{{display:block;font-size:26px;color:#172c3c}}
+    h2{{font-size:19px;margin-top:32px}}
+    .row{{display:grid;grid-template-columns:95px 1fr 68px 68px;align-items:center;margin:14px 0;gap:8px}}
+    .row b,.pct{{text-align:right}}
+    .pct{{color:#4e677b}}
+    .track,.track i{{display:block;height:11px;border-radius:10px}}
+    .track{{background:#e8eff3}}
+    footer{{border-top:1px solid #d5e2ea;padding-top:18px;font-size:13px;margin-top:35px}}
+    @media screen and (max-width:540px){{section{{grid-template-columns:1fr}}.row{{font-size:13px;
+    grid-template-columns:66px 1fr 45px 46px}}header{{display:grid}}}}
+    @media print{{body{{background:#fff}}main{{padding:12mm 6mm;margin:0;box-shadow:none}}}}
+    </style></head><body><main>
+    <header><strong>Daybreak / Review Studio{sample}</strong><span>{date}</span></header>
+    <h1>Review progress</h1><div class="hero">{coverage}%</div>
+    <p>{closed:,} of {total:,} records closed</p>
+    <section><article><b>{files:,}</b>Files represented</article>
+    <article><b>{evidence:,}</b>Evidence items</article>
+    <article><b>{total-closed:,}</b>Awaiting closure</article></section>
+    <h2>Review decisions</h2>
+    {''.join(cells)}
+    <footer>Closed records include accepted and resolved items. These figures summarize the current
+    review project. Individual paths, evidence and notes are omitted.</footer></main></body></html>"""
+
+
+    def _export_markdown(value: str) -> str:
+        """Keep each supplied field on one line and escape Markdown punctuation."""
+        return re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", " ".join(value.split()))
+
+
+    def _export_result(row: dict) -> dict:
+        level = {"Critical": "error", "High": "error", "Medium": "warning",
+                 "Low": "note", "Info": "note"}.get(row["severity"], "none")
+        result = {"level": level, "message": {"text": row["title"]},
+                  "properties": {"status": row["status"], "severity": row["severity"]}}
+        if row.get("rule"):
+            result["ruleId"] = row["rule"]
+        if row["path"] and row["path"] != "(report level)":
+            path = row["path"].replace("\\", "/")
+            uri = _export_quote(path, safe="/:;&=+$,@!~*'()")
+            physical = {"artifactLocation": {"uri": uri}}
+            if row.get("line", 0) > 0:
+                physical["region"] = {"startLine": row["line"]}
+            result["locations"] = [{"physicalLocation": physical}]
+        return result
+
+
+    def _export_csv_cell(value: str) -> str:
+        if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")):
+            return "'" + value
+        return value
+
+
+    def export_bytes(project: dict, kind: str) -> bytes:
+        """Serialize a review export. Full project backup is a separate operation."""
+        records = project["records"]
+        sample = bool(project.get("demo"))
+        if kind == "summary":
+            return _export_overview(project).encode("utf-8")
+        if kind == "markdown":
+            md = _export_markdown
+            lines = ["# " + md(project["name"]) + (" · Sample" if sample else "")]
+            for row in records:
+                lines.extend([
+                    "## " + md(row["id"]) + " · " + md(row["title"]),
+                    " · ".join(md(v) for v in (row["path"], row["severity"], row["status"],
+                                                row.get("owner") or "Unassigned")),
+                    md(row.get("summary", "")), md(row.get("notes", "")),
+                ])
+            return ("\n\n".join(line for line in lines if line) + "\n").encode("utf-8")
+        if kind == "ledger":
+            buffer = io.StringIO(newline="")
+            writer = csv.writer(buffer)
+            writer.writerow(["Timestamp", "File", "Tokens", "Activity", "Section", "Operation",
+                             "Input", "Output", "Repeated input"])
+            for item in project["ledger"]:
+                writer.writerow([_export_csv_cell(item["at"]), _export_csv_cell(item["path"]),
+                                 item["n"], _export_csv_cell(item["memo"]),
+                                 *[_export_csv_cell(str(item.get(k,""))) for k in
+                                   ("citation", "operation", "input", "output", "repeated")]])
+            return buffer.getvalue().encode("utf-8")
+        if kind == "json":
+            value = {"name": project["name"], "example": sample, "records": records}
+        elif kind == "sarif":
+            value = {"version": "2.1.0", "runs": [{
+                "tool": {"driver": {"name": "Daybreak Review Studio"}},
+                "properties": {"example": sample},
+                "results": [_export_result(row) for row in records],
+            }]}
+        elif kind == "receipts":
+            value = {"schema": "daybreak.report.receipts.v1", "source": project.get("sourceHash", ""),
+                     "files": [{"id": row["id"], "kind": item["kind"], "bytes": item["size"],
+                                "sha256": item["hash"], "captured": item["at"]}
+                               for row in records for item in row.get("claims", []) if item.get("hash")]}
+        elif kind == "log":
+            value = project["history"]
+        else:
+            raise ValueError(f"Unsupported review export format {kind!r}")
+        return (json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode("utf-8")
+
+
+    _export_block = 1024 * 1024
+
+
+    def _export_digest(path: Path, progress=None, blocks=None) -> tuple[int, str]:
+        if not path.is_file():
+            raise ValueError("Choose a regular file.")
+        digest = hashlib.sha256()
+        size = 0
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            while chunk := stream.read(_export_block):
+                digest.update(chunk)
+                if blocks is not None:
+                    blocks.append(hashlib.sha256(chunk).hexdigest())
+                size += len(chunk)
+                if progress and size < before.st_size:
+                    progress(size / before.st_size)
+            after = os.fstat(stream.fileno())
+        if size != before.st_size or size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+            raise ValueError("The file changed while it was being read. Try again.")
+        if progress:
+            progress(1.0)
+        return size, digest.hexdigest()
+
+
+    def artifact_digest(path: Path, progress=None) -> dict:
+        """Read the selected file incrementally, keeping only metadata and a digest."""
+        path = Path(path)
+        size, digest = _export_digest(path, progress)
+        return {"name": path.name, "size": size, "hash": digest}
+
+
+    def _export_page(artifacts: dict, page: int) -> None:
+        color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        total = sum(len(item["blocks"]) for item in artifacts.values())
+        pages = max(1, (total + 11) // 12)
+        if page < 1 or page > pages:
+            raise ValueError(f"choose a page from 1 to {pages}")
+        print(f"Page {page}/{pages}   File       Block   Bytes     SHA-256 prefix")
+        offset = 0
+        for role, item in artifacts.items():
+            start = max(0, (page - 1) * 12 - offset)
+            end = min(len(item["blocks"]), page * 12 - offset)
+            for number in range(start, end):
+                digest = item["blocks"][number]
+                size = min(_export_block, item["bytes"] - number * _export_block)
+                line = f"           {role:<10} {number+1:>5}   {size:>7}   {digest[:16]}"
+                if color:
+                    code = {"report": 36, "tests": 32, "review": 35}[role]
+                    line = f"\033[{code}m{line}\033[0m"
+                print(line)
+            offset += len(item["blocks"])
+        if not total:
+            print("All supplied files are empty.")
+
+
+    def receipt_cli(argv) -> int:
+        """Create or check a canonical daybreak.receipt.v1 block receipt."""
+        parser = argparse.ArgumentParser(description=receipt_cli.__doc__)
+        parser.add_argument("action", choices=("create", "check"))
+        parser.add_argument("receipt", type=Path)
+        parser.add_argument("--report", required=True, type=Path)
+        parser.add_argument("--tests", type=Path, help="existing test results")
+        parser.add_argument("--review", type=Path, help="existing review notes")
+        parser.add_argument("--page", type=int, help="show a page of checked 1 MiB blocks")
+        args = parser.parse_args(argv)
+        if args.page is not None and args.action != "check":
+            parser.error("--page requires check")
+        try:
+            artifacts = {}
+            for role in ("report", "tests", "review"):
+                path = getattr(args, role)
+                if path is not None:
+                    blocks = []
+                    size, digest = _export_digest(path, blocks=blocks)
+                    artifacts[role] = {"blocks": blocks, "bytes": size, "sha256": digest}
+            current = {"schema": "daybreak.receipt.v1", "artifacts": artifacts}
+            encoded = (json.dumps(current, indent=2, sort_keys=True) + "\n").encode()
+            if args.action == "create":
+                with args.receipt.open("xb") as stream:
+                    stream.write(encoded)
+                return 0
+            if not args.receipt.is_file():
+                raise ValueError("expected an existing receipt file")
+            with args.receipt.open("rb") as stream:
+                if stream.read(len(encoded) + 1) != encoded:
+                    print("Receipt mismatch. Check the receipt and all supplied files.", file=sys.stderr)
+                    return 1
+            if args.page is not None:
+                _export_page(artifacts, args.page)
+        except FileExistsError:
+            print("Receipt already exists. Choose a new file.", file=sys.stderr)
+            return 2
+        except (OSError, ValueError) as error:
+            print(f"Cannot process evidence: {error}", file=sys.stderr)
+            return 2
+        print("All supplied files match the receipt.")
+        return 0
+
+    if __name__ == "__main__" and sys.argv[1] == "--receipt":
+        raise SystemExit(receipt_cli(sys.argv[2:]))
+
+    try:
+        import tkinter as tk
+    except ImportError:
+        raise SystemExit("Review Studio requires Python with Tk support.")
+
+    # ── Existing report adapters and portable project files ───────────────────
+    import base64
+    import hashlib
+    import json
+    import math
+    import os
+    import re
+    import tempfile
+    from pathlib import Path
+
+
+    _data_report_bytes = 10 * 1024 * 1024
+    _data_project_bytes = 100 * 1024 * 1024
+    _data_severities = ("Critical", "High", "Medium", "Low", "Info", "Unknown")
+    _data_statuses = ("Open", "In review", "Resolved", "Accepted")
+
+
+    def _data_json(raw: str | bytes):
+        """Decode finite JSON, rejecting ambiguous duplicate keys and malformed Unicode."""
+        def number(s):
+            n = float(s)
+            if not math.isfinite(n):
+                raise ValueError("JSON numbers must be finite.")
+            return n
+
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("The JSON contains duplicate keys.")
+            return obj
+
+        try:
+            text = raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw.removeprefix("\ufeff")
+            parsed = json.loads(text, parse_constant=number, parse_float=number, object_pairs_hook=unique)
+            # Lone escaped surrogates can survive parsing but cannot be displayed by Tk.
+            if "\\u" in text:
+                json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+            return parsed
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("Invalid UTF-8 JSON. For plain review notes use .txt or .md.") from exc
+
+
+    def _data_value(*values):
+        for v in values:
+            if isinstance(v, str) and v.strip():
+                return v
+            if type(v) in (int, float):
+                return str(int(v) if isinstance(v, float) and v.is_integer() else v)
+        return ""
+
+
+    def _data_field(obj, *parts):
+        """Read optional nested fields without following report paths or URLs."""
+        for key in parts:
+            if isinstance(obj, dict) and isinstance(key, str):
+                obj = obj.get(key)
+            elif isinstance(obj, list) and type(key) is int and 0 <= key < len(obj):
+                obj = obj[key]
+            else:
+                return None
+        return obj
+
+
+    def _data_row(f, index, run=None, driver=None, rules=None):
+        if not isinstance(f, dict):
+            raise ValueError(f"Expected an object at record {index}.")
+        get, value = _data_field, _data_value
+
+        def message(obj):
+            return value(get(obj, "text"), get(obj, "markdown"), obj)
+
+        desc = (rules or {}).get(value(f.get("ruleId"))) or get(driver, "rules", f.get("ruleIndex"))
+        loc = get(f, "locations", 0, "physicalLocation")
+        art = get(loc, "artifactLocation")
+        path = value(get(art, "uri"), get(run, "artifacts", get(art, "index"), "location", "uri"),
+                     f.get("path"), f.get("file"), f.get("file_path"), f.get("filename"),
+                     get(f, "code_location", "absolute_file_path"), get(f, "code_location", "file_path"),
+                     get(f, "location", "path"))
+        raw_line = value(get(loc, "region", "startLine"), f.get("line"), f.get("start_line"),
+                         get(f, "code_location", "line_range", "start"), get(f, "location", "line"))
+        line = int(raw_line) if raw_line.isdecimal() and len(raw_line) <= 16 else 0
+        rule = value(f.get("rule_id"), f.get("ruleId"), get(desc, "id"), f.get("rule"), f.get("check_id"))
+        msg = message(f.get("message")) or message(get(desc, "messageStrings", get(f, "message", "id")))
+        body = value(f.get("detail"), f.get("body"), f.get("description"), msg, f.get("summary"))
+        title = value(f.get("title"), message(get(desc, "shortDescription")), body[:150].split("\n", 1)[0], rule)
+        evidence = message(f.get("evidence"))
+        guidance = value(f.get("guidance"), f.get("recommendation"), f.get("remediation"), message(get(desc, "help")))
+        if not (title or evidence or guidance):
+            raise ValueError(f"Missing description or rule in record {index}.")
+
+        declared = value(f.get("severity"), get(f, "properties", "severity"), get(desc, "properties", "severity"))
+        level = value(f.get("level"), get(desc, "defaultConfiguration", "level"))
+        if declared:
+            severity = declared.strip().capitalize()
+            if severity == "Informational":
+                severity = "Info"
+            if severity not in _data_severities:
+                severity = "Unknown"
+        else:
+            severity = {"error": "High", "warning": "Medium", "note": "Info", "none": "Info"}.get(level, "Unknown")
+        status_text = value(f.get("status"), f.get("review_status"), get(f, "properties", "status"))
+        suppressions = f.get("suppressions")
+        baseline = f.get("suppressed") is True or (isinstance(suppressions, list) and any(
+            get(s, "status") == "accepted" or (not get(s, "status") and get(s, "justification") == "baseline")
+            for s in suppressions
+        ))
+        status = {"open": "Open", "in review": "In review", "in_review": "In review", "in-review": "In review",
+                  "fixed": "Resolved", "resolved": "Resolved", "accepted": "Accepted", "accepted risk": "Accepted"}.get(
+            status_text.strip().lower(), "Accepted" if baseline else "Open")
+        fields = [
+            ("Engine", value(f.get("engine"), get(driver, "name"))),
+            ("Severity", declared), ("SARIF level" if run is not None else "Level", level),
+            ("Confidence", value(f.get("confidence"), f.get("confidence_score"))),
+            ("Priority", value(f.get("priority"))), ("Column", value(f.get("column"), get(loc, "region", "startColumn"))),
+            ("Original status", status_text), ("Suppression", "Accepted or baseline" if baseline else ""),
+        ]
+        detail = "\n\n".join(filter(None, (
+            body or title, "Evidence\n" + evidence if evidence else "",
+            "Guidance\n" + guidance if guidance and guidance not in body else "",
+            " · ".join(f"{k}: {v}" for k, v in fields if v),
+        )))
+        result = {
+            "path": path or "(report level)", "title": title or "Review entry", "detail": detail,
+            "severity": severity, "line": line if line < 2**53 else 0, "rule": rule, "status": status,
+            "owner": value(f.get("owner"), f.get("assignee"), get(f, "properties", "owner")),
+            "sourceId": value(f.get("fingerprint"), get(f, "partialFingerprints", "primaryLocationLineHash"),
+                              f.get("sourceId"), f.get("id"), f.get("guid")),
+        }
+        # Use supplied sizes only. Paths in exported documents are never opened.
+        sizes = (f.get("fileSize"), f.get("file_size_bytes"), f.get("size_bytes"),
+                 get(f, "properties", "file_size_bytes"), get(f, "properties", "size_bytes"),
+                 get(run, "artifacts", get(art, "index"), "length"))
+        for size in sizes:
+            if type(size) is int and 0 <= size < 2**53:
+                result["fileSize"] = size
+                break
+        return result
+
+
+    def _data_revision(doc) -> str:
+        for fields in ((), ("metadata",), ("properties",), ("versionControlProvenance", 0)):
+            for key in ("revision", "revisionId", "commit_sha", "git_commit", "commit", "sha"):
+                v = _data_value(_data_field(doc, *fields, key))
+                if v:
+                    return v
+        return ""
+
+
+    def parse_report(text: str, filename: str, *, metadata: dict | None = None) -> list[dict]:
+        """Import already-written records, preserving reported labels and locations."""
+        if not isinstance(text, str) or not text.removeprefix("\ufeff").strip():
+            raise ValueError("This report is empty.")
+        if len(text.encode("utf-8")) > _data_report_bytes:
+            raise ValueError("Reports are limited to 10 MiB.")
+        if str(filename).lower().endswith((".txt", ".md", ".markdown")):
+            return [dict(path=str(filename), title=str(filename), detail=text.removeprefix("\ufeff"),
+                         severity="Unknown", line=0, rule="", owner="", status="Open", sourceId="")]
+        doc = _data_json(text)
+        rows, expanded = [], 0
+        revisions = set()
+
+        def add(entries, run=None):
+            nonlocal expanded
+            if not isinstance(entries, list):
+                raise ValueError("Expected a list of review records or SARIF results.")
+            if len(entries) + len(rows) > 5000:
+                raise ValueError("More than 5,000 records. Split the report before importing.")
+            revision = _data_revision(run)
+            if revision:
+                revisions.add(revision)
+            driver = _data_field(run, "tool", "driver")
+            descriptors = _data_field(driver, "rules")
+            rules = {r["id"]: r for r in descriptors if isinstance(_data_field(r, "id"), str)} \
+                if isinstance(descriptors, list) else {}
+            for item in entries:
+                row = _data_row(item, len(rows) + 1, run, driver, rules)
+                expanded += sum(len(row[k]) for k in ("path", "title", "detail", "sourceId", "owner", "rule"))
+                if expanded > 20_000_000:
+                    raise ValueError("Expanded report exceeds 20 million characters.")
+                rows.append(row)
+
+        if isinstance(doc, dict) and "runs" in doc:
+            if doc.get("version", "2.1.0") != "2.1.0" or not isinstance(doc["runs"], list):
+                raise ValueError("Expected SARIF version 2.1.0 with a runs array.")
+            for run in doc["runs"]:
+                add(_data_field(run, "results"), run)
+        elif isinstance(doc, list):
+            add(doc)
+        else:
+            choices = [("findings",), ("results",), ("review", "findings"), ("issues",), ("records",)]
+            add(next((v for keys in choices if (v := _data_field(doc, *keys)) is not None), None))
+        if not rows:
+            raise ValueError("This report contains no review records.")
+        if metadata is not None:
+            metadata["revision"] = _data_revision(doc) or (next(iter(revisions)) if len(revisions) == 1 else "")
+        return rows
+
+
+    def load_report(path: Path) -> dict:
+        path = Path(path)
+        if not path.is_file():
+            raise ValueError("Select an existing report file.")
+        with path.open("rb") as source:
+            raw = source.read(_data_report_bytes + 1)
+        if len(raw) > _data_report_bytes:
+            raise ValueError("Reports are limited to 10 MiB.")
+        metadata = {"revision": ""}
+        rows = parse_report(raw.decode("utf-8-sig"), path.name, metadata=metadata)
+        project = new_project(path.name, rows)
+        project.update(sourceHash=hashlib.sha256(raw).hexdigest(), origin=path.name, **metadata)
+        return project
+
+
+    def _data_bytes(obj) -> bytes:
+        return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+    def _data_snapshot_digest(snapshot: dict) -> str:
+        # The original browser exports hash UTF-8 JSON in insertion order.
+        return hashlib.sha256(_data_bytes({k: v for k, v in snapshot.items() if k != "digest"})).hexdigest()
+
+
+    def validate_project(project: dict) -> dict:
+        """Check a project in isolation before replacing the working session."""
+        p = project
+
+        def check(condition, part="project"):
+            if not condition:
+                raise ValueError(f"Invalid or incompatible Daybreak {part}.")
+
+        def strings(obj, *fields):
+            return isinstance(obj, dict) and all(isinstance(obj.get(k), str) for k in fields)
+
+        def lists(obj, *fields):
+            return all(isinstance(obj.get(k), list) for k in fields)
+
+        def natural(v):
+            return type(v) is int and 0 <= v < 2**53
+
+        def positive_number(v):
+            return natural(v) or (isinstance(v, float) and math.isfinite(v) and v >= 0)
+
+        def digest(s):
+            return isinstance(s, str) and bool(re.fullmatch("[0-9a-f]{64}", s))
+
+        check(strings(p, "name", "origin", "sourceHash", "created") and type(p.get("demo")) is bool)
+        check(type(p.get("version")) is int and p["version"] == 1)
+        check(not p["sourceHash"] or digest(p["sourceHash"]), "report digest")
+        check(isinstance(p.get("revision", ""), str), "revision")
+        check(lists(p, "records", "wallets", "history", "snapshots", "ledger"))
+        check(1 <= len(p["records"]) <= 5000 and len(p["snapshots"]) <= 100)
+        check(all(natural(p.get(k)) for k in ("total", "reserve", "paintSize")))
+        check(0 < p["total"] <= 10**9 and positive_number(p.get("price")), "budget")
+        for key, maximum in (("midpoint", 99), ("warning", 100)):
+            check(key not in p or (natural(p[key]) and 1 <= p[key] <= maximum), "display settings")
+        paths = set()
+        for index, r in enumerate(p["records"], 1):
+            part = f"record {index}"
+            check(strings(r, "path", "title", "detail", "rule", "sourceId", "owner", "summary", "notes"), part)
+            check(r.get("id") == f"DB-{index:04d}" and r["path"] and natural(r.get("line")), part)
+            check("fileSize" not in r or natural(r["fileSize"]), part)
+            check(r.get("severity") in _data_severities and r.get("status") in _data_statuses, part)
+            check(lists(r, "claims", "annotations") and type(r.get("pinned", False)) is bool, part)
+            check(natural(r.get("currentChunk",0)), "section")
+            r.setdefault("pinned",False)
+            paths.add(r["path"])
+            for c in r["claims"]:
+                check(strings(c, "name", "note", "at", "hash", "kind") and natural(c.get("size")), "evidence")
+                check(not c["hash"] or digest(c["hash"]), "evidence digest")
+                check(c.get("decision","Unspecified") in ("Unspecified", *_data_statuses)
+                      and type(c.get("pinned",False)) is bool,"evidence label")
+            for t in r["annotations"]:
+                check(strings(t, "note", "at") and natural(t.get("chunk")), "annotation")
+            if "reviews" in r:
+                check(lists(r, "reviews") and len(r["reviews"]) == 3, "review panel")
+                for review in r["reviews"]:
+                    check(strings(review, "note", "verdict"), "review note")
+        available = p["total"] - p["reserve"]
+        for w in p["wallets"]:
+            check(strings(w, "path") and w["path"] in paths, "file allowance")
+            paths.remove(w["path"])
+            check(natural(w.get("limit")) and natural(w.get("used")) and w["used"] <= w["limit"], "file allowance")
+            available -= w["limit"]
+        check(not paths and available >= 0, "budget")
+        check(all(strings(e, "at", "text", "id") for e in p["history"]), "history")
+        check(all(strings(e, "path", "memo", "at") and natural(e.get("n")) for e in p["ledger"]), "usage ledger")
+        for s in p["snapshots"]:
+            check(strings(s, "name", "at", "digest") and lists(s, "status", "usage", "evidence"), "milestone")
+            check(len(s["status"]) == len(s["evidence"]) == len(p["records"]), "milestone")
+            check(len(s["usage"]) == len(p["wallets"]) and all(v in _data_statuses for v in s["status"]), "milestone")
+            check(all(map(natural, s["usage"])) and all(map(natural, s["evidence"])), "milestone")
+            if "severity" in s:
+                check(lists(s,"severity") and len(s["severity"])==len(s["status"])
+                      and all(x in _data_severities for x in s["severity"]), "milestone severity")
+            check(isinstance(s.get("state",""),str) and isinstance(s.get("revision",""),str), "milestone revision")
+            if s["digest"] != _data_snapshot_digest(s):
+                raise ValueError("A milestone differs from its stored checksum. Open a trusted backup.")
+        terms=p.get("glossary", {})
+        check(isinstance(terms,dict) and all(isinstance(v,str) for v in terms.values()), "glossary")
+        if "planner" in p:
+            plan = p["planner"]
+            check(isinstance(plan, dict) and lists(plan, "jobs"), "GPU planner")
+            check(positive_number(plan.get("capacity")) and positive_number(plan.get("reserve"))
+                  and 0 <= plan["reserve"] <= plan["capacity"] <= 2048, "GPU planner")
+            for job in plan["jobs"]:
+                check(strings(job, "label") and positive_number(job.get("vram"))
+                      and type(job.get("paused")) is bool, "planned job")
+        return p
+
+
+    def _data_cipher(passphrase: str, salt: bytes):
+        try:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        except ImportError as exc:
+            raise ValueError("Encrypted projects require the optional cryptography package.") from exc
+        key = hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, 600_000, dklen=32)
+        return AESGCM(key)
+
+
+    def _data_project_json(data: bytes) -> dict:
+        if len(data) > _data_project_bytes:
+            raise ValueError("Projects are limited to 100 MiB.")
+        doc = _data_json(data)
+        if not isinstance(doc, dict):
+            raise ValueError("Expected a Daybreak Studio project.")
+        return doc
+
+
+    def is_encrypted(data: bytes) -> bool:
+        return _data_project_json(data).get("encrypted") == "daybreak.v1"
+
+
+    def encode_project(project: dict, passphrase: str = "") -> bytes:
+        raw = _data_bytes(validate_project(project))
+        if passphrase:
+            if len(passphrase) < 12:
+                raise ValueError("Use at least 12 characters for an encrypted project.")
+            salt, iv = os.urandom(16), os.urandom(12)
+            ciphertext = _data_cipher(passphrase, salt).encrypt(iv, raw, None)
+            envelope = {"encrypted": "daybreak.v1"}
+            for field, binary in (("salt", salt), ("iv", iv), ("data", ciphertext)):
+                envelope[field] = base64.b64encode(binary).decode("ascii")
+            raw = _data_bytes(envelope)
+        if len(raw) > _data_project_bytes:
+            raise ValueError("The backup exceeds 100 MiB.")
+        return raw
+
+
+    def decode_project(data: bytes, passphrase: str = "") -> dict:
+        doc = _data_project_json(data)
+        if doc.get("encrypted") == "daybreak.v1":
+            if not passphrase:
+                raise ValueError("This project requires a passphrase.")
+            try:
+                salt, iv, ciphertext = (base64.b64decode(doc[k], validate=True) for k in ("salt", "iv", "data"))
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError("Malformed encrypted project.") from exc
+            if len(salt) != 16 or len(iv) != 12 or len(ciphertext) < 16:
+                raise ValueError("Malformed encrypted project.")
+            cipher = _data_cipher(passphrase, salt)
+            from cryptography.exceptions import InvalidTag
+            try:
+                raw = cipher.decrypt(iv, ciphertext, None)
+            except InvalidTag as exc:
+                raise ValueError("Incorrect passphrase or damaged project.") from exc
+            doc = _data_project_json(raw)
+        return validate_project(doc)
+
+
+    def atomic_write(path: Path, data: bytes) -> None:
+        """Write a complete file next to the target before replacing it."""
+        path = Path(path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".daybreak-", delete=False) as out:
+            temp = Path(out.name)
+            try:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            except BaseException:
+                out.close()
+                temp.unlink(missing_ok=True)
+                raise
+        try:
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+    # Review project rules, visual encodings and immutable milestone payloads.
+    import datetime as dt
+    import zlib
+    import base64
+    import math
+    import collections
+    import copy
+    import textwrap
+    import platform
+    from pathlib import Path
+
+
+    def stamp():
+        return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+    SEVERITIES = ("Critical", "High", "Medium", "Low", "Info", "Unknown")
+    CLOSED = ("Resolved", "Accepted")
+    MINT, CYAN, GOLD, ORANGE, RED, PURPLE, SILVER = (
+        "#58e5b5", "#61c9f7", "#f3c164", "#fb915a", "#fa5777", "#b899ff", "#95a4bc"
+    )
+    LAYERS = ("Severity", "Coverage", "Evidence", "Usage", "Ownership", "Decisions", "Repetition")
+    LAYOUTS = ("Comfortable", "Compact")
+    BG, PANEL, DEEP, EDGE, FG, MUTED = "#090f18", "#101a28", "#0c1420", "#263444", "#e5edf8", "#94a8c1"
+    PAGES = ("Atlas", "Budget", "Context", "Capture", "Orchestra", "Chronicle", "Reports", "Settings")
+
+
+    def new_project(name, rows, demo=False):
+        if not rows:
+            raise ValueError("Choose a report containing at least one record.")
+        at = stamp()
+        paths = dict.fromkeys(r["path"] for r in rows)
+        limit = min(3000, 165000 // len(paths))
+        records = [dict(r, id=f"DB-{i:04d}", summary="", notes="", pinned=False,
+                        claims=[], annotations=[], initialStatus=r["status"]) for i, r in enumerate(rows, 1)]
+        return dict(version=1, name=name, created=at, demo=demo, origin=name, revision="",
+                    sourceHash="", records=records, ledger=[], snapshots=[], total=180000,
+                    reserve=15000, price=0, paintSize=4000,
+                    wallets=[dict(path=k, limit=limit, used=0) for k in paths],
+                    history=[dict(at=at, text=f"Opened {len(records)} review records", id="")])
+
+
+    def sample_project():
+        files = {
+            "api": "gateway routes clients middleware responses catalog events",
+            "accounts": "profile members groups invites teams preferences users",
+            "billing": "pricing checkout receipts invoices plans offers balances",
+            "core": "config logger jobs cache metrics tasks workers",
+            "ui": "home cards toolbar menu buttons filters search",
+            "reports": "index html markdown print metadata notes tables",
+        }
+        topics = ["Confirm release owner", "Record the change decision", "Reconcile reviewer notes",
+                  "Attach the latest test results", "Update the release summary", "Document a follow-up"]
+        rows = []
+        for folder, names in files.items():
+            for name in names.split():
+                i = len(rows)
+                path = f"src/{folder}/{name}.py"
+                detail = ("# Review scope\n" + path + " is part of the June release review. " + topics[i % 6] +
+                          ".\n\n# Change history\nThe documentation team updated the component description."
+                          "\n\n# Next step\nConfirm the decision with the owner and attach a test report.")
+                rows.append(dict(path=path, title=topics[i % 6], detail=detail, rule=f"REV-{i % 6 + 1}",
+                                 severity=SEVERITIES[[1, 3, 4, 2, 3, 2, 0, 4, 3, 1, 2, 3, 4, 2][i % 14]],
+                                 status=["In review", "Resolved", "Accepted", "Open", "Resolved", "Resolved",
+                                         "Open", "Resolved", "Accepted"][i % 9], sourceId=f"sample-{i}",
+                                 owner=["A. Rivera", "M. Chen", "S. Patel", "J. Nguyen", ""][i % 5],
+                                 line=16 + 17*i % 200, fileSize=1500 + i*7331 % 26000))
+        p = new_project("Meridian / web-app", rows, True)
+        p.update(price=2.5, origin="Synthetic review", revision="sample-02")
+        for i, (r, w) in enumerate(zip(p["records"], p["wallets"])):
+            w["limit"] = 2200 + 550*(i % 5)
+            w["used"] = int(w["limit"] * (.21 + .01 * (i*37 % 69)))
+            if i % 3 != 2:
+                r["claims"].append(dict(name=f"Release note {i+1}", kind="Note",
+                                        note="Owner acknowledged the documentation request.",
+                                        hash="", size=0, at=p["created"]))
+            if i % 4 != 2:
+                r["summary"] = "Release review started."
+            if r["status"] in CLOSED:
+                r["notes"] = "Decision recorded by the release team."
+            if i % 11 == 5:
+                r["reviews"] = [dict(note="Example assessment", verdict=v)
+                                for v in ("Clear", "Revise", "Pending")]
+        baseline = copy.deepcopy(p)
+        baseline["revision"] = "sample-01"
+        for r in baseline["records"][::2]:
+            r.update(status="Open", notes="")
+        p["snapshots"].append(freeze(baseline, "Opening review"))
+        return p
+
+
+    def filename(path):
+        return path.replace("\\", "/").split("/")[-1] or path
+
+
+    def directory(path):
+        return path.replace("\\", "/").rpartition("/")[0] or "."
+
+
+    def short(value, length=48):
+        text = " ".join(str(value).split())
+        return text if len(text) <= length else text[:length-1] + "…"
+
+
+    def percent(part, total):
+        return round(100 * part / total) if total else 0
+
+
+    def blend(c1, c2, amount):
+        amt = max(0., min(amount, 1.))
+        return "#" + "".join(f"{round((1-amt)*int(c1[k:k+2],16)+amt*int(c2[k:k+2],16)):02x}"
+                             for k in (1, 3, 5))
+
+
+    def quality_fields(r):
+        items = r["claims"]
+        return [bool(r["sourceId"] or any(c["hash"] for c in items)),
+                bool(r["summary"].strip()), bool(r["owner"].strip()),
+                bool(r["notes"].strip() and r["status"] in CLOSED),
+                any(c["kind"] == "Test result" and c["hash"] for c in items)]
+
+
+    def disagreements(r):
+        notes = []
+        verdicts = {x["verdict"] for x in r.get("reviews", []) if x["verdict"] != "Pending"}
+        if r.get("reportedStatus") and r["reportedStatus"] != r["status"]:
+            notes.append("Latest imported status differs from the local decision")
+        if len(verdicts) > 1:
+            notes.append("Reviewer verdicts differ")
+        if r["status"] in CLOSED and verdicts.intersection({"Revise", "Incomplete"}):
+            notes.append("Closed with an outstanding review request")
+        states = {c.get("decision") for c in r["claims"]} - {None, "", "Unspecified"}
+        if len(states) > 1 or (states and r["status"] not in states):
+            notes.append("Evidence labels and review status differ")
+        return notes
+
+
+    def aggregate(p, snapshot=None):
+        groups = {w["path"]: [] for w in p["wallets"]}
+        for idx, r in enumerate(p["records"]):
+            groups[r["path"]].append(idx)
+        repeated = collections.Counter()
+        for entry in p["ledger"]:
+            count = entry.get("repeated", 0)
+            if type(count) is int and count > 0:
+                repeated[entry["path"]] += count
+        result = []
+        for wi, w in enumerate(p["wallets"]):
+            path = w["path"]
+            indices = groups[path]
+            rs = [p["records"][i] for i in indices]
+            statuses = [snapshot["status"][i] for i in indices] if snapshot else [r["status"] for r in rs]
+            levels = [snapshot["severity"][i] for i in indices] if snapshot and "severity" in snapshot else [r["severity"] for r in rs]
+            severity = min(levels, key=SEVERITIES.index)
+            closed = sum(s in CLOSED for s in statuses)
+            owners = sorted({r["owner"] for r in rs if r["owner"]})
+            count = sum(snapshot["evidence"][i] for i in indices) if snapshot else sum(len(r["claims"]) for r in rs)
+            quality = percent(sum(sum(quality_fields(r)) for r in rs), 5*len(rs))
+            conflicts = sum(bool(disagreements(r)) for r in rs)
+            status = ("Conflict" if conflicts else "Resolved" if all(s == "Resolved" for s in statuses)
+                      else "Accepted" if closed == len(rs) else "Critical" if severity == "Critical"
+                      else "Unknown" if severity == "Unknown" else "Incomplete" if count == 0 else "Pending")
+            result.append(dict(path=path, idx=indices, id=str(wi), wallet=w,
+                               severity=severity, status=status, conflicts=conflicts, count=count,
+                               quality=quality, coverage=percent(closed, len(rs)), owner=", ".join(owners),
+                               repeated=repeated[path], size=max((r.get("fileSize", 0) for r in rs), default=0)))
+        return result
+
+
+    def tile(f, layer, active, maximum, midpoint=50, hatch=False, by_size=False):
+        w = f["wallet"]
+        rank = SEVERITIES.index(f["severity"])
+        if layer == "Severity":
+            value = (1, .78, .58, .34, .19, .09)[rank]
+            color = [RED, ORANGE, GOLD, CYAN, MINT, SILVER][rank]
+            label = f["severity"] + " · reported severity"
+        elif layer == "Decisions":
+            color = dict(Conflict=PURPLE, Resolved=MINT, Accepted=CYAN, Critical=RED,
+                         Unknown=SILVER, Incomplete=GOLD, Pending=ORANGE)[f["status"]]
+            label, value = f["status"], .25 + .65*f["coverage"]/100
+        elif layer == "Ownership":
+            palette = [MINT, CYAN, PURPLE, GOLD, "#7f9aff", "#de87cb", "#57d7dd"]
+            color = palette[zlib.crc32(f["owner"].encode()) % len(palette)] if f["owner"] else SILVER
+            value, label = (.64 if f["owner"] else .15), (f["owner"] or "Unassigned")
+        else:
+            score, end, unit = {"Coverage": (f["coverage"], MINT, "closed"),
+                                "Usage": (percent(w["used"], w["limit"]), PURPLE, "used"),
+                                "Repetition": (percent(f["repeated"], w["used"]), ORANGE, "logged repeat tokens"),
+                                "Evidence": (f["quality"], CYAN, "documented")}[layer]
+            value = min(1, score/100)
+            m = midpoint/100
+            light = value/(2*m) if value <= m else .5 + (value-m)/(2*(1-m))
+            color = blend("#34435c", end, light)
+            label = f"{score}% {unit}"
+        out = dict(id=f["id"], label=filename(f["path"]), group=directory(f["path"]),
+                   value=value, color=color, selected=active, desc=label,
+                   uncertain=hatch and (f["conflicts"] or not f["count"] or f["severity"] == "Unknown"))
+        if by_size:
+            out["height"] = math.sqrt(f["size"]/maximum) if maximum and f["size"] else .04
+            out["desc"] += f" · {f['size']:,} B" if f["size"] else " · no size recorded"
+        return out
+
+
+    def paint_wallets(p, indices, amount):
+        targets = [p["wallets"][i] for i in sorted(set(indices))]
+        if p.get("autoRelease") and any(w["path"] not in _budget_pending(p) and w["used"]!=amount for w in targets):
+            raise ValueError("Disable automatic release to allocate more tokens to closed records.")
+        if not targets or type(amount) != int or amount < max(w["used"] for w in targets):
+            raise ValueError("An allowance cannot be lower than recorded usage.")
+        cost = sum(amount - w["limit"] for w in targets)
+        free = p["total"] - p["reserve"] - sum(w["limit"] for w in p["wallets"])
+        if cost > free:
+            raise ValueError(f"Insufficient pool. Release {cost-free:,} tokens or use a smaller amount.")
+        for w in targets:
+            w["limit"] = amount
+
+
+    def freeze(p, name):
+        if len(p["snapshots"]) >= 100:
+            raise ValueError("The project holds 100 milestones. Archive it before adding another.")
+        # Never nest earlier milestones inside a new checkpoint.
+        data = _data_bytes({**p, "snapshots": [], "history": []})
+        if len(data) > 48*1024*1024:
+            raise ValueError("This state exceeds 48 MiB. Save a full project instead.")
+        snap = dict(name=name, at=stamp(), status=[r["status"] for r in p["records"]],
+                    evidence=[len(r["claims"]) for r in p["records"]], usage=[w["used"] for w in p["wallets"]],
+                    severity=[r["severity"] for r in p["records"]], revision=p.get("revision", ""),
+                    state=base64.b64encode(zlib.compress(data, 5)).decode("ascii"))
+        snap["digest"] = _data_snapshot_digest(snap)
+        return snap
+
+
+    def thaw(snap):
+        if "state" not in snap:
+            raise ValueError("Older count-only snapshots support comparison but cannot be restored.")
+        if snap["digest"] != _data_snapshot_digest(snap):
+            raise ValueError("Milestone digest mismatch.")
+        inflater = zlib.decompressobj()
+        data = inflater.decompress(base64.b64decode(snap["state"], validate=True), 48*1024*1024+1)
+        if not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
+            raise ValueError("Invalid or oversized milestone.")
+        return decode_project(data)
+
+
+    def conflicts_and_index(p):
+        conflicts, links = [], []
+        for r in p["records"]:
+            for issue in disagreements(r):
+                conflicts.append((r["id"], issue))
+            for item in r["claims"]:
+                links.append(dict(record=r["id"], path=r["path"], name=item["name"],
+                                  kind=item["kind"], sha256=item["hash"], captured=item["at"]))
+        return conflicts, links
+
+
+    def documentation_pack(p):
+        """Only explicitly approved closed records enter a portable handoff."""
+        entries = []
+        for r in p["records"]:
+            if r.get("approved") and r["status"] in CLOSED:
+                entries.append(dict(id=r["id"], status=r["status"], summary=r["summary"], decision=r["notes"],
+                                    references=[c["hash"] for c in r["claims"] if c["hash"]]))
+        return dict(revision=p.get("revision", ""), glossary=p.get("glossary", {}), entries=entries)
+
+
+    def section_id(record):
+        n = record.get("currentChunk",0)
+        return record["id"] + f"·{n+1:02d}" if type(n) is int and n >= 0 else record["id"]
+
+
+    def approval_digest(record):
+        return hashlib.sha256(_data_bytes([record.get(k) for k in (
+            "status", "summary", "notes", "reviews", "claims", "owner", "severity")])).hexdigest()
+
+
+    def reviewed_pack(project):
+        pack = documentation_pack(project)
+        valid = {r["id"] for r in project["records"] if r.get("approvalDigest")==approval_digest(r)}
+        pack["entries"] = [item for item in pack["entries"] if item["id"] in valid]
+        return pack
+
+
+    def compare_revision(project, incoming):
+        """Match existing records only. Refuse ambiguous or structurally different reviews."""
+        def key(r):
+            return (r["path"],r["sourceId"]) if r["sourceId"] else (r["path"],r["rule"],r["line"],r["title"])
+        source = {key(r):r for r in incoming["records"]}
+        ids = [key(r) for r in project["records"]]
+        if len(source)!=len(incoming["records"]) or len(set(ids))!=len(ids) or set(source)!=set(ids):
+            raise ValueError("Revision playback requires the same unique records and paths. Import this report as a separate project.")
+        return [source[k] for k in ids]
+
+
+    def section_metrics(project):
+        warnings, links = conflicts_and_index(project)
+        return {"recordCount":len(project["records"]), "disagreements":warnings,"evidence":links,
+                "ownersMissing":[r["id"] for r in project["records"] if not r["owner"]],
+                "testReceiptsMissing":[r["id"] for r in project["records"] if not quality_fields(r)[4]]}
+
+
+    # Native isometric report visualization. Every value originates in the caller's tiles.
+    import math
+    import tkinter as tk
+
+
+    class Terrain(tk.Canvas):
+        """Grouped file terrain with a rotatable orthographic camera.
+
+        Each tile supplies id, label, group, value (0 to 1), color, selected and desc.
+        Optional height overrides value for extrusion. Uncertain items are hatched.
+        Assign on_region to a callback to select top-face centers with Shift-drag.
+        """
+
+        def __init__(self, parent, tiles, on_pick, **kwargs):
+            if "background" not in kwargs:
+                kwargs.setdefault("bg", "#0d1521")
+            kwargs.setdefault("highlightthickness", 0)
+            kwargs.setdefault("borderwidth", 0)
+            kwargs.setdefault("takefocus", True)
+            kwargs.setdefault("width", 580)
+            kwargs.setdefault("height", 340)
+            super().__init__(parent, **kwargs)
+            self._on_pick = on_pick
+            self.on_region = None
+            self._drag_start = None
+            self._angle = 0
+            self._magnification = 1.0
+            self._pending = None
+            self._hover = None
+            self._faces = []
+            self._tiles = list(tiles)
+            self.bind("<Configure>", self._schedule)
+            self.bind("<Motion>", self._motion)
+            self.bind("<Leave>", self._clear_hover)
+            self.bind("<Button-1>", self._pick)
+            self.bind("<Shift-Button-1>", self._start_box)
+            self.bind("<B1-Motion>", self._move_box)
+            self.bind("<ButtonRelease-1>", self._end_box)
+            self.bind("<Escape>", self._cancel_box)
+            self.bind("<Left>", lambda e: self.rotate(-45))
+            self.bind("<Right>", lambda e: self.rotate(45))
+            self.bind("<plus>", lambda e: self.zoom(1.2))
+            self.bind("<minus>", lambda e: self.zoom(1 / 1.2))
+            self.bind("<Home>", lambda e: self.reset())
+            self._schedule()
+
+        def set_tiles(self, tiles):
+            self._tiles = list(tiles)
+            self._schedule()
+
+        def rotate(self, degrees=45):
+            self._angle = (self._angle + degrees) % 360
+            self._schedule()
+
+        def zoom(self, factor):
+            self._magnification = min(2.5, max(.5, self._magnification * factor))
+            self._schedule()
+
+        def reset(self):
+            self._angle = 0
+            self._magnification = 1.0
+            self._schedule()
+
+        def destroy(self):
+            if self._pending is not None:
+                self.after_cancel(self._pending)
+                self._pending = None
+            super().destroy()
+
+        def _schedule(self, event=None):
+            # A burst of geometry changes should cost a single redraw.
+            if self._pending is None:
+                self._pending = self.after(18, self._draw)
+
+        @staticmethod
+        def _rgb(color):
+            hexcode = str(color).lstrip("#")
+            if len(hexcode) == 3:
+                hexcode = "".join(c * 2 for c in hexcode)
+            try:
+                if len(hexcode) == 6:
+                    return tuple(int(hexcode[i:i + 2], 16) for i in (0, 2, 4))
+            except ValueError:
+                pass
+            return (130, 149, 173)
+
+        @staticmethod
+        def _shade(rgb, gain, lift=0):
+            return "#%02x%02x%02x" % tuple(max(0, min(255, round(v * gain + lift))) for v in rgb)
+
+        def _layout(self):
+            """Split first by folder and then by file. Paint distant partitions first."""
+            folders = {}
+            for tile in self._tiles:
+                # Deterministic, modest width variation. Only height encodes a metric.
+                seed = 0
+                for char in str(tile["id"]):
+                    seed = ((seed ^ ord(char)) * 16777619) & 0xffffffff
+                folders.setdefault(tile.get("group", ""), []).append((.72 + (seed % 100) / 155, tile))
+            groups = [(sum(w for w, _ in items), items) for items in folders.values()]
+            self._unit = min(19., math.sqrt(7600 / max(1, len(self._tiles))))
+            plots = []
+
+            def divide(items, x, y, width, depth):
+                if not items:
+                    return
+                if len(items) == 1:
+                    node = items[0][1]
+                    folder = isinstance(node, list)
+                    gap = min(self._unit * (.087 if folder else .021), width * .05, depth * .05)
+                    rect = x + gap, y + gap, width - 2 * gap, depth - 2 * gap
+                    if folder:
+                        divide(node, *rect)
+                    else:
+                        value = max(0., min(1., float(node.get("height", node.get("value", 0)))))
+                        plots.append((node, *rect, self._unit * (.23 + .52 * value)))
+                    return
+                total = sum(w for w, _ in items)
+                split, weight = 1, items[0][0]
+                while split + 1 < len(items) and 2 * weight + items[split][0] <= total:
+                    weight += items[split][0]
+                    split += 1
+                if width >= depth:
+                    cut = width * weight / total
+                    first, second = (x, y, cut, depth), (x + cut, y, width - cut, depth)
+                    direction = self._sin
+                else:
+                    cut = depth * weight / total
+                    first, second = (x, y, width, cut), (x, y + cut, width, depth - cut)
+                    direction = self._cos
+                partitions = [(items[:split], first), (items[split:], second)]
+                if direction < 0:
+                    partitions.reverse()
+                for children, rect in partitions:
+                    divide(children, *rect)
+
+            divide(groups, -50, -38, 100, 76)
+            return plots
+
+        def _project(self, x, y):
+            return (self._cx + self._scale * (self._cos * x - self._sin * y),
+                    self._cy + self._scale * .425 * (self._sin * x + self._cos * y))
+
+        def _blueprint(self, w, h):
+            # A soft elliptical pool of light, with a view-aligned drafting grid.
+            for i in range(20):
+                rx, ry = w * (.65 - .025 * i), h * (.65 - .025 * i)
+                fill = "#%02x%02x%02x" % (13 + round(.6 * i), 21 + round(1.2 * i), 33 + 2 * i)
+                self.create_oval(self._cx - rx, h / 2 - ry, self._cx + rx, h / 2 + ry,
+                                 outline="", fill=fill)
+            step = max(6, 24 / self._scale)
+            radius = math.hypot(w, h) / 2
+            limit = math.ceil(radius / (.425 * self._scale * step)) + 5
+            for i in range(-limit, limit + 1):
+                start, end = -limit * step, limit * step
+                ink = "#203349" if i % 4 == 0 else "#16263a"
+                self.create_line(*self._project(i * step, start), *self._project(i * step, end), fill=ink)
+                self.create_line(*self._project(start, i * step), *self._project(end, i * step), fill=ink)
+            for i in range(-limit + limit % 4, limit + 1, 4):
+                for j in range(-limit + limit % 4, limit + 1, 4):
+                    x, y = self._project(i * step, j * step)
+                    if 0 < x < w and 0 < y < h:
+                        ink = "#375471" if math.hypot(x - w / 2, y - h / 2) < radius * .8 else "#293f55"
+                        self.create_line(x - 2, y, x + 3, y, fill=ink)
+                        self.create_line(x, y - 2, x, y + 3, fill=ink)
+
+        def _draw(self):
+            self._pending = None
+            w, h = self.winfo_width(), self.winfo_height()
+            self._drag_start = None
+            self.delete("all")
+            self._faces.clear()
+            self._hover = None
+            self.configure(cursor="")
+            if min(w, h) < 3:
+                return
+            theta = math.radians(self._angle + 32)
+            self._cos, self._sin = math.cos(theta), math.sin(theta)
+            plots = self._layout()
+            sx = 100 * abs(self._cos) + 76 * abs(self._sin)
+            sy = .425 * (100 * abs(self._sin) + 76 * abs(self._cos))
+            highest = max((t[-1] for t in plots), default=0)
+            self._scale = min(.90 * w / sx, .88 * h / (sy + highest)) * self._magnification
+            self._cx, self._cy = w / 2, h / 2 + highest * self._scale / 2
+            self._blueprint(w, h)
+            if not plots:
+                self.create_text(w / 2, h / 2, text="No files to display", fill="#92a1b7")
+                return
+            for tile, x, y, a, b, z in plots:
+                base = [self._project(x, y), self._project(x + a, y),
+                        self._project(x + a, y + b), self._project(x, y + b)]
+                high = z * self._scale + (2 if tile.get("selected") else 0)
+                top = [(u, v - high) for u, v in base]
+                if max(u for u, _ in top) < 0 or min(u for u, _ in top) > w:
+                    continue
+                if max(v for _, v in base) < 0 or min(v for _, v in top) > h:
+                    continue
+                self._block(tile, top, base, high, min(a, b) * self._scale)
+
+        def _block(self, tile, top, floor, height, width):
+            color = self._rgb(tile["color"])
+            if tile.get("uncertain"):
+                gray = sum(color) / 3
+                color = tuple(round(.45 * c + .55 * gray) for c in color)
+            faces = []
+            steps = min(12, max(1, round(min(height, width) / 3)))
+            if len(self._tiles) > 150:
+                steps = min(3, steps)
+
+            def side(i, j, gain):
+                x, y = top[i]
+                u, v = top[j]
+                if abs(x - u) < .1:
+                    return
+                faces.append((top[i], top[j], floor[j], floor[i]))
+                for n in range(steps):
+                    t0, t1 = n * height / steps, (n + 1) * height / steps
+                    ink = self._shade(color, gain * (1 - .67 * n / steps), 5)
+                    self.create_polygon(x, y + t0, u, v + t0, u, v + t1, x, y + t1, fill=ink,
+                                        outline=ink, width=1)
+                if width > 28:
+                    for dist in range(6, int(height) - 3, 6):
+                        ink = self._shade(color, gain * (1 - .67 * dist / height) + .08, 8)
+                        self.create_line(x, y + dist, u, v + dist, fill=ink)
+
+            side(1, 2, .43) if self._sin > 0 else side(0, 3, .43)
+            side(3, 2, .65) if self._cos > 0 else side(0, 1, .65)
+
+            # Interpolate between the two long edges of the top face.
+            a, b, c, d = top
+            if a[1] + b[1] > c[1] + d[1]:
+                a, b, c, d = d, c, b, a
+            dx, dy = d[0] - a[0], d[1] - a[1]
+            for n in range(steps):
+                lo, hi = n / steps, (n + 1) / steps
+                ink = self._shade(color, 1 - .24 * lo, 22 * (1 - lo) ** 2)
+                self.create_polygon(a[0] + lo * dx, a[1] + lo * dy,
+                                    b[0] + lo * dx, b[1] + lo * dy,
+                                    b[0] + hi * dx, b[1] + hi * dy,
+                                    a[0] + hi * dx, a[1] + hi * dy, fill=ink, outline=ink)
+            if tile.get("uncertain"):
+                # Diagonal bands clipped to the projected parallelogram.
+                count = min(50, max(2, round(width / 8)))
+                ink = self._shade(color, .42, 4)
+                for i in range(1, count * 2):
+                    f = i / count
+                    low, high = max(0., f - 1), min(1., f)
+                    self.create_line(a[0] + low * (b[0] - a[0]) + high * dx,
+                                     a[1] + low * (b[1] - a[1]) + high * dy,
+                                     a[0] + high * (b[0] - a[0]) + low * dx,
+                                     a[1] + high * (b[1] - a[1]) + low * dy, fill=ink)
+            self.create_polygon(top, fill="", outline=self._shade(color, 1.07, 30))
+            if tile.get("selected"):
+                self.create_polygon(top, fill="", outline="#ffffff", width=2)
+                if width > 21:
+                    cx, cy = (a[0] + c[0]) / 2, (a[1] + c[1]) / 2
+                    inner = [(cx + (x - cx) * .83, cy + (y - cy) * .83) for x, y in top]
+                    self.create_polygon(inner, fill="", outline=self._shade(color, .48, 122))
+                front = max(range(4), key=lambda i: top[i][1])
+                self.create_line(*top[front], *floor[front], fill="#ecffff")
+            faces.append(top)
+            self._faces.append((tile, faces))
+
+        def _at(self, x, y):
+            # Pick only the foremost visible face, including vertical faces.
+            for tile, faces in reversed(self._faces):
+                for face in faces:
+                    inside = False
+                    u, v = face[-1]
+                    for p, q in face:
+                        if (q > y) != (v > y) and x < (u - p) * (y - q) / (v - q) + p:
+                            inside = not inside
+                        u, v = p, q
+                    if inside:
+                        return tile, faces[-1]
+            return None, None
+
+        def _clear_hover(self, event=None):
+            if self._hover is not None:
+                self.delete("terrain-hover")
+                self.configure(cursor="")
+                self._hover = None
+
+        def _motion(self, event):
+            tile, top = self._at(event.x, event.y)
+            if tile is self._hover:
+                return
+            self._clear_hover()
+            if tile is None:
+                return
+            self._hover = tile
+            self.configure(cursor="hand2")
+            tag = "terrain-hover"
+            self.create_polygon(top, fill="", outline="#dffff8", width=2, tags=tag)
+            label = str(tile.get("label", tile["id"]))
+            group = str(tile.get("group", "")).rstrip("/\\")
+            path = group + "/" + label if group and group != "." else label
+            path = "…" + path[-55:] if len(path) > 56 else path
+            desc = str(tile.get("desc", ""))[:156]
+            if tile.get("uncertain"):
+                desc += "  ·  Uncertain"
+            text = self.create_text(0, 0, anchor="nw", width=max(30, min(300, self.winfo_width() - 36)),
+                                    text=path + ("\n" + desc if desc else ""),
+                                    fill="#e4f1ff", font=("TkDefaultFont", 10), tags=tag)
+            x1, y1, x2, y2 = self.bbox(text)
+            w, h = x2 - x1 + 20, y2 - y1 + 14
+            x = max(4, min(event.x + 14, self.winfo_width() - w - 4))
+            y = max(4, min(event.y - h - 8 if event.y > h + 12 else event.y + 14,
+                           self.winfo_height() - h - 4))
+            box = self.create_rectangle(x, y, x + w, y + h, fill="#182636", outline="#4b657b", tags=tag)
+            self.tag_lower(box, text)
+            self.move(text, x + 10 - x1, y + 7 - y1)
+
+        def _pick(self, event):
+            tile, _ = self._at(event.x, event.y)
+            if tile is not None:
+                self.focus_set()
+                self._on_pick(tile["id"])
+
+        def _start_box(self, event):
+            if not callable(self.on_region):
+                return self._pick(event)
+            self.focus_set()
+            self._clear_hover()
+            self._drag_start = event.x, event.y
+            self.configure(cursor="crosshair")
+
+        def _move_box(self, event):
+            if self._drag_start is None:
+                return
+            self.delete("terrain-box")
+            self.create_rectangle(*self._drag_start, event.x, event.y, outline="#8ff5d9",
+                                  dash=(4, 3), width=2, tags="terrain-box")
+
+        def _cancel_box(self, event=None):
+            self._drag_start = None
+            self.delete("terrain-box")
+            self.configure(cursor="")
+
+        def _end_box(self, event):
+            if self._drag_start is None:
+                return
+            x, y = self._drag_start
+            self._cancel_box()
+            if abs(x - event.x) < 4 and abs(y - event.y) < 4:
+                return self._pick(event)
+            x1, x2 = sorted((x, event.x))
+            y1, y2 = sorted((y, event.y))
+            selected = []
+            for tile, faces in self._faces:
+                a, _, c, _ = faces[-1]
+                if x1 <= (a[0] + c[0]) / 2 <= x2 and y1 <= (a[1] + c[1]) / 2 <= y2:
+                    selected.append(tile["id"])
+            if selected and callable(self.on_region):
+                self.on_region(selected)
+
+
+    # Context desk • existing report text, review decisions and stable project citations
+    import hashlib
+    import re
+    import tkinter as tk
+    from tkinter import ttk
+
+
+    def review_parts(record: dict) -> list[str]:
+        """Break a saved document at headings, paragraph boundaries or sentence ends.
+
+        Keep the original separators, so joining sections reproduces the source exactly.
+        The final hard wrap bounds the working set even for unformatted records.
+        """
+        text = record.get("detail") or record.get("title") or ""
+        if len(text) <= 1800:
+            starts = [0] + [m.end() for m in re.finditer(r"\n(?:[ \t]*\r?\n)+(?=\S)|\n(?=#{1,6} )", text)]
+            if len(starts) <= 12:
+                return [text[a:b] for a, b in zip(starts, starts[1:] + [len(text)])]
+        parts = []
+        at = 0
+        boundaries = (
+            r"\n(?=#{1,6} )", r"\n[ \t]*\r?\n", r"\n",
+            r"(?<=[.!?])\s+", r"\s+",
+        )
+        while at < len(text):
+            end = at + 1800
+            if end < len(text):
+                segment = text[at:end]
+                for boundary in boundaries:
+                    best = max((m.end() for m in re.finditer(boundary, segment)), default=0)
+                    if best >= 480:
+                        end = at + best
+                        break
+            parts.append(text[at:end])
+            at = end
+        return parts or [""]
+
+
+    def _context_cite(record, index):
+        return f"{record['id']}·{index + 1:02d}"
+
+
+    def _context_hash(text):
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+    def _context_brief(text):
+        """A short, deterministic excerpt. No network requests or model prompts."""
+        flat = " ".join(text.split())
+        if len(flat) <= 320:
+            return flat
+        cut = max(flat.rfind(mark, 0, 319) for mark in (". ", "! ", "? "))
+        if cut >= 96:
+            return flat[:cut + 1]
+        space = flat.rfind(" ", 0, 318)
+        return flat[:space if space >= 160 else 318].rstrip() + "…"
+
+
+    class ContextDesk(tk.Frame):
+        BG = "#090f18"
+        PANEL = "#101a28"
+        BORDER = "#263444"
+        INK = "#e5edf8"
+        MUTED = "#94a8c1"
+        MINT = "#62e6bf"
+        GOLD = "#f5bd73"
+        PURPLE = "#bdabff"
+        STATUS = ("Open", "In review", "Accepted", "Resolved")
+        CITE = re.compile(r"DB-(\d{4})·(\d{2,6})(?!\d)")
+
+        def __init__(self, parent, project, record, commit, notify, select_record, open_evidence):
+            super().__init__(parent, bg=self.BG)
+            self.project, self.record = project, record
+            self.commit, self.notify = commit, notify
+            self.select_record, self.open_evidence = select_record, open_evidence
+            self.chunks = review_parts(record)
+            current = record.get("currentChunk", 0)
+            self.index = current if type(current) is int and 0 <= current < len(self.chunks) else 0
+            self.mode = "Section"
+            self.by_id = {r["id"]: i for i, r in enumerate(project["records"])}
+            self.columnconfigure(1, weight=1)
+            nav = self._panel(self)
+            nav.grid(column=0, row=0, sticky="nsew", padx=(0, 12))
+            nav.configure(width=238)
+            nav.pack_propagate(False)
+            body = self._panel(self)
+            body.grid(column=1, row=0, sticky="nsew")
+            self._label(nav, "REPORT INDEX", self.MUTED, 9, True).pack(anchor="w", padx=13, pady=(13, 6))
+            self._build_tree(nav)
+            self._build_reader(body)
+            self._fill_tree()
+            self._show()
+
+        def _panel(self, parent):
+            return tk.Frame(parent, bg=self.PANEL, highlightbackground=self.BORDER, highlightthickness=1)
+
+        def _label(self, parent, text, color=None, size=10, bold=False, **options):
+            return tk.Label(parent, text=text, bg=self.PANEL, fg=color or self.INK, anchor="w",
+                            font=("Sans", size, "bold" if bold else "normal"), justify="left", **options)
+
+        def _button(self, parent, label, command, accent=False):
+            return tk.Button(parent, text=label, command=command, relief="flat", bd=0,
+                             bg=self.MINT if accent else "#1d2d41", fg="#0b2523" if accent else self.INK,
+                             activebackground="#9cebd7", activeforeground="#0b2523",
+                             highlightthickness=0, cursor="hand2", padx=9, pady=6, font=("Sans", 9))
+
+        def _row(self, parent):
+            row = tk.Frame(parent, bg=self.PANEL)
+            row.pack(fill="x", padx=14, pady=5)
+            return row
+
+        def _build_tree(self, parent):
+            style = ttk.Style(parent)
+            style.configure("ReviewContext.Treeview", background=self.PANEL, fieldbackground=self.PANEL,
+                            foreground=self.INK, font=("Sans", 9), rowheight=25, borderwidth=0)
+            style.map("ReviewContext.Treeview", background=[("selected", "#19413d")],
+                      foreground=[("selected", self.MINT)])
+            box = tk.Frame(parent, bg=self.PANEL)
+            box.pack(fill="both", expand=True, padx=6, pady=7)
+            self.tree = tree = ttk.Treeview(box, show="tree", height=17, selectmode="browse",
+                                            style="ReviewContext.Treeview")
+            tree.column("#0", width=214, stretch=True)
+            sy = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+            sx = ttk.Scrollbar(box, orient="horizontal", command=tree.xview)
+            tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+            sx.pack(side="bottom", fill="x")
+            sy.pack(side="right", fill="y")
+            tree.pack(side="left", fill="both", expand=True)
+            tree.tag_configure("folder", foreground=self.MUTED)
+            tree.tag_configure("active", foreground=self.MINT)
+            tree.tag_configure("annotation", foreground=self.PURPLE)
+            tree.bind("<<TreeviewSelect>>", self._on_tree)
+            tree.bind("<Return>", self._on_tree)
+            self._label(parent, "Expand a file to choose a record.", self.MUTED, 9).pack(
+                anchor="w", padx=10, pady=(0, 12))
+
+        def _fill_tree(self):
+            tree = self.tree
+            if tree.get_children():
+                tree.delete(*tree.get_children())
+            root = tree.insert("", "end", text=self.project["name"][:46], open=True, tags=("folder",))
+            paths = {}
+            self.dest = {}
+            width = 214
+            active = None
+            for index, item in enumerate(self.project["records"]):
+                key = item["path"]
+                if key not in paths:
+                    node, depth = root, 1
+                    names = [t for t in re.split(r"[/\\]+", key, maxsplit=12) if t]
+                    for directory in names[:-1]:
+                        token = (node, directory)
+                        if token not in paths:
+                            paths[token] = tree.insert(node, "end", text=directory[:45], tags=("folder",))
+                        node = paths[token]
+                        depth += 1
+                    name = names[-1][:52] if names else key[:52]
+                    width = max(width, depth * 20 + len(name) * 8 + 30)
+                    file_node = tree.insert(node, "end", text=name)
+                    paths[key] = file_node
+                    self.dest[file_node] = ("file", index)
+                file_node = paths[key]
+                selected = item["id"] == self.record["id"]
+                marker = "  •" if item.get("pinned") else ""
+                node = tree.insert(file_node, "end", text=item["id"] + marker,
+                                   tags=("active",) if selected else (), open=selected)
+                self.dest[node] = ("record", index)
+                if not selected:
+                    continue
+                active = node
+                for claim in item["claims"]:
+                    dest = tree.insert(node, "end", text="Evidence · " + claim["name"][:45])
+                    self.dest[dest] = ("evidence", 0)
+                for i, note in enumerate(item["annotations"]):
+                    dest = tree.insert(node, "end", text=f"Note {i+1} · §{note['chunk']+1}",
+                                       tags=("annotation",))
+                    self.dest[dest] = ("note", note["chunk"])
+                for i in sorted(self._marks()):
+                    dest = tree.insert(node, "end", text=f"Bookmark · §{i+1}", tags=("active",))
+                    self.dest[dest] = ("mark", i)
+            if active:
+                tree.see(active)
+                tree.focus(active)
+                tree.selection_set(active)
+            # Keep a narrow viewport even when paths are deeply nested.
+            self._tree_width = max(width, 360)
+            tree.bind("<Configure>", self._resize_tree)
+
+        def _resize_tree(self, event):
+            wanted = max(event.width, self._tree_width)
+            if self.tree.column("#0", "width") != wanted:
+                self.tree.column("#0", width=wanted, stretch=False)
+
+        def _on_tree(self, _event):
+            if not self.tree.selection():
+                return
+            kind, value = self.dest.get(self.tree.selection()[0], ("folder", None))
+            if kind == "record" and self.project["records"][value]["id"] != self.record["id"]:
+                self.select_record(value)
+            elif kind == "file":
+                self.tree.item(self.tree.selection()[0], open=True)
+            elif kind == "evidence":
+                self.open_evidence()
+            elif kind in ("note", "mark"):
+                self._jump(value, "Notes" if kind == "note" else "Section")
+
+        def _build_reader(self, body):
+            header = self._row(body)
+            self._button(header, "Edit review", self._edit, True).pack(side="right")
+            self._button(header, "Evidence", self.open_evidence).pack(side="right", padx=5)
+            self.caption = self._label(header, "", self.MINT, 10, True)
+            self.caption.pack(side="left", expand=True, fill="x")
+            self._label(body, self.record["title"][:150], self.INK, 12, True, wraplength=530).pack(
+                fill="x", padx=14, pady=(2, 5))
+            self.meta = self._label(body, "", self.MUTED, 9, wraplength=545)
+            self.meta.pack(fill="x", padx=14)
+            self.sections = tk.Canvas(body, bg=self.PANEL, highlightthickness=0, height=40, width=100,
+                                      cursor="hand2")
+            self.sections.pack(fill="x", padx=15, pady=(10, 0))
+            self.sections.bind("<Configure>", self._draw_map)
+            self.sections.bind("<Button-1>", self._scrub)
+            self.sections.bind("<B1-Motion>", self._scrub)
+            controls = self._row(body)
+            for label, offset in (("‹", -1), ("›", 1)):
+                self._button(controls, label, lambda n=offset: self._jump(self.index+n)).pack(
+                    side="left", padx=(0, 4))
+            self.section = self._label(controls, "", self.MUTED, 9, True)
+            self.section.pack(side="left", padx=(3, 2))
+            self._button(controls, "Annotate", lambda: self._edit(True)).pack(side="right")
+            self.mark = self._button(controls, "Bookmark", self._bookmark)
+            self.mark.pack(side="right", padx=5)
+            self._button(controls, "Copy citation", self._copy).pack(side="right")
+            tabs = self._row(body)
+            self.tabs = {}
+            for mode in ("Section", "Notes", "Brief", "Passport", "Decision"):
+                self.tabs[mode] = self._button(tabs, mode, lambda m=mode: self._set_mode(m))
+                self.tabs[mode].pack(side="left", padx=(0, 4))
+            text_frame = self._row(body)
+            self.reader = tk.Text(text_frame, width=1, height=13, wrap="word", bg="#0c1420",
+                                  fg=self.INK, font=("Sans", 10), relief="flat", borderwidth=0,
+                                  selectbackground="#2b5265", selectforeground="white",
+                                  padx=14, pady=13, spacing3=4)
+            sy = ttk.Scrollbar(text_frame, orient="vertical", command=self.reader.yview)
+            self.reader.configure(yscrollcommand=sy.set)
+            sy.pack(side="right", fill="y")
+            self.reader.pack(fill="both", expand=True)
+            self.reader.tag_configure("citation", foreground=self.MINT, underline=True)
+            self.reader.tag_bind("citation", "<Button-1>", self._follow)
+            self.reader.tag_bind("citation", "<Enter>", lambda e: self.reader.configure(cursor="hand2"))
+            self.reader.tag_bind("citation", "<Leave>", lambda e: self.reader.configure(cursor="xterm"))
+            footer = self._row(body)
+            self._button(footer, "Cache brief", self._cache_brief).pack(side="right")
+            self.footer = self._label(footer, "", self.MUTED, 9)
+            self.footer.pack(side="left", fill="x", expand=True)
+
+        def _marks(self):
+            saved = self.record.get("bookmarks", [])
+            if not isinstance(saved, list):
+                return set()
+            return {n for n in saved if type(n) is int and 0 <= n < len(self.chunks)}
+
+        def _bookmark(self):
+            marks = self._marks()
+            marks.symmetric_difference_update({self.index})
+            self.record["bookmarks"] = sorted(marks)
+            verb = "Bookmarked" if self.index in marks else "Unmarked"
+            self.commit(f"{verb} {self._citation()}")
+            self._fill_tree()
+            self._show()
+
+        def _citation(self):
+            return _context_cite(self.record, self.index)
+
+        def _copy(self):
+            self.clipboard_clear()
+            self.clipboard_append(self._citation())
+            self.notify(f"Copied citation {self._citation()}")
+
+        def _follow(self, event):
+            point = self.reader.index(f"@{event.x},{event.y}")
+            span = self.reader.tag_prevrange("citation", point + "+1c")
+            if not span:
+                return
+            match = self.CITE.fullmatch(self.reader.get(*span))
+            if not match:
+                return
+            key = "DB-" + match[1]
+            index = int(match[2]) - 1
+            if key in self.by_id:
+                target = self.project["records"][self.by_id[key]]
+                if 0 <= index < len(review_parts(target)):
+                    if key == self.record["id"]:
+                        self._jump(index)
+                    else:
+                        target["currentChunk"] = index
+                        self.select_record(self.by_id[key])
+                    return
+            self.notify("Citation target is unavailable in this project.")
+
+        def _draw_map(self, event=None):
+            canvas = self.sections
+            canvas.delete("all")
+            width = max(1, canvas.winfo_width())
+            groups = min(len(self.chunks), max(1, width // 6))
+            step = width / groups
+            notes = {n["chunk"] for n in self.record["annotations"]}
+            marks = self._marks()
+            for i in range(groups):
+                start = i * len(self.chunks) // groups
+                stop = (i+1) * len(self.chunks) // groups
+                ids = range(start, stop)
+                x = i*step
+                h = 8 + 23 * min(1, max(len(self.chunks[k]) for k in ids) / 1800)
+                color = self.PURPLE if any(k in notes for k in ids) else "#35506d"
+                if self.index in ids:
+                    color = self.MINT
+                    h = max(22, h)
+                canvas.create_rectangle(x, 33-h, x+max(1, step-2), 33, fill=color, outline="")
+                if any(k in marks for k in ids):
+                    canvas.create_rectangle(x, 35, x+max(1, step-2), 38, fill=self.GOLD, outline="")
+
+        def _scrub(self, event):
+            i = int(event.x * len(self.chunks) / max(self.sections.winfo_width(), 1))
+            if i != self.index:
+                self._jump(i)
+
+        def _jump(self, index, mode="Section"):
+            self.index = min(max(index, 0), len(self.chunks)-1)
+            self._set_mode(mode)
+
+        def _set_mode(self, mode):
+            self.mode = mode
+            self._show()
+
+        def _cache_brief(self):
+            text = self.chunks[self.index]
+            cache = self.project.get("cache")
+            if not isinstance(cache, dict):
+                cache = self.project["cache"] = {}
+            key = _context_hash(text)
+            if self._cached(key):
+                self.notify("Using the saved brief for this section.")
+            else:
+                cache[key] = dict(brief=_context_brief(text), at=stamp(), version=1)
+                self.commit("Cached brief " + self._citation())
+            self._set_mode("Brief")
+
+        def _cached(self, key):
+            cache = self.project.get("cache")
+            result = cache.get(key) if isinstance(cache, dict) else None
+            if isinstance(result, dict) and result.get("version") == 1 and isinstance(result.get("brief"), str):
+                return result["brief"]
+            return ""
+
+        def _passport(self, digest, logs):
+            r = self.record
+            ident = self._citation()
+            changes = [e for e in self.project["history"] if ident in e["text"] or e.get("citation") == ident]
+            lines = [
+                f"Section  {ident}   ·   Format v1", f"SHA-256   {digest}",
+                f"Source  {self.project['origin']}  ·  {r.get('sourceId') or r['id']}",
+                f"Token ledger  ·  {sum(e['n'] for e in logs):,} logged",
+            ]
+            lines.extend(f"{e['at'][:16]}    {e['n']:,}    {e['memo']}" for e in logs)
+            lines.append("\nSection history")
+            lines.extend(f"{e['at'][:16]}    {e['text']}" for e in changes)
+            if not changes:
+                lines.append("No changes have been logged for this section.")
+            return "\n".join(lines)
+
+        def _show(self):
+            r = self.record
+            r["currentChunk"] = self.index
+            text = self.chunks[self.index]
+            digest = _context_hash(text)
+            ident = self._citation()
+            logs = [e for e in self.project["ledger"] if e.get("citation") == ident]
+            reviews = r.get("reviews", [])
+            votes = {v.get("verdict") for v in reviews if isinstance(v, dict) and isinstance(v.get("verdict"), str)}
+            votes.discard("Pending")
+            self.caption.configure(text=f"{r['id']}   /   {r['severity']}   /   {r['status']}")
+            path = r["path"] + (f"  ·  Line {r['line']}" if r["line"] else "")
+            self.meta.configure(text=path[:180] + "   •   " + (r["owner"][:80] or "Unassigned") +
+                                ("   •   Verdicts differ" if len(votes) > 1 else ""),
+                                fg=self.PURPLE if len(votes) > 1 else self.MUTED)
+            self.section.configure(text=f"{self.index+1:,} / {len(self.chunks):,}")
+            self.mark.configure(text="Unmark" if self.index in self._marks() else "Bookmark")
+            self._draw_map()
+            for mode, button in self.tabs.items():
+                button.configure(bg="#19413d" if mode == self.mode else "#1d2d41",
+                                 fg=self.MINT if mode == self.mode else self.INK)
+            if self.mode == "Notes":
+                notes = [f"{n['at'][:16]}   ·   {ident}\n{n['note']}" for n in r["annotations"]
+                         if n["chunk"] == self.index]
+                body = "\n\n".join(notes) or "Use Annotate to leave a note on this section."
+            elif self.mode == "Brief":
+                cached = self._cached(digest)
+                source = "Saved excerpt" if cached else "Excerpt preview"
+                body = f"{source}   ·   {ident}\n\n{cached or _context_brief(text)}"
+            elif self.mode == "Passport":
+                body = self._passport(digest, logs)
+            elif self.mode == "Decision":
+                body = ("Summary\n" + (r["summary"] or "No summary yet.") + "\n\nDecision\n" +
+                        (r["notes"] or "No decision recorded."))
+                for name, review in zip(("Local Codex", "Muse Glimmer", "OpenAI"), reviews):
+                    if isinstance(review, dict) and review.get("note"):
+                        body += f"\n\n{name}   ·   {review.get('verdict', 'Pending')}\n{review['note']}"
+            else:
+                body = text
+            self.reader.configure(state="normal")
+            self.reader.delete("1.0", "end")
+            start = 0
+            for match in self.CITE.finditer(body):
+                self.reader.insert("end", body[start:match.start()], ())
+                self.reader.insert("end", match[0], ("citation",))
+                start = match.end()
+            self.reader.insert("end", body[start:], ())
+            self.reader.configure(state="disabled")
+            self.reader.yview_moveto(0)
+            self.footer.configure(text=f"{ident}    ·    ~{(len(text)+3)//4:,} tokens    ·    {sum(e['n'] for e in logs):,} logged")
+
+        def _edit(self, note=False):
+            r = self.record
+            win = tk.Toplevel(self)
+            win.title("Annotate " + self._citation() if note else "Review " + r["id"])
+            win.configure(bg=self.PANEL, padx=20, pady=16)
+            win.transient(self.winfo_toplevel())
+            win.resizable(True, True)
+            win.bind("<Escape>", lambda _e: win.destroy())
+
+            def editor(label, content, height):
+                self._label(win, label, self.MUTED, 10, True).pack(fill="x", pady=(8, 5))
+                field = tk.Text(win, font=("Sans", 10), fg=self.INK, bg=self.BG, padx=10, pady=8,
+                                insertbackground=self.MINT, width=62, height=height, wrap="word",
+                                relief="flat", undo=True)
+                field.pack(fill="both", expand=True)
+                field.insert("1.0", content)
+                return field
+
+            if not note:
+                row = tk.Frame(win, bg=self.PANEL)
+                row.pack(fill="x", pady=5)
+                self._label(row, "Owner", self.MUTED).pack(side="left")
+                owner = tk.Entry(row, bg=self.BG, fg=self.INK, insertbackground=self.MINT,
+                                 font=("Sans", 10), relief="flat")
+                owner.insert(0, r["owner"])
+                owner.pack(side="left", expand=True, fill="x", padx=10, ipady=6)
+                status = ttk.Combobox(row, values=self.STATUS, state="readonly", width=14)
+                status.set(r["status"])
+                status.pack(side="right")
+                summary = editor("Review summary", r["summary"], 4)
+            details = editor("Annotation" if note else "Decision and next steps", "" if note else r["notes"], 7)
+            details.focus_set()
+            message = self._label(win, "Paste a section citation to link it, for example " + self._citation(),
+                                  self.MUTED, 9)
+            message.pack(fill="x", pady=10)
+
+            def save():
+                text = details.get("1.0", "end-1c").strip()
+                if not text and (note or status.get() in ("Accepted", "Resolved")):
+                    message.configure(text="Describe the note or the decision before saving.", fg=self.GOLD)
+                    return
+                if len(text) > 20000 or (not note and len(summary.get("1.0", "end-1c")) > 10000):
+                    message.configure(text="Limit notes to 20,000 characters and summaries to 10,000.", fg=self.GOLD)
+                    return
+                if note:
+                    r["annotations"].append(dict(chunk=self.index, at=stamp(), note=text))
+                    action = "Annotated"
+                else:
+                    old = r["status"]
+                    r.update(owner=owner.get().strip()[:200], status=status.get(),
+                             summary=summary.get("1.0", "end-1c").strip(), notes=text)
+                    action = f"{old} → {r['status']}" if old != r["status"] else "Reviewed"
+                win.destroy()
+                self.commit(action + " " + self._citation())
+                if note:
+                    self._fill_tree()
+                self._set_mode("Notes" if note else "Decision")
+
+            self._button(win, "Save note" if note else "Save review", save, True).pack(side="right")
+            self._button(win, "Cancel", win.destroy).pack(side="right", padx=8)
+            win.grab_set()
+
+
+    import tkinter as tk
+
+
+    class ModelDesk(tk.Frame):
+        """Compare manually supplied notes and plan sequential documentation jobs."""
+
+        PROVIDERS = ("Local Codex", "Muse Glimmer", "OpenAI")
+        VERDICTS = ("Pending", "Clear", "Revise", "Incomplete")
+        ACCENTS = ("#62e6bf", "#bb9aff", "#7abdff")
+        BG, PANEL, EDGE = "#090f18", "#101a28", "#263444"
+        FG, MUTED, AMBER = "#e5edf8", "#94a8c1", "#ffbc80"
+        MAX_NOTE, PAGE = 8000, 6
+
+        def __init__(self, parent, project, record, commit, notify):
+            from tkinter import font
+            super().__init__(parent, bg=self.BG)
+            self.project, self.record = project, record
+            self.commit, self.notify = commit, notify
+            self.family = font.nametofont("TkDefaultFont", root=self).actual("family")
+            self.editors, self.verdicts, self.approvals, self.ticks, self.counts = [], [], [], [], []
+            self.page = 0
+            self.plan = self._load_plan(project.get("planner"))
+            self._review_cards()
+            self._planner()
+
+        def _label(self, parent, text, color=None, size=12, heavy=False, **options):
+            return tk.Label(parent, text=text, fg=color or self.FG, bg=parent["bg"],
+                            font=(self.family, -size, "bold" if heavy else "normal"),
+                            anchor="w", justify="left", bd=0, padx=0, pady=0, **options)
+
+        def _button(self, parent, text, command, primary=False):
+            return tk.Button(
+                parent, text=text, command=command, cursor="hand2", bd=0,
+                bg=self.ACCENTS[0] if primary else "#203249",
+                fg="#042e29" if primary else self.FG,
+                activebackground="#95f4dc" if primary else "#304965",
+                activeforeground="#042e29" if primary else "#ffffff",
+                disabledforeground="#4a726a" if primary else "#788ca7",
+                relief="flat", overrelief="flat", padx=10, pady=6,
+                highlightthickness=1, highlightbackground=parent["bg"],
+                highlightcolor=self.ACCENTS[0], font=(self.family, -12, "bold"),
+            )
+
+        def _panel(self):
+            panel = tk.Frame(self, bg=self.PANEL, highlightthickness=1,
+                             highlightbackground=self.EDGE, padx=18, pady=16)
+            panel.pack(fill="x", pady=(0, 14))
+            return panel
+
+        def _row(self, parent, gap=0):
+            row = tk.Frame(parent, bg=parent["bg"])
+            row.pack(fill="x", pady=(gap, 0))
+            return row
+
+        def _saved(self):
+            source = self.record.get("reviews") or []
+            saved = []
+            for i in range(3):
+                item = source[i] if isinstance(source, list) and i < len(source) else {}
+                if not isinstance(item, dict):
+                    item = {}
+                note, verdict = item.get("note"), item.get("verdict")
+                saved.append({"note": note if isinstance(note, str) else "",
+                              "verdict": verdict if verdict in self.VERDICTS else "Pending"})
+            return saved
+
+        def _read(self):
+            return [{"note": editor.get("1.0", "end-1c"), "verdict": verdict.get()}
+                    for editor, verdict in zip(self.editors, self.verdicts)]
+
+        def has_unsaved(self):
+            return self._read() != self._saved()
+
+        @classmethod
+        def _consensus(cls, reviews):
+            votes = [r["verdict"] for r in reviews if r["verdict"] != "Pending"]
+            if len(set(votes)) > 1:
+                return "Verdicts differ", cls.AMBER
+            if len(votes) < 2:
+                return ("1 verdict" if votes else "Awaiting reviews"), cls.MUTED
+            return f"{len(votes)} agree", cls.ACCENTS[0]
+
+        def _review_cards(self):
+            panel = self._panel()
+            row = self._row(panel)
+            self._label(row, "Documentation review", size=16, heavy=True).pack(side="left")
+            self.badge = self._label(row, "", heavy=True)
+            self.badge.pack(side="right")
+            path = self.record.get("path", "")
+            self._label(panel, path if len(path) <= 90 else "…" + path[-88:],
+                        self.MUTED).pack(anchor="w", pady=(4, 0))
+            deck = self._row(panel, 13)
+            for i, item in enumerate(self._saved()):
+                color = self.ACCENTS[i]
+                deck.columnconfigure(i, weight=1, uniform="review")
+                card = tk.Frame(deck, bg="#152133", padx=12, pady=11)
+                card.grid(row=0, column=i, sticky="nsew",
+                          padx=(0 if i == 0 else 5, 0 if i == 2 else 5))
+                name = self._row(card)
+                self._label(name, self.PROVIDERS[i], color, 14, True).pack(side="left")
+                self._button(name, "Import", lambda n=i: self._import(n)).pack(side="right")
+                box = self._row(card, 10)
+                editor = tk.Text(box, height=6, width=1, bg=self.BG, fg=self.FG,
+                                 wrap="word", undo=True, maxundo=50, bd=0, padx=8, pady=7,
+                                 insertbackground=self.FG, selectbackground="#2c5076",
+                                 font=(self.family, -13), highlightthickness=1,
+                                 highlightbackground=self.EDGE, highlightcolor=color)
+                scroll = tk.Scrollbar(box, command=editor.yview, width=10)
+                scroll.pack(side="right", fill="y")
+                editor.configure(yscrollcommand=scroll.set)
+                editor.pack(side="left", fill="both", expand=True)
+                editor.insert("1.0", item["note"])
+                editor.edit_reset()
+                editor.edit_modified(False)
+                self.editors.append(editor)
+                strip = self._row(card, 7)
+                verdict = tk.StringVar(self, value=item["verdict"])
+                menu = tk.OptionMenu(strip, verdict, *self.VERDICTS, command=self._refresh)
+                menu.configure(bg="#203249", fg=self.FG, bd=0, highlightthickness=0,
+                               activebackground=self.EDGE, activeforeground=self.FG,
+                               padx=6, pady=5, font=(self.family, -12))
+                menu["menu"].configure(bg=self.PANEL, fg=self.FG, activebackground=self.EDGE,
+                                       activeforeground=color, font=(self.family, -12))
+                menu.pack(side="left")
+                self.verdicts.append(verdict)
+                count = self._label(strip, "", size=11)
+                count.pack(side="right")
+                self.counts.append(count)
+                flag = tk.BooleanVar(self, value=False)
+                tick = tk.Checkbutton(card, text="Approve for text export", variable=flag,
+                                      bg=card["bg"], fg=self.FG, selectcolor=self.BG, bd=0,
+                                      activebackground=card["bg"], activeforeground=color,
+                                      disabledforeground=self.MUTED, highlightthickness=0,
+                                      font=(self.family, -12), command=self._refresh)
+                tick.pack(anchor="w", pady=(8, 0))
+                self.approvals.append(flag)
+                self.ticks.append(tick)
+            for editor in self.editors:
+                editor.bind("<<Modified>>", self._modified)
+            row = self._row(panel, 13)
+            self.save = self._button(row, "Save reviews", self.save_reviews, True)
+            self.save.pack(side="left")
+            self.draft = self._label(row, "", self.MUTED)
+            self.draft.pack(side="left", padx=12)
+            self.export = self._button(row, "Export approved notes", self._export)
+            self.export.pack(side="right")
+            self._label(panel, "Import UTF-8 text or enter notes manually. Approval applies only "
+                        "to the text export. Project backups retain all saved notes.",
+                        self.MUTED, wraplength=755).pack(anchor="w", pady=(10, 0))
+            self._refresh()
+
+        def _modified(self, event):
+            if event.widget.edit_modified():
+                event.widget.edit_modified(False)
+                self._refresh()
+
+        def _refresh(self, *_):
+            reviews = self._read()
+            dirty = reviews != self._saved()
+            label, tint = self._consensus(reviews)
+            self.badge.configure(text=label, fg=tint)
+            valid = True
+            for i, review in enumerate(reviews):
+                note = review["note"]
+                over = len(note) > self.MAX_NOTE
+                valid = valid and not over
+                self.counts[i].configure(text=f"{len(note):,} / 8,000",
+                                         fg=self.AMBER if over else self.MUTED)
+                disabled = dirty or not note.strip() or over
+                if disabled:
+                    self.approvals[i].set(False)
+                self.ticks[i].configure(state="disabled" if disabled else "normal")
+            self.draft.configure(text="Shorten the highlighted note" if not valid else
+                                 "Unsaved changes" if dirty else "Up to date",
+                                 fg=self.MUTED if valid else self.AMBER)
+            self.save.configure(state="normal" if dirty and valid else "disabled")
+            enabled = not dirty and any(v.get() for v in self.approvals)
+            self.export.configure(state="normal" if enabled else "disabled")
+
+        def save_reviews(self):
+            reviews = self._read()
+            if any(len(r["note"]) > self.MAX_NOTE for r in reviews):
+                self.notify("Each review can contain up to 8,000 characters.")
+                return False
+            if reviews != self._saved():
+                self.record["reviews"] = reviews
+                for flag in self.approvals:
+                    flag.set(False)
+                self._refresh()
+                self.commit("Saved documentation reviews")
+            return True
+
+        def _import(self, index):
+            from pathlib import Path
+            from tkinter import filedialog, messagebox
+            name = filedialog.askopenfilename(
+                parent=self, title=f"Import review for {self.PROVIDERS[index]}",
+                filetypes=[("Text and Markdown", ("*.txt", "*.md", "*.markdown"))])
+            if not name:
+                return
+            try:
+                path = Path(name)
+                if not path.is_file() or path.stat().st_size > 40000:
+                    raise ValueError("Choose a regular UTF-8 text file up to 8,000 characters.")
+                text = path.read_text(encoding="utf-8-sig")
+                if not text.strip() or len(text) > self.MAX_NOTE or "\x00" in text:
+                    raise ValueError("Choose a non-empty text note up to 8,000 characters.")
+            except (ValueError, OSError) as error:
+                messagebox.showerror("Cannot import review", str(error), parent=self)
+                return
+            editor = self.editors[index]
+            if editor.get("1.0", "end-1c") and not messagebox.askyesno(
+                    "Replace note?", "Replace this column's draft with the imported note?",
+                    parent=self):
+                return
+            editor.delete("1.0", "end")
+            editor.insert("1.0", text)
+            self.verdicts[index].set("Pending")
+            self._refresh()
+            self.notify("Imported note. Save reviews to keep this change.")
+
+        def _export(self):
+            from pathlib import Path
+            from tkinter import filedialog, messagebox
+            self._refresh()
+            if self.has_unsaved():
+                return
+            selected = [f"{self.PROVIDERS[i]} · {review['verdict']}\n{review['note']}"
+                        for i, review in enumerate(self._saved())
+                        if self.approvals[i].get() and review["note"].strip()]
+            if not selected:
+                return
+            name = filedialog.asksaveasfilename(parent=self, title="Export approved notes",
+                                                initialfile="approved-reviews.txt",
+                                                defaultextension=".txt")
+            if name:
+                try:
+                    atomic_write(Path(name), ("\n\n".join(selected) + "\n").encode("utf-8"))
+                    self.notify("Exported approved notes")
+                except (ValueError, OSError) as error:
+                    messagebox.showerror("Export failed", str(error), parent=self)
+
+        @staticmethod
+        def _amount(value, minimum=0.01, maximum=2048):
+            try:
+                number = float(value)
+                if minimum <= number <= maximum and round(number, 2) == number:
+                    return number
+            except (ValueError, TypeError, OverflowError):
+                pass
+            raise ValueError(f"Enter {minimum:g} to {maximum:g} GiB with up to two decimal places.")
+
+        @classmethod
+        def _load_plan(cls, source):
+            plan = source if isinstance(source, dict) else {}
+            try:
+                capacity = cls._amount(plan.get("capacity", 24))
+                reserve = cls._amount(plan.get("reserve", min(2, capacity)), 0, capacity)
+            except ValueError:
+                capacity, reserve = 24, 2
+            jobs = []
+            for job in (plan.get("jobs") if isinstance(plan.get("jobs"), list) else [])[:100]:
+                if not isinstance(job, dict) or not isinstance(job.get("label"), str):
+                    continue
+                label = job["label"].strip()[:80]
+                if not label:
+                    continue
+                try:
+                    vram = cls._amount(job.get("vram"))
+                except ValueError:
+                    continue
+                times = {}
+                for field in ("duration", "cooldown"):
+                    value = job.get(field, 0)
+                    times[field] = value if type(value) is int and 0 <= value <= 1440 else 0
+                jobs.append(dict(label=label, vram=vram, paused=job.get("paused") is True, **times))
+            return dict(capacity=capacity, reserve=reserve, jobs=jobs)
+
+        def _field(self, parent, caption, value, width, expand=False):
+            box = tk.Frame(parent, bg=parent["bg"])
+            box.pack(side="left", expand=expand, fill="x", padx=(0, 12))
+            self._label(box, caption, self.MUTED).pack(anchor="w", pady=(0, 4))
+            var = tk.StringVar(self, value=value)
+            entry = tk.Entry(box, textvariable=var, width=width, bg=self.BG, fg=self.FG,
+                             insertbackground=self.FG, bd=0, highlightthickness=1,
+                             highlightbackground=self.EDGE, highlightcolor=self.ACCENTS[0],
+                             font=(self.family, -13))
+            entry.pack(fill="x", ipady=6)
+            return var
+
+        def _planner(self):
+            panel = self._panel()
+            row = self._row(panel)
+            self._label(row, "GPU memory planner", size=16, heavy=True).pack(side="left")
+            self._label(row, "MANUAL ESTIMATES", self.ACCENTS[1], 11, True).pack(side="right")
+            self._label(panel, "Size one documentation job at a time. This plan never "
+                        "connects to a device or runs a job.", self.MUTED).pack(anchor="w", pady=(5, 0))
+            limits = self._row(panel, 14)
+            self.capacity = self._field(limits, "Capacity · GiB", f"{self.plan['capacity']:g}", 13)
+            self.reserve = self._field(limits, "Reserve · GiB", f"{self.plan['reserve']:g}", 13)
+            self._button(limits, "Set limits", self._limits).pack(side="left", anchor="s")
+            stats = tk.Frame(limits, bg=self.PANEL)
+            stats.pack(side="right", expand=True, fill="x", padx=(22, 0))
+            self.memory = self._label(stats, "", heavy=True)
+            self.memory.pack(anchor="w")
+            self.meter = tk.Canvas(stats, height=8, width=1, bg=self.EDGE, bd=0, highlightthickness=0)
+            self.meter.pack(fill="x", pady=5)
+            self.meter.bind("<Configure>", self._draw_memory)
+            self.queue_state = self._label(stats, "", self.MUTED, 11)
+            self.queue_state.pack(anchor="w")
+            form = self._row(panel, 14)
+            self.job = self._field(form, "Documentation job", "", 12, expand=True)
+            available = self.plan["capacity"] - self.plan["reserve"]
+            self.vram = self._field(form, "Estimate · GiB", f"{max(.01, min(16, available)):g}", 15)
+            self.duration = self._field(form, "Duration · min", "10", 14)
+            self.cooldown = self._field(form, "Cooldown · min", "1", 15)
+            self._button(form, "Add job", self._add_job, True).pack(side="left", anchor="s")
+            self.fit = self._label(panel, "", self.MUTED, wraplength=755)
+            self.fit.pack(anchor="w", pady=(12, 5))
+            self.preview = tk.Canvas(panel, width=1, height=5, bg=self.EDGE, bd=0, highlightthickness=0)
+            self.preview.pack(fill="x")
+            self.preview.bind("<Configure>", self._preview)
+            for field in (self.capacity, self.reserve, self.vram):
+                field.trace_add("write", self._preview)
+            self.window_label = self._label(panel, "", self.MUTED, wraplength=755)
+            self.window_label.pack(anchor="w", pady=(10, 0))
+            self.queue = self._row(panel, 12)
+            self._draw_queue()
+
+        def _preview(self, *_):
+            """Show a proposed job separately from the saved queue."""
+            self.preview.delete("all")
+            try:
+                total = self._amount(self.capacity.get())
+                reserve = self._amount(self.reserve.get(), 0, total)
+                needed = self._amount(self.vram.get())
+            except ValueError as error:
+                self.fit.configure(text=str(error), fg=self.AMBER)
+                return
+            proposed = (total, reserve) != (self.plan["capacity"], self.plan["reserve"])
+            free = round(total - reserve, 2)
+            if needed > free:
+                status = (f"Over by {needed-free:g} GiB. Plan at least {needed+reserve:g} GiB "
+                          f"total to retain the {reserve:g} GiB reserve.")
+                color = self.AMBER
+            else:
+                status = f"Fits with {free-needed:g} GiB free after the reserve."
+                color = self.ACCENTS[0]
+            suffix = " Apply the draft limits first." if proposed else ""
+            self.fit.configure(text="Job preview   ·   " + status + suffix, fg=color)
+            self._gauge(self.preview, total, reserve, needed, color)
+
+        def _gauge(self, canvas, capacity, reserve, usage, tint):
+            canvas.delete("all")
+            unit = canvas.winfo_width() / capacity
+            for start, end, color in [(0, reserve, self.ACCENTS[1]), (reserve, min(capacity, reserve + usage), tint)]:
+                if end > start:
+                    canvas.create_rectangle(start*unit, 0, end*unit, canvas.winfo_height(), fill=color, width=0)
+
+        def _limits(self):
+            try:
+                capacity = self._amount(self.capacity.get())
+                reserve = self._amount(self.reserve.get(), 0, capacity)
+            except ValueError as error:
+                self.notify(str(error))
+                return
+            self.plan.update(capacity=capacity, reserve=reserve)
+            self._apply("Updated GPU planning limits")
+
+        def _add_job(self):
+            label = self.job.get().strip()
+            if not label or len(label) > 80:
+                self.notify("Enter a job name of 1 to 80 characters.")
+                return
+            if len(self.plan["jobs"]) >= 100:
+                self.notify("The queue holds up to 100 jobs.")
+                return
+            try:
+                vram = self._amount(self.vram.get())
+                total = self._amount(self.capacity.get())
+                reserve = self._amount(self.reserve.get(), 0, total)
+            except ValueError as error:
+                self.notify(str(error))
+                return
+            if (total, reserve) != (self.plan["capacity"], self.plan["reserve"]):
+                self.notify("Apply the draft limits before adding a job.")
+                return
+            try:
+                duration, cooldown = int(self.duration.get()), int(self.cooldown.get())
+                if not 1 <= duration <= 1440 or not 0 <= cooldown <= 1440:
+                    raise ValueError
+            except ValueError:
+                self.notify("Use whole minutes from 1 to 1,440. Cooldown may be zero.")
+                return
+            self.page = len(self.plan["jobs"]) // self.PAGE
+            self.plan["jobs"].append(dict(label=label, vram=vram, paused=False,
+                                          duration=duration, cooldown=cooldown))
+            self.job.set("")
+            self._apply("Added a documentation job")
+
+        def _move(self, index, command):
+            jobs = self.plan["jobs"]
+            if not 0 <= index < len(jobs):
+                return
+            if command == "Remove":
+                jobs.pop(index)
+                text = "Removed a planned job"
+            elif command in ("Pause", "Resume"):
+                jobs[index]["paused"] = command == "Pause"
+                text = "Paused a planned job" if command == "Pause" else "Resumed a planned job"
+            else:
+                other = index + (1 if command == "Down" else -1)
+                if not 0 <= other < len(jobs):
+                    return
+                jobs[index], jobs[other] = jobs[other], jobs[index]
+                self.page = other // self.PAGE
+                text = "Reordered documentation jobs"
+            self._apply(text)
+
+        def _apply(self, message):
+            self.project["planner"] = self.plan
+            self._draw_queue()
+            self.commit(message)
+
+        def _draw_memory(self, event=None):
+            capacity, reserve = self.plan["capacity"], self.plan["reserve"]
+            active = [j["vram"] for j in self.plan["jobs"] if not j["paused"]]
+            peak = max(active, default=0)
+            limit = round(capacity - reserve, 2)
+            over = sum(estimate > limit for estimate in active)
+            tint = self.AMBER if over else self.ACCENTS[0]
+            self.memory.configure(text=f"{peak:g} GiB peak   /   {limit:g} GiB available", fg=tint)
+            self.queue_state.configure(text=f"{reserve:g} GiB reserved   ·   {len(active)} active   ·   {over} over limit")
+            self._gauge(self.meter, capacity, reserve, peak, tint)
+
+        def _page(self, step):
+            self.page += step
+            self._draw_queue()
+
+        def _draw_queue(self):
+            self._draw_memory()
+            self._preview()
+            for child in self.queue.winfo_children():
+                child.destroy()
+            jobs = self.plan["jobs"]
+            active = [j for j in jobs if not j["paused"]]
+            duration = sum(j["duration"] for j in active)
+            cooldown = sum(j["cooldown"] for j in active)
+            unknown = sum(not j["duration"] for j in active)
+            timeline = (f"Planned time   ·   {duration} min work + {cooldown} min cooldown"
+                        f"   ·   {duration+cooldown} min total")
+            if unknown:
+                timeline += f"   ·   {unknown} missing estimates excluded"
+            self.window_label.configure(text=timeline)
+            if not jobs:
+                self._label(self.queue, "Add an estimate to check available memory.", self.MUTED).pack(anchor="w")
+                return
+            limit = round(self.plan["capacity"] - self.plan["reserve"], 2)
+            self.page = max(0, min(self.page, (len(jobs) - 1) // self.PAGE))
+            start = self.page * self.PAGE
+            for i, job in enumerate(jobs[start:start+self.PAGE], start):
+                row = self._row(self.queue, 4)
+                self._label(row, f"{i+1:02}", self.MUTED, width=4).pack(side="left")
+                info = tk.Frame(row, bg=self.PANEL)
+                info.pack(side="left", fill="x", expand=True)
+                self._label(info, job["label"], size=12, heavy=True, width=1).pack(fill="x")
+                timing = (f"{job['duration']} min + {job['cooldown']} min cooldown"
+                          if job["duration"] else "No time estimate")
+                self._label(info, timing, self.MUTED, 11, width=1).pack(fill="x")
+                self._label(row, f"{job['vram']:g} GiB", self.MUTED, width=11).pack(side="left")
+                status, color = ("On hold", self.MUTED) if job["paused"] else (
+                    ("Over limit", self.AMBER) if job["vram"] > limit else ("Fits", self.ACCENTS[0]))
+                self._label(row, status, color, width=11).pack(side="left")
+                for name in ("Up", "Down", "Resume" if job["paused"] else "Pause", "Remove"):
+                    button = self._button(row, name, lambda n=i, cmd=name: self._move(n, cmd))
+                    button.pack(side="left", padx=(4, 0))
+                    if (i == 0 and name == "Up") or (i == len(jobs)-1 and name == "Down"):
+                        button.configure(state="disabled")
+            if len(jobs) > self.PAGE:
+                pager = self._row(self.queue, 9)
+                self._label(pager, f"{start+1}–{min(len(jobs), start+self.PAGE)} of {len(jobs)}",
+                            self.MUTED).pack(side="left")
+                if start + self.PAGE < len(jobs):
+                    self._button(pager, "Next", lambda: self._page(1)).pack(side="right")
+                if start:
+                    self._button(pager, "Previous", lambda: self._page(-1)).pack(side="right")
+
+
+    # --- Offline documentation budgets and recorded usage --------------------------
+    import datetime as _budget_date
+    import math as _budget_math
+    import tkinter as tk
+    from tkinter import messagebox as _budget_box
+    from tkinter import ttk as _budget_ttk
+
+    _BUDGET_PLAN = {
+        "Project documentation": 20000,
+        "Existing evidence organization": 25000,
+        "File review summaries": 40000,
+        "Remediation explanations": 35000,
+        "Independent patch review": 30000,
+        "Final report": 15000,
+        "Emergency reserve": 15000,
+    }
+
+
+    def _budget_pending(project):
+        return {r["path"] for r in project["records"] if r["status"] not in {"Resolved", "Accepted"}}
+
+
+    def budget_release_closed(project):
+        """Return unused allowances only after every record for the file is closed."""
+        if project.get("autoRelease") is not True:
+            return 0
+        pending = _budget_pending(project)
+        released = 0
+        for w in project["wallets"]:
+            if w["path"] not in pending:
+                released += w["limit"] - w["used"]
+                w["limit"] = w["used"]
+        return released
+
+
+    def _budget_pool(project):
+        return project["total"] - project["reserve"] - sum(w["limit"] for w in project["wallets"])
+
+
+    def _budget_share(project):
+        """Level out *remaining* balances on open files. Keep all existing allocations."""
+        paths = _budget_pending(project)
+        pool = _budget_pool(project)
+        wallets = sorted((w for w in project["wallets"] if w["path"] in paths),
+                         key=lambda w: w["limit"] - w["used"])
+        if not wallets or pool <= 0:
+            return 0
+        remaining = pool
+        active = len(wallets)
+        balances = [w["limit"] - w["used"] for w in wallets]
+        for i in range(1, len(wallets)):
+            step = i * (balances[i] - balances[i - 1])
+            if step > remaining:
+                active = i
+                break
+            remaining -= step
+        increase, remainder = divmod(remaining, active)
+        for i, w in enumerate(wallets[:active]):
+            w["limit"] = w["used"] + balances[active - 1] + increase + int(i < remainder)
+        return pool
+
+
+    def _budget_integer(raw, name, lo=0, hi=10**9):
+        text = str(raw).strip()
+        if not text.isdecimal() or len(text) > 12 or not lo <= int(text) <= hi:
+            raise ValueError(f"{name} requires a whole number from {lo:,} to {hi:,}.")
+        return int(text)
+
+
+    def _budget_rate(raw, name, minimum=0):
+        try:
+            number = float(raw)
+            if _budget_math.isfinite(number) and minimum <= number <= 10**6:
+                return number
+        except (ValueError, TypeError, OverflowError):
+            pass
+        raise ValueError(f"{name} must be between {minimum} and 1,000,000.")
+
+
+    def _budget_log(project, record, incoming, outgoing, reused, memo, operation):
+        incoming = _budget_integer(incoming, "Input")
+        outgoing = _budget_integer(outgoing, "Output")
+        reused = _budget_integer(reused, "Repeated input", hi=incoming)
+        n = incoming + outgoing
+        w = next(w for w in project["wallets"] if w["path"] == record["path"])
+        remaining = w["limit"] - w["used"]
+        if not 0 < n <= remaining:
+            raise ValueError(f"Log a positive amount within the {remaining:,} remaining tokens.")
+        part = record.get("currentChunk", 0)
+        part = part if type(part) is int and part >= 0 else 0
+        item = {"path": record["path"], "memo": memo.strip()[:240] or operation, "n": n,
+                "at": _budget_date.datetime.now(_budget_date.timezone.utc).isoformat(),
+                "citation": f"{record['id']}·{part + 1:02d}", "operation": operation,
+                "input": incoming, "output": outgoing, "repeated": reused}
+        project["ledger"].insert(0, item)
+        w["used"] += n
+        return item
+
+
+    class BudgetDesk(tk.Frame):
+        """Token planning for existing documentation. No provider requests are made."""
+        BG, PANEL, BORDER = "#090f18", "#101a28", "#263444"
+        TEXT, MUTED, MINT = "#e5edf8", "#94a8c1", "#62e6bf"
+        BLUE, VIOLET, AMBER = "#70b5ff", "#b29aff", "#ffbe78"
+
+        def __init__(self, parent, project, record, commit, notify, paint):
+            super().__init__(parent, bg=self.BG)
+            self.project, self.record = project, record
+            self.commit, self.notify, self.paint = commit, notify, paint
+            self.wallet = next(w for w in project["wallets"] if w["path"] == record["path"])
+            self.vars, self.meters, self.page = {}, {}, 0
+            self._build_overview()
+            self._build_wallet()
+            self._build_scenario()
+            self._build_history()
+            self._refresh()
+
+        def _panel(self, parent, title, side="top"):
+            card = tk.Frame(parent, bg=self.PANEL, highlightthickness=1,
+                            highlightbackground=self.BORDER, padx=16, pady=14)
+            card.pack(side=side, fill="both", expand=True, padx=(0, 6) if side == "left" else 0,
+                      pady=(0, 12))
+            self._label(card, title, self.TEXT, 12, True).pack(fill="x", pady=(0, 10))
+            return card
+
+        def _line(self, parent, pad=4):
+            row = tk.Frame(parent, bg=parent.cget("bg"))
+            row.pack(fill="x", pady=pad)
+            return row
+
+        def _label(self, parent, text="", color=None, size=9, bold=False, **kw):
+            return tk.Label(parent, text=text, anchor="w", justify="left", padx=0, pady=1,
+                            fg=color or self.MUTED, bg=parent.cget("bg"),
+                            font=("Sans", size, "bold" if bold else "normal"), **kw)
+
+        def _button(self, parent, label, command, primary=False, side="left"):
+            def run():
+                try:
+                    command()
+                except ValueError as exc:
+                    self.notify(str(exc))
+            button = tk.Button(parent, text=label, command=run, relief="flat", bd=0,
+                               font=("Sans", 9, "bold"), padx=10, pady=6,
+                               fg=self.BG if primary else self.TEXT,
+                               bg=self.MINT if primary else "#203148",
+                               activebackground="#8df2d5", activeforeground=self.BG,
+                               cursor="hand2", highlightthickness=0)
+            button.pack(side=side, padx=(0, 6))
+            return button
+
+        def _entry(self, parent, key, value, width=9):
+            v = self.vars[key] = tk.StringVar(master=self, value=str(value))
+            return tk.Entry(parent, textvariable=v, width=width, bg=self.BG,
+                            fg=self.TEXT, insertbackground=self.MINT,
+                            highlightcolor=self.MINT, highlightbackground=self.BORDER,
+                            highlightthickness=1, font=("Sans", 10), relief="flat")
+
+        def _fields(self, parent, fields):
+            row = self._line(parent)
+            for key, label, value in fields:
+                cell = tk.Frame(row, bg=self.PANEL)
+                cell.pack(side="left", expand=True, fill="x", padx=(0, 8))
+                self._label(cell, label).pack(fill="x")
+                self._entry(cell, key, value, 6).pack(fill="x", ipady=5, pady=(4, 0))
+
+        def _track(self, parent, key, height=10, side="top"):
+            canvas = tk.Canvas(parent, height=height, width=50, highlightthickness=0, bg=self.BORDER)
+            canvas.pack(side=side, fill="x", expand=side == "left", pady=5)
+            self.meters[key] = (canvas, [])
+            canvas.bind("<Configure>", lambda event: self._draw(key))
+
+        def _draw(self, key, segments=None):
+            c, old = self.meters[key]
+            if segments is not None:
+                self.meters[key] = (c, segments)
+            c.delete("all")
+            width, height = c.winfo_width(), c.winfo_height()
+            left = 0
+            for amount, color in (old if segments is None else segments):
+                right = min(width, left + max(0, width * amount))
+                if right > left:
+                    c.create_rectangle(left, 0, right, height, fill=color, outline="")
+                left = right
+
+        def _build_overview(self):
+            p = self.project
+            panel = self._panel(self, "Project allocation")
+            metrics = self._line(panel)
+            self.totals = []
+            for name, color in [("Logged", self.VIOLET), ("Available in files", self.MINT),
+                                ("Unallocated", self.BLUE), ("Reserve", self.AMBER)]:
+                cell = tk.Frame(metrics, bg=self.PANEL)
+                cell.pack(side="left", fill="x", expand=True)
+                self._label(cell, name).pack(fill="x")
+                value = self._label(cell, "", color, 16, True)
+                value.pack(fill="x")
+                self.totals.append(value)
+            self._track(panel, "pool", 12)
+            self._fields(panel, [("total", "Project limit", p["total"]),
+                                 ("reserve", "Emergency reserve", p["reserve"]),
+                                 ("warning", "File warning (%)", p.get("warning", 85)),
+                                 ("price", "USD / 1M tokens", p["price"])])
+            row = self._line(panel, 8)
+            self._button(row, "Apply limits", self._limits, True)
+            self._button(row, "Balance open files", self._spread)
+            self._button(row, "Release unused", self._release)
+            self.auto = tk.BooleanVar(master=self, value=p.get("autoRelease") is True)
+            tk.Checkbutton(row, text="Release on file closure", command=self._auto,
+                           fg=self.TEXT, bg=self.PANEL, activebackground=self.PANEL,
+                           activeforeground=self.MINT, selectcolor=self.BG, variable=self.auto,
+                           font=("Sans", 9), highlightthickness=0).pack(side="right")
+            self._label(panel, "Balancing shares the pool among open files, filling the lowest remaining balances first.").pack(fill="x")
+
+        def _build_wallet(self):
+            row = self._line(self, 0)
+            left = self._panel(row, "File allowance", "left")
+            path = self.record["path"]
+            self._label(left, path if len(path) <= 41 else "…" + path[-40:], self.BLUE,
+                        10, True, wraplength=345).pack(fill="x", pady=(0, 4))
+            self.balance = self._label(left)
+            self.balance.pack(fill="x")
+            self._track(left, "file")
+            self.slider = tk.Scale(left, showvalue=False, orient="horizontal", resolution=1,
+                                   bg=self.PANEL, fg=self.TEXT, activebackground=self.MINT,
+                                   highlightthickness=0, sliderlength=18, bd=0, troughcolor=self.BORDER,
+                                   command=lambda n: self.vars["limit"].set(str(int(float(n)))))
+            self.slider.pack(fill="x", pady=(4, 6))
+            buttons = self._line(left)
+            self._entry(buttons, "limit", self.wallet["limit"]).pack(side="left", ipady=6, padx=(0, 8))
+            self._button(buttons, "Apply", self._allowance, True)
+            self._button(buttons, "Paint files", self._paint)
+            self.alert = self._label(left, color=self.AMBER, wraplength=345)
+            self.alert.pack(fill="x", pady=(8, 0))
+            right = self._panel(row, "Record usage", "right")
+            self._fields(right, [("input", "Input", 0), ("output", "Output", 0),
+                                 ("repeated", "Repeated input", 0)])
+            self._label(right, "Repeated tokens are already counted in input.").pack(fill="x", pady=(2, 7))
+            self.operation = _budget_ttk.Combobox(right, values=list(_BUDGET_PLAN)[:-1],
+                                                   state="readonly", width=23)
+            self.operation.current(2)
+            self.operation.pack(fill="x", pady=4)
+            self._label(right, "Note (optional)").pack(fill="x")
+            self._entry(right, "memo", "").pack(fill="x", ipady=4)
+            buttons = self._line(right, 7)
+            self._button(buttons, "Log usage", self._log, True)
+            self.pending = self._label(buttons)
+            self.pending.pack(side="left")
+            for k in ("input", "output", "repeated"):
+                self.vars[k].trace_add("write", self._preview_log)
+
+        def _build_scenario(self):
+            p = self.project
+            scenario = p.get("operationPlan")
+            rates = p.get("forecastRates")
+            scenario = scenario if isinstance(scenario, dict) else {}
+            rates = rates if isinstance(rates, dict) else {}
+            panel = self._panel(self, "Operation plan  /  what-if simulator")
+            self._label(panel, "A separate planning view of the same budget. The reserve is excluded from run estimates.").pack(fill="x")
+            for name, default in _BUDGET_PLAN.items():
+                row = self._line(panel, 1)
+                self._label(row, name, self.TEXT, width=32).pack(side="left")
+                amount = scenario.get(name, default)
+                amount = amount if type(amount) is int and 0 <= amount <= 10**9 else default
+                self._entry(row, name, amount, 10).pack(side="left", ipady=4, padx=(4, 12))
+                self._track(row, name, 8, "left")
+            self._fields(panel, [("tps", "Effective tokens / sec", rates.get("tps", 50)),
+                                 ("gpu", "GPU rent USD / hour", rates.get("gpu", 0))])
+            self.forecast = self._label(panel, color=self.MINT, size=10, bold=True, wraplength=760)
+            self.forecast.pack(fill="x", pady=(8, 2))
+            self.cost = self._label(panel, wraplength=760)
+            self.cost.pack(fill="x", pady=(0, 6))
+            actions = self._line(panel)
+            self._button(actions, "Save scenario", self._save_plan, True)
+            self._button(actions, "Use as project limits", self._use_plan)
+            self._button(actions, "Example amounts", self._example)
+            for k in [*_BUDGET_PLAN, "tps", "gpu", "price"]:
+                self.vars[k].trace_add("write", self._predict)
+
+        def _build_history(self):
+            panel = self._panel(self, "Usage ledger")
+            self.log_summary = self._label(panel)
+            self.log_summary.pack(fill="x", pady=(0, 8))
+            self.log_rows = self._line(panel)
+            nav = self._line(panel)
+            self.previous = self._button(nav, "Previous", lambda: self._ledger(-1))
+            self.next_button = self._button(nav, "Next", lambda: self._ledger(1))
+            self.counter = self._label(nav)
+            self.counter.pack(side="right")
+
+        def _ledger(self, step=0):
+            log = self.project["ledger"]
+            pages = max(1, (len(log) + 7) // 8)
+            self.page = min(pages - 1, max(0, self.page + step))
+            self.counter.configure(text=f"Page {self.page + 1} / {pages}")
+            self.previous.configure(state="normal" if self.page else "disabled")
+            self.next_button.configure(state="normal" if self.page + 1 < pages else "disabled")
+            for widget in self.log_rows.winfo_children():
+                widget.destroy()
+            repeated = sum(e["repeated"] for e in log if type(e.get("repeated")) is int)
+            self.log_summary.configure(text=f"{len(log):,} entries   ·   {sum(e['n'] for e in log):,} tokens in ledger   ·   {repeated:,} repeated input   ·   Opening balances excluded")
+            for item in log[self.page * 8:self.page * 8 + 8]:
+                row = self._line(self.log_rows, 3)
+                self._label(row, str(item.get("citation", "—"))[:13], self.BLUE, width=14).pack(side="left")
+                self._label(row, f"{item['n']:,}", self.MINT, 10, True, width=11).pack(side="right")
+                desc = f"{item['path']}    ·    {item['memo']}"
+                def count(k):
+                    return item[k] if type(item.get(k)) is int else 0
+                details = item["at"][:16].replace("T", " ")
+                if "input" in item:
+                    details += f"   ·   {count('input'):,} in   ·   {count('output'):,} out   ·   {count('repeated'):,} repeated"
+                cell = tk.Frame(row, bg=self.PANEL)
+                cell.pack(side="left", fill="x", expand=True)
+                self._label(cell, desc[:86], self.TEXT, wraplength=500).pack(fill="x")
+                self._label(cell, details, wraplength=500).pack(fill="x")
+
+        def _value(self, key, lo=0, hi=10**9):
+            return _budget_integer(self.vars[key].get(), key.capitalize(), lo, hi)
+
+        def _preview_log(self, *_):
+            try:
+                incoming = self._value("input")
+                self._value("repeated", hi=incoming)
+                total = incoming + self._value("output")
+                delta = self.wallet["limit"] - self.wallet["used"] - total
+                self.pending.configure(text=f"{total:,} tokens   ·   {delta:,} left",
+                                       fg=self.AMBER if delta < 0 else self.MUTED)
+            except ValueError:
+                self.pending.configure(text="Check token counts", fg=self.AMBER)
+
+        def _scenario(self):
+            amounts = {k: self._value(k) for k in _BUDGET_PLAN}
+            _budget_integer(sum(amounts.values()), "Scenario total", 1)
+            rates = {"tps": _budget_rate(self.vars["tps"].get(), "Throughput", .01),
+                     "gpu": _budget_rate(self.vars["gpu"].get(), "GPU rate")}
+            price = _budget_rate(self.vars["price"].get(), "Token rate")
+            return amounts, rates, price
+
+        def _predict(self, *_):
+            try:
+                values, rates, price = self._scenario()
+            except ValueError as err:
+                self.forecast.configure(text=str(err), fg=self.AMBER)
+                self.cost.configure(text="")
+                for key in _BUDGET_PLAN:
+                    self._draw(key, [])
+                return
+            total = sum(values.values())
+            working = total - values["Emergency reserve"]
+            seconds = working / rates["tps"]
+            token_cost, gpu_cost = working * price / 1e6, seconds * rates["gpu"] / 3600
+            for i, (key, n) in enumerate(values.items()):
+                color = (self.MINT, self.BLUE, self.VIOLET)[i % 3]
+                self._draw(key, [(n / total, self.AMBER if key == "Emergency reserve" else color)])
+            delta = self.project["total"] - total
+            self.forecast.configure(text=f"{total:,} planned   ·   {working:,} active   ·   {seconds / 60:,.1f} min   ·   ${token_cost + gpu_cost:,.3f} combined",
+                                    fg=self.MINT if delta >= 0 else self.AMBER)
+            self.cost.configure(text=f"${token_cost:,.3f} tokens   +   ${gpu_cost:,.3f} GPU   ·   {abs(delta):,} {'over' if delta < 0 else 'under'} current limit. Set an unused rate to zero.")
+
+        def _refresh(self):
+            p, w = self.project, self.wallet
+            pool = _budget_pool(p)
+            used = sum(a["used"] for a in p["wallets"])
+            values = [used, p["total"] - p["reserve"] - used - pool, pool, p["reserve"]]
+            for widget, value in zip(self.totals, values):
+                widget.configure(text=f"{value:,}")
+            self._draw("pool", [(v / p["total"], c) for v, c in
+                                zip(values, (self.VIOLET, self.MINT, self.BLUE, self.AMBER))])
+            self.vars["limit"].set(str(w["limit"]))
+            self.slider.configure(from_=w["used"], to=w["limit"] + pool)
+            self.slider.set(w["limit"])
+            ratio = w["used"] / max(1, w["limit"])
+            warn = ratio * 100 >= p.get("warning", 85)
+            self._draw("file", [(ratio, self.AMBER if warn else self.MINT)])
+            self.balance.configure(text=f"{w['used']:,} / {w['limit']:,} tokens   ·   {ratio:.1%} used")
+            self.alert.configure(text=("Warning threshold reached. " if warn else "") +
+                                 f"{w['limit'] - w['used']:,} available in this file.",
+                                 fg=self.AMBER if warn else self.MUTED)
+            self._preview_log()
+            self._predict()
+            self._ledger()
+
+        def _changed(self, text):
+            self._refresh()
+            self.commit(text)
+
+        def _limits(self):
+            total, reserve = self._value("total", 1), self._value("reserve")
+            if total < reserve + sum(w["limit"] for w in self.project["wallets"]):
+                raise ValueError("Release unused allowances or reduce the reserve before lowering the project limit.")
+            price = _budget_rate(self.vars["price"].get(), "Token rate")
+            warning = self._value("warning", 1, 100)
+            self.project.update(total=total, reserve=reserve, warning=warning, price=price)
+            self._changed("Updated budget limits")
+
+        def _allowance(self):
+            w = self.wallet
+            n = self._value("limit", w["used"], w["limit"] + _budget_pool(self.project))
+            if n > w["used"] and self.auto.get() and w["path"] not in _budget_pending(self.project):
+                raise ValueError("Disable automatic release before allocating to a closed file.")
+            w["limit"] = n
+            self._changed(f"Set file allowance to {n:,} tokens")
+
+        def _paint(self):
+            n = self._value("limit", hi=self.project["total"] - self.project["reserve"])
+            self.project["paintSize"] = n
+            self.paint(n)
+
+        def _log(self):
+            item = _budget_log(self.project, self.record, self._value("input"), self._value("output"),
+                               self._value("repeated"), self.vars["memo"].get(), self.operation.get())
+            for key in ("input", "output", "repeated"):
+                self.vars[key].set("0")
+            self.vars["memo"].set("")
+            self.page = 0
+            self._changed(f"Logged {item['n']:,} tokens for {item['citation']}")
+
+        def _spread(self):
+            amount = _budget_share(self.project)
+            if amount:
+                self._changed(f"Balanced {amount:,} pool tokens across open files")
+            else:
+                self.notify("Balancing requires an open file and unused pool tokens.")
+
+        def _release(self):
+            count = sum(w["limit"] - w["used"] for w in self.project["wallets"])
+            if count and _budget_box.askyesno("Release unused allowances",
+                    f"Return {count:,} tokens to the pool? All file limits will drop to their recorded usage.",
+                    parent=self):
+                for w in self.project["wallets"]:
+                    w["limit"] = w["used"]
+                self._changed(f"Returned {count:,} tokens to the pool")
+            elif not count:
+                self.notify("There are no unused allowances.")
+
+        def _auto(self):
+            self.project["autoRelease"] = self.auto.get()
+            count = budget_release_closed(self.project)
+            self._changed(f"Released {count:,} unused tokens on closed files" if self.auto.get()
+                          else "Disabled automatic release")
+
+        def _save_plan(self):
+            values, rates, price = self._scenario()
+            self.project.update(operationPlan=values, forecastRates=rates, price=price)
+            self._changed("Saved operation plan and rates")
+
+        def _use_plan(self):
+            values, rates, price = self._scenario()
+            total, reserve = sum(values.values()), values["Emergency reserve"]
+            if total - reserve < sum(w["limit"] for w in self.project["wallets"]):
+                raise ValueError("This plan cannot fund existing file limits. Release unused tokens first.")
+            self.vars["total"].set(str(total))
+            self.vars["reserve"].set(str(reserve))
+            self.project.update(total=total, reserve=reserve, operationPlan=values, forecastRates=rates, price=price)
+            self._changed("Applied the operation plan to project limits")
+
+        def _example(self):
+            for key, value in _BUDGET_PLAN.items():
+                self.vars[key].set(str(value))
+
+
+    # Evidence cards, documentation coverage and local file verification
+    import math
+    import queue
+    import threading
+    import tkinter as tk
+    from pathlib import Path
+    from tkinter import filedialog, font as tkfont, messagebox
+
+
+    class CaptureDesk(tk.Frame):
+        """Work with notes and digests. Never open or execute evidence files as programs."""
+
+        KINDS = ("Note", "Review", "Test result", "Screenshot", "Commit", "Change record", "Other")
+        DECISIONS = ("Unspecified", "Open", "In review", "Resolved", "Accepted")
+        FIELDS = ("Provenance", "Summary", "Owner", "Decision", "Test receipt")
+        PAGE = 4
+
+        def __init__(self, parent, project, record, commit, notify, select_record, open_context):
+            super().__init__(parent, bg=BG)
+            self.project, self.record = project, record
+            self.commit, self.notify = commit, notify
+            self.select_record, self.open_context = select_record, open_context
+            self.family = tkfont.nametofont("TkDefaultFont", root=self).actual("family")
+            self.page = 0
+            self._render()
+
+        def _text(self, parent, text, color=FG, size=12, bold=False, **kw):
+            return tk.Label(parent, bg=parent["bg"], fg=color, text=text, anchor="w", justify="left",
+                            font=(self.family, -size, "bold" if bold else "normal"),
+                            bd=0, padx=0, pady=0, **kw)
+
+        def _button(self, parent, text, command, primary=False):
+            return tk.Button(parent, text=text, command=command, cursor="hand2",
+                             font=(self.family, -12, "bold"), bd=0, relief="flat",
+                             bg=MINT if primary else "#203249", fg="#062e2b" if primary else FG,
+                             activebackground="#91f2d9" if primary else "#344b65",
+                             activeforeground="#062e2b" if primary else FG,
+                             highlightthickness=1, highlightbackground=parent["bg"],
+                             highlightcolor=MINT, padx=11, pady=6)
+
+        @staticmethod
+        def _row(parent, top=0):
+            frame = tk.Frame(parent, bg=parent["bg"])
+            frame.pack(fill="x", pady=(top, 0))
+            return frame
+
+        def _dialog(self, title):
+            dialog = tk.Toplevel(self)
+            dialog.withdraw()
+            dialog.title(title)
+            dialog.transient(self.winfo_toplevel())
+            dialog.configure(bg=PANEL, padx=20, pady=18)
+            dialog.resizable(False, False)
+            self._text(dialog, title, FG, 17, True).pack(anchor="w")
+            return dialog
+
+        def _show(self, dialog):
+            dialog.update_idletasks()
+            host = self.winfo_toplevel()
+            w, h = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+            x = host.winfo_rootx() + (host.winfo_width() - w) // 2
+            y = host.winfo_rooty() + (host.winfo_height() - h) // 2
+            dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+            dialog.deiconify()
+            dialog.wait_visibility()
+            dialog.grab_set()
+            dialog.focus_set()
+
+        def _render(self):
+            for widget in self.winfo_children():
+                widget.destroy()
+            r = self.record
+            header = self._row(self)
+            self._button(header, "+ Capture", self._add, True).pack(side="right")
+            self._button(header, "Reuse card", self._reuse).pack(side="right", padx=8)
+            self._button(header, "Open context", self.open_context).pack(side="right")
+            self._text(header, f"{r['id']}   /   {short(r['path'], 46)}", FG, 15, True).pack(side="left")
+            for issue in disagreements(r):
+                self._text(self, "●   " + issue, GOLD, 12, True).pack(anchor="w", pady=(8, 0))
+
+            items = sorted(r["claims"], key=lambda c: not c.get("pinned"))
+            self.page = min(self.page, max(0, (len(items) - 1) // self.PAGE))
+            start = self.page * self.PAGE
+            visible = items[start:start + self.PAGE]
+            pair = self._row(self, 12)
+            for i, title in enumerate(("Linked artifacts and notes", "Documentation coverage")):
+                pair.columnconfigure(i, weight=1, uniform="capture")
+                panel = tk.Frame(pair, bg=PANEL, padx=14, pady=13, highlightthickness=1,
+                                 highlightbackground=EDGE)
+                panel.grid(row=0, column=i, sticky="nsew", padx=(6 if i else 0, 0 if i else 6))
+                heading = self._row(panel)
+                self._text(heading, title, FG, 14, True).pack(side="left")
+                canvas = tk.Canvas(panel, bg=PANEL, height=190, width=1, highlightthickness=0)
+                canvas.pack(fill="x")
+                if i:
+                    fields = quality_fields(r)
+                    self._text(heading, f"{sum(fields) * 20}%", CYAN, 15, True).pack(side="right")
+                    canvas.bind("<Configure>", lambda e: self._radar(e.widget, e.width, fields))
+                    caption = "Each filled point marks one documented field."
+                else:
+                    canvas.bind("<Configure>", lambda e: self._graph(e.widget, e.width, visible))
+                    caption = ("Select a node to inspect its card." if visible
+                               else "Capture an artifact to add the first link.")
+                self._text(panel, caption, MUTED).pack(anchor="w")
+            line = self._row(self, 14)
+            self._text(line, f"Evidence cards   ·   {len(items)}", FG, 15, True).pack(side="left")
+            if len(items) > self.PAGE:
+                for label, delta in (("Next", 1), ("Previous", -1)):
+                    control = self._button(line, label, lambda d=delta: self._page(d))
+                    if not 0 <= (self.page + delta) * self.PAGE < len(items):
+                        control.configure(state="disabled")
+                    control.pack(side="right", padx=(6, 0))
+                self._text(line, f"{start + 1} – {start + len(visible)}", MUTED).pack(side="right")
+            for card in visible:
+                self._card(card)
+            self._text(self, "Only names, notes, labels, timestamps and digests are retained. "
+                       "Keep original files and trusted receipts separately.", MUTED,
+                       wraplength=790).pack(anchor="w", pady=(12, 0))
+
+        def _page(self, step):
+            self.page += step
+            self._render()
+
+        def _graph(self, canvas, width, items):
+            canvas.delete("all")
+            center = 95
+            if not items:
+                canvas.create_text(width / 2, center, text="No linked evidence", fill=MUTED,
+                                   font=(self.family, -14))
+                return
+            start = width * .39
+            for i, item in enumerate(items):
+                y = 9 + 172 * (i + .5) / len(items)
+                ink = CYAN if item["hash"] else PURPLE
+                edge = GOLD if item.get("pinned") else ink
+                canvas.create_line(98, center, 118, center, start - 18, y, start, y,
+                                   fill=blend(EDGE, ink, .55), width=2, smooth=True)
+                tag = f"evidence-{i}"
+                canvas.create_rectangle(start, y - 16, width - 3, y + 16, fill=DEEP,
+                                        outline=blend(EDGE, edge, .55), tags=tag)
+                canvas.create_oval(start + 9, y - 3, start + 15, y + 3, fill=edge, outline="", tags=tag)
+                canvas.create_text(start + 23, y, anchor="w", text=short(item["name"], max(8, int(
+                    (width - start - 31) / 9))), fill=FG, tags=tag, font=(self.family, -12))
+                canvas.tag_bind(tag, "<Button-1>", lambda e, c=item: self._details(c))
+                canvas.tag_bind(tag, "<Enter>", lambda e: e.widget.configure(cursor="hand2"))
+                canvas.tag_bind(tag, "<Leave>", lambda e: e.widget.configure(cursor=""))
+            canvas.create_rectangle(3, center - 21, 101, center + 21, outline="#2e776b", fill="#173b37")
+            canvas.create_text(52, center, text=self.record["id"], fill=MINT, font=(self.family, -13, "bold"))
+
+        def _radar(self, canvas, width, values):
+            canvas.delete("all")
+            cx, cy = width / 2, 100
+
+            def pt(i, radius):
+                theta = i * 2 * math.pi / 5
+                return cx + math.sin(theta) * radius, cy - math.cos(theta) * radius
+
+            for size in (64, 43, 22):
+                canvas.create_polygon([pt(i, size) for i in range(5)], fill=DEEP, outline="#2c4058")
+            for i in range(5):
+                canvas.create_line(cx, cy, *pt(i, 64), fill="#31455b")
+            if sum(values) >= 2:
+                canvas.create_polygon([pt(i, 64 if flag else 0) for i, flag in enumerate(values)],
+                                      fill="#1a4560", outline=CYAN, width=2)
+            for i, (label, present) in enumerate(zip(self.FIELDS, values)):
+                x, y = pt(i, 64)
+                tx, ty = pt(i, 89 if i else 84)
+                if present:
+                    canvas.create_line(cx, cy, x, y, fill=CYAN)
+                canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=CYAN if present else PANEL,
+                                   outline=CYAN if present else MUTED)
+                canvas.create_text(tx, ty, text=label, font=(self.family, -12),
+                                   fill=CYAN if present else MUTED)
+
+        def _card(self, card):
+            frame = tk.Frame(self, bg=PANEL, padx=13, pady=10, highlightthickness=1,
+                             highlightbackground=EDGE)
+            frame.pack(fill="x", pady=(9, 0))
+            row = self._row(frame)
+            self._button(row, "Details", lambda: self._details(card)).pack(side="right")
+            if card["hash"]:
+                self._button(row, "Check file", lambda: self._check(card)).pack(side="right", padx=6)
+            self._button(row, "Unpin" if card.get("pinned") else "Pin",
+                         lambda: self._pin(card)).pack(side="right", padx=(0, 5))
+            self._text(row, short(card["kind"], 20), CYAN if card["hash"] else PURPLE,
+                       12, True).pack(side="left", padx=(0, 12))
+            self._text(row, short(card["name"], 42), FG, 13, True).pack(side="left")
+            meta = card["at"][:16].replace("T", " ")
+            if card["hash"]:
+                meta += f"    ·    {card['size']:,} bytes    ·    SHA-256   {card['hash'][:16]}…"
+            if card.get("decision", "Unspecified") != "Unspecified":
+                meta += "    ·    " + str(card["decision"])
+            self._text(frame, meta, MUTED).pack(anchor="w")
+            if card["note"]:
+                self._text(frame, short(card["note"], 100), FG).pack(anchor="w", pady=(6, 1))
+
+        def _pin(self, card):
+            card["pinned"] = not card.get("pinned", False)
+            self.page = 0
+            self.commit(("Pinned" if card["pinned"] else "Unpinned") + " evidence card")
+            self._render()
+
+        @staticmethod
+        def _identity(card):
+            if card["hash"]:
+                return ("file", card["hash"])
+            return ("note", card["name"], card["at"], card["note"])
+
+        def _details(self, card):
+            win = self._dialog("Evidence details")
+            self._text(win, short(card["name"], 70), CYAN, 13, True).pack(anchor="w", pady=(8, 4))
+            body = tk.Text(win, bg=DEEP, fg=FG, relief="flat", wrap="word", width=62,
+                           height=12, font=(self.family, -13), padx=10, pady=10)
+            body.pack(fill="x")
+            body.insert("1.0", f"{card['kind']}   ·   {card['at']}\n{card['name']}\n")
+            if card["hash"]:
+                body.insert("end", f"\n{card['size']:,} bytes\nSHA-256\n{card['hash']}\n")
+            body.insert("end", "\n" + card["note"])
+            body.configure(state="disabled")
+            key = self._identity(card)
+            linked = [(i, r) for i, r in enumerate(self.project["records"]) if r is not self.record
+                      and any(self._identity(c) == key for c in r["claims"])]
+            if linked:
+                self._text(win, "Also linked to", MUTED).pack(anchor="w", pady=(10, 4))
+                buttons = self._row(win)
+                for i, r in linked[:4]:
+                    self._button(buttons, r["id"], lambda n=i: (win.destroy(), self.select_record(n))).pack(
+                        side="left", padx=(0, 5))
+            footer = self._row(win, 14)
+            label = self._menu(footer, self.DECISIONS, card.get("decision", "Unspecified"))
+
+            def save():
+                if label.get() != card.get("decision", "Unspecified"):
+                    card["decision"] = label.get()
+                    self.record["approved"] = False
+                    self.commit("Changed evidence label to " + label.get())
+                    self._render()
+                win.destroy()
+
+            self._button(footer, "Save label", save, True).pack(side="right")
+            self._button(footer, "Close", win.destroy).pack(side="right", padx=7)
+            self._show(win)
+
+        @staticmethod
+        def _menu(parent, choices, value):
+            var = tk.StringVar(parent, value=value)
+            menu = tk.OptionMenu(parent, var, *choices)
+            menu.configure(bg="#203249", fg=FG, bd=0, highlightthickness=0, relief="flat",
+                           activebackground=EDGE, activeforeground=FG, padx=9, pady=5)
+            menu["menu"].configure(bg=DEEP, fg=FG, activebackground=EDGE, activeforeground=MINT)
+            menu.pack(side="left", padx=(0, 10))
+            return var
+
+        def _store(self, card, message):
+            if any(self._identity(item) == self._identity(card) for item in self.record["claims"]):
+                self.notify("This item is already linked to the selected record.")
+                return False
+            self.record["claims"].insert(0, card)
+            self.record["approved"] = False
+            self.page = sum(bool(c.get("pinned")) for c in self.record["claims"]) // self.PAGE
+            self.commit(message)
+            self._render()
+            return True
+
+        def _reuse(self):
+            known = {self._identity(c) for c in self.record["claims"]}
+            choices = []
+            for idx, record in enumerate(self.project["records"]):
+                for card in record["claims"]:
+                    key = self._identity(card)
+                    if key not in known:
+                        known.add(key)
+                        choices.append((idx, record["id"], card))
+            if not choices:
+                self.notify("No additional evidence cards are available in this project.")
+                return
+            win = self._dialog("Reuse an existing card")
+            self._text(win, "The receipt and note are copied. Each record keeps its own decision.",
+                       MUTED).pack(anchor="w", pady=(5, 10))
+            query = tk.Entry(win, bg=DEEP, fg=FG, insertbackground=MINT, width=65, bd=0)
+            query.pack(fill="x", ipady=7)
+            listing = tk.Listbox(win, bg=DEEP, fg=FG, width=65, height=12, bd=0, exportselection=False,
+                                 selectbackground="#204d56", selectforeground=MINT, activestyle="none")
+            listing.pack(fill="x", pady=(8, 0))
+            filtered = []
+
+            def refresh(event=None):
+                token = query.get().strip().casefold()
+                listing.delete(0, "end")
+                filtered.clear()
+                for row in choices:
+                    idx, record_id, card = row
+                    label = record_id + "   ·   " + card["kind"] + "   ·   " + card["name"]
+                    if token in label.casefold():
+                        listing.insert("end", short(label, 68))
+                        filtered.append(row)
+                if filtered:
+                    listing.selection_set(0)
+
+            def select(link):
+                if not listing.curselection():
+                    return
+                idx, record_id, card = filtered[listing.curselection()[0]]
+                win.destroy()
+                if link:
+                    self._store(dict(card, pinned=False, decision="Unspecified"), "Linked evidence from " + record_id)
+                else:
+                    self.select_record(idx)
+
+            query.bind("<KeyRelease>", refresh)
+            refresh()
+            footer = self._row(win, 12)
+            self._button(footer, "Open source record", lambda: select(False)).pack(side="left")
+            self._button(footer, "Link card", lambda: select(True), True).pack(side="right")
+            self._show(win)
+            query.focus_set()
+
+        def _add(self):
+            win = self._dialog("Capture evidence")
+            self._text(win, "Attach a file, write a review note or record a commit reference.",
+                       MUTED).pack(anchor="w", pady=(6, 14))
+            top = self._row(win)
+            kind = self._menu(top, self.KINDS, "Note")
+            decision = self._menu(top, self.DECISIONS, "Unspecified")
+            self._text(win, "Note title or commit reference", MUTED).pack(anchor="w", pady=(14, 5))
+            title = tk.Entry(win, bg=DEEP, fg=FG, insertbackground=MINT, width=55, bd=0)
+            title.pack(fill="x", ipady=7)
+            self._text(win, "Supporting notes", MUTED).pack(anchor="w", pady=(12, 5))
+            note = tk.Text(win, bg=DEEP, fg=FG, insertbackground=MINT, width=58, height=6, wrap="word",
+                           relief="flat", font=(self.family, -13), padx=8, pady=7, undo=True)
+            note.pack(fill="x")
+            attachment = self._row(win, 12)
+            selected = [None]
+            info = self._text(attachment, "No file selected", MUTED)
+
+            def choose():
+                path = filedialog.askopenfilename(parent=win, title="Choose existing evidence")
+                if path:
+                    selected[0] = Path(path)
+                    info.configure(text=short(selected[0].name, 31), fg=CYAN)
+
+            self._button(attachment, "Choose file", choose).pack(side="left", padx=(0, 9))
+            info.pack(side="left")
+            footer = self._row(win, 18)
+
+            def capture():
+                name, text = title.get().strip(), note.get("1.0", "end-1c").strip()
+                if len(name) > 180 or len(text) > 12000:
+                    messagebox.showerror("Evidence", "Use up to 180 title and 12,000 note characters.", parent=win)
+                    return
+                if not (name or text or selected[0]):
+                    messagebox.showinfo("Evidence", "Choose a file or enter a title or note.", parent=win)
+                    return
+                card = dict(name=name or "Review note", note=text, hash="", size=0, at=stamp(),
+                            kind=kind.get(), decision=decision.get())
+                win.destroy()
+
+                def finish(meta):
+                    if meta:
+                        if name:
+                            card["note"] = (name + "\n" + text).strip()
+                        card.update(meta)
+                    self._store(card, "Captured " + card["kind"].lower())
+
+                if selected[0]:
+                    self._fingerprint(selected[0], finish)
+                else:
+                    finish(None)
+
+            self._button(footer, "Capture", capture, True).pack(side="right")
+            self._button(footer, "Cancel", win.destroy).pack(side="right", padx=6)
+            self._show(win)
+            title.focus_set()
+
+        def _check(self, card):
+            chosen = filedialog.askopenfilename(parent=self, title="Reselect the original artifact")
+            if not chosen:
+                return
+
+            def compare(actual):
+                ok = actual["hash"] == card["hash"] and actual["size"] == card["size"]
+                title = "File matches" if ok else "File differs"
+                message = f"{actual['name']}   ·   {actual['size']:,} bytes\n\n"
+                message += f"Recorded SHA-256\n{card['hash']}\n\nSelected SHA-256\n{actual['hash']}"
+                message += "\n\nThis check compares bytes only."
+                (messagebox.showinfo if ok else messagebox.showwarning)(title, message, parent=self)
+                self.commit("Evidence check · " + title.lower())
+
+            self._fingerprint(Path(chosen), compare)
+
+        def _fingerprint(self, path, complete):
+            """Read in one worker. All Tk calls and project changes stay on the UI thread."""
+            win = self._dialog("Calculating SHA-256")
+            info = self._text(win, short(path.name, 44), MUTED)
+            info.pack(anchor="w", pady=(8, 10))
+            meter = tk.Canvas(win, width=370, height=7, highlightthickness=0, bg=EDGE)
+            meter.pack(fill="x")
+            fill = meter.create_rectangle(0, 0, 0, 7, fill=CYAN, outline="")
+            stopped = threading.Event()
+            result = queue.SimpleQueue()
+            progress = [0.]
+
+            def advance(fraction):
+                if stopped.is_set():
+                    raise InterruptedError("Cancelled")
+                progress[0] = fraction
+
+            def worker():
+                try:
+                    result.put(artifact_digest(path, progress=advance))
+                except Exception as exc:
+                    result.put(exc)
+
+            def cancel():
+                stopped.set()
+                win.destroy()
+
+            def poll():
+                try:
+                    data = result.get_nowait()
+                except queue.Empty:
+                    meter.coords(fill, 0, 0, progress[0] * meter.winfo_width(), 7)
+                    win.after(45, poll)
+                    return
+                win.destroy()
+                if isinstance(data, Exception):
+                    messagebox.showerror("Could not read evidence", str(data), parent=self)
+                else:
+                    complete(data)
+
+            win.protocol("WM_DELETE_WINDOW", cancel)
+            self._button(win, "Cancel", cancel).pack(anchor="e", pady=(14, 0))
+            self._show(win)
+            threading.Thread(target=worker, daemon=True).start()
+            win.after(30, poll)
+
+
+    # Native shell. All imports below are confined to the --studio entry point.
+    from tkinter import filedialog, messagebox, simpledialog, ttk
+    from tkinter import font as tkfont
+
+
+    def panel(parent, padding=14, bg=PANEL):
+        return tk.Frame(parent, bg=bg, highlightbackground=EDGE, highlightthickness=1,
+                        padx=padding, pady=padding)
+
+
+    def strip(parent, gap=0):
+        f = tk.Frame(parent, bg=parent["bg"])
+        f.pack(fill="x", pady=gap)
+        return f
+
+
+    def label(parent, text, size=13, color=FG, bold=False, **kw):
+        return tk.Label(parent, bg=parent["bg"], fg=color, text=text, anchor="w",
+                        justify="left", bd=0, padx=0, pady=0,
+                        font=(UI_FONT, -size, "bold" if bold else "normal"), **kw)
+
+
+    def button(parent, text, command, primary=False, **kw):
+        bg = MINT if primary else "#1c2a3f"
+        fg = "#082b23" if primary else FG
+        hover = "#92f2d0" if primary else "#29405a"
+        b = tk.Button(parent, text=text, command=command, bg=bg, fg=fg, activebackground=hover,
+                      activeforeground=fg, cursor="hand2", bd=0, relief="flat", padx=11, pady=7,
+                      highlightthickness=1, highlightcolor=MINT, highlightbackground=parent["bg"],
+                      font=(UI_FONT, -12, "bold"), **kw)
+        b.bind("<Enter>", lambda e: b.configure(bg=hover))
+        b.bind("<Leave>", lambda e: b.configure(bg=bg))
+        return b
+
+
+    def badge(parent, text, color):
+        return tk.Label(parent, text=text, bg=blend(PANEL, color, .13), fg=color,
+                        padx=8, pady=4, font=(UI_FONT, -11, "bold"))
+
+
+    def meter(parent, score, color=MINT, height=6):
+        c = tk.Canvas(parent, bg="#213046", height=height, width=10, highlightthickness=0)
+        c.pack(fill="x", pady=(7, 5))
+        def draw(e):
+            c.delete("all")
+            c.create_rectangle(0, 0, e.width*min(100, max(score, 0))/100, height, fill=color, outline="")
+        c.bind("<Configure>", draw)
+        return c
+
+
+    def input_line(parent, var):
+        return tk.Entry(parent, textvariable=var, bg=DEEP, fg=FG, insertbackground=MINT,
+                        highlightthickness=1, highlightbackground=EDGE, highlightcolor=MINT,
+                        font=(UI_FONT, -14), bd=6, relief="flat")
+
+
+    def clear(frame):
+        for item in frame.winfo_children():
+            item.destroy()
+
+
+    def apply_prefs(project):
+        prefs = project.get("layout", {})
+        if not isinstance(prefs, dict):
+            prefs = {}
+        return dict(layer=prefs["layer"] if prefs.get("layer") in LAYERS else "Severity",
+                    compact=prefs.get("compact") is True, hatch=prefs.get("hatch") is True,
+                    size=prefs.get("size") is True)
+
+
+    class Studio(tk.Tk):
+        def __init__(self, project=None):
+            super().__init__()
+            global UI_FONT
+            UI_FONT = tkfont.nametofont("TkDefaultFont", root=self).actual("family")
+            self.configure(bg=BG)
+            self.geometry(f"{min(1460, self.winfo_screenwidth()-40)}x{min(960, self.winfo_screenheight()-80)}")
+            self.minsize(880, 580)
+            self.protocol("WM_DELETE_WINDOW", self.close_studio)
+            self.style = ttk.Style(self)
+            self.style.theme_use("clam")
+            self.style.configure("Treeview", background=DEEP, fieldbackground=DEEP, foreground=FG,
+                                 borderwidth=0, rowheight=31, font=(UI_FONT, -13))
+            self.style.map("Treeview", background=[("selected", "#20473f")], foreground=[("selected", MINT)])
+            self.style.configure("Treeview.Heading", background="#182438", foreground=MUTED,
+                                 borderwidth=0, padding=8, font=(UI_FONT, -12, "bold"))
+            self.style.map("Treeview.Heading", background=[("active", "#233752")])
+            self.style.configure("TCombobox", background="#1c2a3d", foreground=FG, arrowcolor=FG,
+                                 fieldbackground=DEEP, padding=5)
+            self.style.map("TCombobox", fieldbackground=[("readonly", DEEP)], foreground=[("readonly", FG)])
+            self.style.configure("TScrollbar", background=EDGE, troughcolor=DEEP, arrowcolor=MUTED,
+                                 bordercolor=DEEP, lightcolor=EDGE, darkcolor=EDGE)
+            self.rail = tk.Frame(self, bg=DEEP, width=188)
+            self.rail.pack(side="left", fill="y")
+            self.rail.pack_propagate(False)
+            self.area = tk.Frame(self, bg=BG)
+            self.area.pack(side="left", expand=True, fill="both")
+            self.top = tk.Frame(self.area, bg=DEEP, padx=20, pady=12)
+            self.top.pack(fill="x")
+            self.info = label(self.area, "Ready", 12, MUTED)
+            self.info.pack(side="bottom", fill="x", padx=20, pady=7)
+            frame = tk.Frame(self.area, bg=BG)
+            frame.pack(fill="both", expand=True)
+            self.paper = tk.Canvas(frame, bg=BG, highlightthickness=0)
+            sy = ttk.Scrollbar(frame, orient="vertical", command=self.paper.yview)
+            sx = ttk.Scrollbar(frame, orient="horizontal", command=self.paper.xview)
+            self.paper.config(yscrollcommand=sy.set, xscrollcommand=sx.set)
+            sy.pack(side="right", fill="y")
+            sx.pack(side="bottom", fill="x")
+            self.paper.pack(fill="both", expand=True)
+            self.body = tk.Frame(self.paper, bg=BG, padx=22, pady=20)
+            self.window = self.paper.create_window((0, 0), window=self.body, anchor="nw")
+            self.paper.bind("<Configure>", self.reflow)
+            self.body.bind("<Configure>", self.reflow)
+            self.bind_all("<MouseWheel>", self.wheel)
+            self.bind_all("<Button-4>", self.wheel)
+            self.bind_all("<Button-5>", self.wheel)
+            for key, func in (("k", self.palette), ("s", self.save_project), ("o", self.open_project),
+                              ("i", self.import_report), ("m", self.snapshot)):
+                self.bind("<Control-"+key+">", lambda e, fn=func: fn())
+                if sys.platform == "darwin":
+                    self.bind("<Command-"+key+">", lambda e, fn=func: fn())
+            self.bind("<Escape>", lambda e: self.stop_paint())
+            self.desk, self.tick, self.page = None, None, "Atlas"
+            self.load_session(project or sample_project())
+
+        def wheel(self, event):
+            if event.widget.winfo_toplevel() != self or event.widget.winfo_class() in (
+                    "Text", "Listbox", "Treeview", "TCombobox", "Scale", "TScale", "TSpinbox"):
+                return
+            positive = event.num == 4 or getattr(event, "delta", 0) > 0
+            if self.body.winfo_height() > self.paper.winfo_height():
+                self.paper.yview_scroll(-2 if positive else 2, "units")
+
+        def reflow(self, event=None):
+            width = max(960, self.paper.winfo_width(), self.body.winfo_reqwidth())
+            self.paper.itemconfigure(self.window, width=width)
+            self.paper.configure(scrollregion=self.paper.bbox("all"))
+
+        def load_session(self, p, changed=False):
+            self.cancel_play()
+            self.p = validate_project(p)
+            self.index = 0
+            self.prefs = apply_prefs(p)
+            self.layer = self.prefs["layer"]
+            self.filter_text = ""
+            self.sorting = ("path", False)
+            self.t = len(p["snapshots"])
+            self.paint = None
+            self.autosave_path = None
+            self.progress_path = None
+            self.dirty = changed
+            self.desk = None
+            self.retained_decisions = {r["id"]: r["status"] for r in p["records"]}
+            self.show("Atlas", force=True)
+            self.notify("Sample data  /  Import a report or open a saved project." if p["demo"] else "Workspace loaded.")
+
+        @property
+        def r(self):
+            return self.p["records"][self.index]
+
+        def notify(self, message):
+            self.info.configure(text=short(message, 145))
+
+        def commit(self, message):
+            p, r = self.p, self.r
+            old = self.retained_decisions.get(r["id"])
+            if hasattr(self,"status_chip") and self.status_chip.winfo_exists():
+                self.status_chip.config(text=r["status"])
+            if old != r["status"]:
+                self.retained_decisions[r["id"]] = r["status"]
+                if p.get("autoRelease") and r["status"] in CLOSED:
+                    count = budget_release_closed(p)
+                    if count:
+                        message += f" · released {count:,} tokens"
+            if r.get("approved") and r.get("approvalDigest") != approval_digest(r):
+                r["approved"] = False
+                message += " · approval reset"
+            p["history"].insert(0, dict(at=stamp(), text=message, id=r["id"],
+                                        citation=section_id(r), status=r["status"]))
+            del p["history"][1500:]
+            self.dirty = True
+            self.notify(message)
+            self.set_title()
+            self.write_updates()
+
+        def write_updates(self):
+            try:
+                if self.autosave_path:
+                    atomic_write(self.autosave_path, encode_project(self.p))
+                    self.dirty = False
+                if self.progress_path:
+                    atomic_write(self.progress_path, export_bytes(self.p, "summary"))
+            except (OSError, ValueError) as exc:
+                self.autosave_path = self.progress_path = None
+                self.notify("Automatic output paused · " + str(exc))
+                messagebox.showerror("Automatic output paused", str(exc), parent=self)
+            self.set_title()
+
+        def set_title(self):
+            self.title(f"{'* ' if self.dirty else ''}{short(self.p['name'])}  ·  Daybreak Review Studio")
+
+        def ensure_draft(self):
+            if isinstance(self.desk, ModelDesk) and self.desk.has_unsaved():
+                answer = messagebox.askyesnocancel("Review drafts", "Save pending reviewer notes before continuing?", parent=self)
+                if answer is None:
+                    return False
+                if answer:
+                    return self.desk.save_reviews()
+            return True
+
+        def can_replace(self):
+            if not self.ensure_draft():
+                return False
+            if not self.dirty:
+                return True
+            choice = messagebox.askyesnocancel("Unsaved project", "Save the current project before leaving?", parent=self)
+            return choice is False or (choice is True and self.save_project())
+
+        def close_studio(self):
+            if self.can_replace():
+                self.cancel_play()
+                self.destroy()
+
+        def save_project(self):
+            if not self.ensure_draft():
+                return False
+            path = filedialog.asksaveasfilename(title="Save portable project", parent=self,
+                        initialfile="daybreak.studio.json", defaultextension=".json")
+            if not path:
+                return False
+            password = simpledialog.askstring("Portable project", "Optional passphrase (12+ characters).\n"
+                     "Leave empty for unencrypted JSON.", show="•", parent=self)
+            if password is None:
+                return False
+            if password and password != simpledialog.askstring("Encrypted backup", "Repeat passphrase",
+                                                                show="•", parent=self):
+                self.notify("Passphrases did not match. No file was written.")
+                return False
+            try:
+                if Path(path) in (self.autosave_path, self.progress_path):
+                    raise ValueError("Choose a different path from automatic outputs.")
+                atomic_write(Path(path), encode_project(self.p, password))
+                self.dirty = False
+                self.set_title()
+                self.notify("Project saved · " + path)
+                return True
+            except (OSError, ValueError, RuntimeError) as exc:
+                messagebox.showerror("Could not save", str(exc), parent=self)
+                return False
+
+        def open_project(self):
+            if not self.can_replace():
+                return
+            path = filedialog.askopenfilename(parent=self, title="Open Studio project")
+            if not path:
+                return
+            try:
+                with Path(path).open("rb") as source:
+                    data = source.read(100*1024**2+1)
+                password = ""
+                if is_encrypted(data):
+                    password = simpledialog.askstring("Open project", "Project passphrase", show="•", parent=self)
+                    if password is None:
+                        return
+                self.load_session(decode_project(data, password))
+            except (OSError, ValueError, RuntimeError) as exc:
+                messagebox.showerror("Cannot open project", str(exc), parent=self)
+
+        def import_report(self):
+            if not self.can_replace():
+                return
+            path = filedialog.askopenfilename(parent=self, title="Import a report or saved review",
+                       filetypes=[("Reports", "*.sarif *.json *.md *.txt *.markdown"), ("All files", "*")])
+            if path:
+                try:
+                    self.load_session(load_report(Path(path)), True)
+                except (ValueError, OSError) as exc:
+                    messagebox.showerror("Cannot import report", str(exc), parent=self)
+
+        def cancel_play(self):
+            if self.tick is not None:
+                self.after_cancel(self.tick)
+                self.tick = None
+
+        def side_menu(self):
+            clear(self.rail)
+            logo = tk.Canvas(self.rail, width=165, height=70, bg=DEEP, highlightthickness=0)
+            logo.pack(pady=(5, 10))
+            logo.create_arc(7, 20, 43, 56, start=0, extent=180, style="arc", width=3, outline=MINT)
+            logo.create_arc(15, 28, 35, 48, start=0, extent=180, fill=MINT, outline=MINT)
+            for i in range(3):
+                logo.create_line(6+i*5, 38+i*6, 44-i*5, 38+i*6, fill=MINT, width=2)
+            logo.create_text(55, 28, anchor="w", text="Daybreak", fill=FG, font=(UI_FONT,-21,"bold"))
+            logo.create_text(56, 48, anchor="w", text="REVIEW STUDIO", fill=MUTED, font=(UI_FONT,-10,"bold"))
+            for i, page in enumerate(PAGES):
+                if i in (0, 4, 6):
+                    text = {0:"WORKSPACE", 4:"OPERATIONS", 6:"PROJECT"}[i]
+                    label(self.rail, text, 10, MUTED, True).pack(fill="x", padx=20, pady=(15, 7))
+                current = self.page == page
+                tk.Button(self.rail, text=f"{i+1:02}     {page}", anchor="w", padx=14, pady=10,
+                          bg="#12352f" if current else DEEP, fg=MINT if current else "#b2c1d7",
+                          activebackground=EDGE, activeforeground=FG, font=(UI_FONT,-14,"bold" if current else "normal"),
+                          relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                          command=lambda name=page:self.show(name)).pack(fill="x", padx=9, pady=1)
+            label(self.rail, "●   Offline   /   Local only", 12, MINT, True).pack(side="bottom", pady=19)
+            clear(self.top)
+            button(self.top, "Import report", self.import_report, True).pack(side="right")
+            for text, fn in [("Save", self.save_project), ("Open", self.open_project), ("Find    Ctrl K", self.palette)]:
+                button(self.top, text, fn).pack(side="right", padx=(0,7))
+            label(self.top, short(self.p["name"], 32), 14, FG, True).pack(side="left")
+            if self.p["demo"]:
+                badge(self.top, "SAMPLE", PURPLE).pack(side="left", padx=12)
+            self.set_title()
+
+        def show(self, page, index=None, force=False):
+            if not force and not self.ensure_draft():
+                return
+            self.cancel_play()
+            if index is not None:
+                self.index = index
+            if page != "Atlas":
+                self.paint = None
+            if self.page != page:
+                self.t = len(self.p["snapshots"])
+            self.page = page
+            self.desk = None
+            clear(self.body)
+            self.side_menu()
+            self.paper.yview_moveto(0)
+            self.paper.xview_moveto(0)
+            row = strip(self.body, (0,15))
+            title = {"Atlas":"Review atlas","Budget":"Token budget","Context":"Review context",
+                     "Capture":"Evidence capture","Orchestra":"Model orchestra","Chronicle":"Review chronicle",
+                     "Reports":"Reports and receipts","Settings":"Workspace settings"}[page]
+            label(row, title, 26, FG, True).pack(side="left")
+            button(row, "＋  Milestone", self.snapshot).pack(side="right")
+            if page in {"Context","Budget","Orchestra","Capture","Chronicle"}:
+                self.record_strip()
+            common = (self.body, self.p, self.r, self.commit, self.notify)
+            if page == "Atlas":
+                self.atlas()
+            elif page == "Budget":
+                self.desk = BudgetDesk(*common, self.start_paint)
+            elif page == "Context":
+                self.desk = ContextDesk(*common, lambda i:self.show("Context",i), lambda:self.show("Capture"))
+            elif page == "Capture":
+                self.desk = CaptureDesk(*common, lambda i:self.show("Capture",i), lambda:self.show("Context"))
+            elif page == "Orchestra":
+                self.desk = ModelDesk(*common)
+            elif page == "Chronicle":
+                self.chronicle()
+            elif page == "Reports":
+                self.reports()
+            elif page == "Settings":
+                self.settings()
+            if self.desk is not None:
+                self.desk.pack(fill="x")
+
+        def record_strip(self):
+            bar = panel(self.body, 9)
+            bar.pack(fill="x", pady=(0, 14))
+            badge(bar, self.r["id"], CYAN).pack(side="left", padx=(2,8))
+            label(bar, short(self.r["path"], 47), 13, FG, True).pack(side="left")
+            for text, fn in [("Next ›",lambda:self.move(1)),("‹ Prev",lambda:self.move(-1)),
+                             ("Find",self.palette),("Unpin" if self.r["pinned"] else "Pin",self.pin)]:
+                button(bar, text, fn).pack(side="right", padx=3)
+            self.status_chip = badge(bar, self.r["status"], MINT if self.r["status"] in CLOSED else ORANGE)
+            self.status_chip.pack(side="right", padx=8)
+
+        def move(self, delta):
+            self.show(self.page, (self.index+delta) % len(self.p["records"]))
+
+        def pin(self):
+            self.r["pinned"] = not self.r.get("pinned")
+            self.commit("Pinned record" if self.r["pinned"] else "Unpinned record")
+            self.show(self.page)
+
+        def palette(self):
+            dlg = tk.Toplevel(self)
+            dlg.title("Find a command or record")
+            dlg.transient(self)
+            dlg.configure(bg=PANEL, padx=17, pady=17)
+            dlg.geometry(f"630x445+{self.winfo_rootx()+125}+{self.winfo_rooty()+85}")
+            q = tk.StringVar(master=dlg)
+            label(dlg,"COMMANDS   /   FILES   /   OWNERS   /   RECORD IDS",11,MUTED,True).pack(anchor="w",pady=(0,9))
+            inp = input_line(dlg,q)
+            inp.pack(fill="x")
+            lst = tk.Listbox(dlg, font=(UI_FONT,-14), bg=DEEP, fg=FG, bd=0, highlightthickness=0,
+                             selectbackground="#1b443c", selectforeground=MINT, activestyle="none", exportselection=False)
+            lst.pack(fill="both", expand=True, pady=(12,0))
+            choices = []
+            def update(*_):
+                choices.clear()
+                lst.delete(0, "end")
+                value = q.get().strip().casefold()
+                for name in PAGES:
+                    if value in name.lower():
+                        lst.insert("end", "   →   "+name)
+                        choices.append(lambda n=name:self.show(n))
+                target = self.page if self.page in ("Context","Capture","Budget","Chronicle","Orchestra") else "Context"
+                for i, r in sorted(enumerate(self.p["records"]), key=lambda v:not v[1].get("pinned")):
+                    if value in " ".join(str(r[k]) for k in ("id","path","owner","rule","title")).casefold():
+                        lst.insert("end", ("   ★   " if r.get("pinned") else "        ")+r["id"]+"    "+short(r["path"],48))
+                        choices.append(lambda j=i:self.show(target,j))
+                        if len(choices) >= 180:
+                            break
+                if choices:
+                    lst.selection_set(0)
+            def select(event=None):
+                if lst.curselection():
+                    action = choices[lst.curselection()[0]]
+                    dlg.destroy()
+                    action()
+            q.trace_add("write",update)
+            update()
+            dlg.bind("<Return>",select)
+            dlg.bind("<Escape>",lambda e:dlg.destroy())
+            inp.bind("<Down>",lambda e:lst.focus_set())
+            lst.bind("<Double-1>",select)
+            dlg.grab_set()
+            inp.focus_set()
+
+
+        def atlas(self):
+            self.cards = strip(self.body, (0,14))
+            self.metrics()
+            self.controls = strip(self.body, (0,10))
+            self.layer_buttons = {}
+            for name in LAYERS:
+                b = button(self.controls, name, lambda n=name:self.switch_layer(n), self.layer == name)
+                b.pack(side="left", padx=(0,5))
+                self.layer_buttons[name] = b
+            button(self.controls, "Display", lambda:self.show("Settings")).pack(side="right")
+            terrain_row = strip(self.body)
+            self.detail = panel(terrain_row, 14)
+            self.detail.pack(side="right", fill="y", padx=(12,0))
+            surface = panel(terrain_row, 9, "#0d1521")
+            surface.pack(side="left", fill="both", expand=True)
+            tools = strip(surface)
+            self.terrain_title = label(tools,"File terrain",16,FG,True)
+            self.terrain_title.pack(side="left",padx=5)
+            for text, fn in [("Reset", lambda:self.terrain.reset()), ("Rotate",lambda:self.terrain.rotate()),
+                             ("＋",lambda:self.terrain.zoom(1.2)), ("−",lambda:self.terrain.zoom(1/1.2))]:
+                button(tools,text,fn).pack(side="right",padx=2)
+            self.paint_btn = button(tools, "Paint" if self.paint is None else "End paint", self.toggle_paint, self.paint is not None)
+            self.paint_btn.pack(side="right",padx=2)
+            self.terrain = Terrain(surface, [], self.pick_tile, height=305 if self.prefs["compact"] else 370, width=515)
+            self.terrain.on_region = self.region
+            self.terrain.pack(fill="both", expand=True)
+            self.legend = strip(surface, (8,2))
+            self.scrub = strip(self.body, (10,0))
+            self.timeline_controls(self.scrub)
+            box = panel(self.body, 12)
+            box.pack(fill="x", pady=(14,0))
+            header = strip(box, (0,10))
+            self.index_count = label(header, "File index",16,FG,True)
+            self.index_count.pack(side="left")
+            button(header, "Filter",self.render_index).pack(side="right")
+            self.filter_var = tk.StringVar(master=self, value=self.filter_text)
+            find = input_line(header,self.filter_var)
+            find.pack(side="right",padx=8)
+            find.bind("<Return>", lambda e:self.render_index())
+            label(header,"Path or owner",12,MUTED).pack(side="right")
+            columns = ("path","severity","count","coverage","owner","used","limit")
+            self.table = ttk.Treeview(box, columns=columns, show="headings", selectmode="browse",height=10)
+            for name,title,width in zip(columns,["File","Severity","Evidence","Closed","Owner","Logged","Allowance"],
+                                         [250,90,78,70,130,80,90]):
+                self.table.heading(name,text=title,anchor="w",command=lambda n=name:self.sort_table(n))
+                self.table.column(name,width=width,stretch=(name=="path"),minwidth=56)
+            scroll = ttk.Scrollbar(box, orient="vertical",command=self.table.yview)
+            self.table.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right",fill="y")
+            self.table.pack(fill="x")
+            self.table.bind("<<TreeviewSelect>>", self.table_pick)
+            self.table.bind("<Double-1>", lambda e:self.show("Context"))
+            self.table.bind("<Return>", lambda e:self.show("Context"))
+            self.refresh_map()
+
+        def metrics(self):
+            clear(self.cards)
+            p = self.p
+            rs = p["records"]
+            closed = sum(r["status"] in CLOSED for r in rs)
+            items = sum(len(r["claims"]) for r in rs)
+            linked = sum(bool(r["claims"]) for r in rs)
+            used = sum(w["used"] for w in p["wallets"])
+            owned = sum(bool(r["owner"]) for r in rs)
+            values = [
+                ("Files in report", f"{len(p['wallets']):,}", f"{owned:,} of {len(rs):,} records assigned", percent(owned,len(rs)),CYAN),
+                ("Review coverage", f"{percent(closed,len(rs))}%",f"{closed:,} of {len(rs):,} records closed",percent(closed,len(rs)),MINT),
+                ("Evidence items",f"{items:,}",f"{linked:,} records linked",percent(linked,len(rs)),GOLD),
+                ("Tokens logged",f"{used:,}",f"{p['total']-used:,} remaining",percent(used,p["total"]),PURPLE)]
+            for i,(name,v,hint,score,color) in enumerate(values):
+                self.cards.columnconfigure(i, weight=1, uniform="stats")
+                card = panel(self.cards, 10 if self.prefs["compact"] else 15)
+                card.grid(row=0, column=i, sticky="nsew", padx=(0,10 if i<3 else 0))
+                label(card,name,13,MUTED).pack(fill="x")
+                label(card,v,24,FG,True).pack(fill="x",pady=(4,0))
+                meter(card,score,color)
+                label(card,hint,11,MUTED).pack(fill="x")
+
+        def switch_layer(self, layer):
+            self.cancel_play()
+            self.t = len(self.p["snapshots"])
+            self.layer = layer
+            self.prefs["layer"] = layer
+            self.p["layout"] = self.prefs.copy()
+            self.paint = None
+            self.show("Atlas")
+
+        def refresh_map(self):
+            snap = self.get_snap()
+            self.groups = aggregate(self.p, snap)
+            self.active = next(i for i,f in enumerate(self.groups) if self.index in f["idx"])
+            start = self.active//500*500
+            current = self.groups[start:start+500]
+            maximum = max(f["size"] for f in self.groups)
+            self.terrain.set_tiles([tile(f,self.layer,str(self.active)==f["id"],maximum,
+                                   self.p.get("midpoint",50),self.prefs["hatch"],self.prefs["size"]) for f in current])
+            if self.paint is not None:
+                title = f"Paint  ·  {self.paint:,} tokens"
+            else:
+                title = f"{self.layer}   /   {start+1}–{start+len(current)}"
+            self.terrain_title.config(text=title)
+            clear(self.legend)
+            if self.layer == "Severity":
+                items = list(zip(SEVERITIES,(RED,ORANGE,GOLD,CYAN,MINT,SILVER)))
+            elif self.layer == "Decisions":
+                items = list(zip(("Closed","Accepted","Missing","Pending","Critical","Conflict","Unknown"),
+                                 (MINT,CYAN,GOLD,ORANGE,RED,PURPLE,SILVER)))
+            else:
+                items = []
+                caption = {"Ownership":"Color by assigned owner   ·   Silver for unassigned",
+                           "Usage":"Logged tokens / file allowance", "Repetition":"Repeated input / logged tokens",
+                           "Coverage":"Resolved and accepted / total records",
+                           "Evidence":"Documentation completeness · five checks"}[self.layer]
+                if self.layer != "Ownership":
+                    end = {"Usage":PURPLE, "Repetition":ORANGE, "Coverage":MINT, "Evidence":CYAN}[self.layer]
+                    label(self.legend,"0%",11,MUTED).pack(side="left",padx=5)
+                    bar = tk.Canvas(self.legend,width=112,height=7,bg=DEEP,highlightthickness=0)
+                    bar.pack(side="left")
+                    for x in range(112):
+                        bar.create_line(x,0,x,7,fill=blend("#34435c",end,x/111))
+                    label(self.legend,"100%",11,MUTED).pack(side="left",padx=6)
+                label(self.legend,caption,12,MUTED).pack(side="left")
+            for k,c in items:
+                label(self.legend,"● "+k,11,c,True).pack(side="left",padx=5)
+            self.inspector()
+            self.render_index()
+
+        def inspector(self):
+            clear(self.detail)
+            f, r = self.groups[self.active], self.r
+            w = f["wallet"]
+            label(self.detail, "FILE INSPECTOR    /    CURRENT", 11, MUTED, True, width=34).pack(fill="x")
+            label(self.detail, short(filename(r["path"]),23),18,FG,True).pack(fill="x",pady=(12,3))
+            label(self.detail, short(directory(r["path"]),31),12,MUTED).pack(fill="x")
+            pills = strip(self.detail,10)
+            badge(pills,r["severity"],[RED,ORANGE,GOLD,CYAN,MINT,SILVER][SEVERITIES.index(r["severity"])]).pack(side="left")
+            badge(pills,r["status"],MINT if r["status"] in CLOSED else ORANGE).pack(side="left",padx=6)
+            reviews = sum(bool(x["note"]) for x in r.get("reviews",[]))
+            last = next((e["at"][:10] for e in self.p["history"] if e["id"]==r["id"]), "—")
+            for name, value in [("Record",r["id"]),("Owner",r["owner"] or "Unassigned"),
+                                ("Reviews",f"{reviews} / 3"),("Last action",last),
+                                ("Evidence",f"{len(r['claims'])} linked")]:
+                row = strip(self.detail, 3)
+                label(row,name,12,MUTED).pack(side="left")
+                label(row,short(value,21),12).pack(side="right")
+            row = strip(self.detail,(12,0))
+            label(row,"Tokens",12,FG,True).pack(side="left")
+            label(row,f"{w['used']:,} / {w['limit']:,}",12,PURPLE).pack(side="right")
+            meter(self.detail,percent(w["used"],w["limit"]),PURPLE)
+            # The inspector's sparkline mirrors links in the full Capture graph.
+            g = tk.Canvas(self.detail,width=230,height=36,bg=PANEL,highlightthickness=0)
+            g.pack(fill="x",pady=4)
+            for j,c in enumerate(r["claims"][:7]):
+                x = 50+j*28
+                g.create_line(13,18,x,8+j%2*20,fill="#3c647e",width=1.5)
+                g.create_oval(x-4,4+j%2*20,x+4,12+j%2*20,fill=MINT if c["hash"] else CYAN,outline="")
+            g.create_oval(6,11,20,25,fill=PURPLE,outline="")
+            if not r["claims"]:
+                g.create_text(32,18,anchor="w",text="No linked artifacts",fill=MUTED,font=(UI_FONT,-11))
+            row = strip(self.detail, (0,6))
+            for title in ("Budget","Capture","Chronicle"):
+                button(row,title,lambda t=title:self.show(t)).pack(side="left",expand=True,fill="x")
+            button(self.detail,"Review record   →",lambda:self.show("Context"),True).pack(fill="x")
+
+        def sort_table(self,key):
+            self.sorting=(key,not self.sorting[1] if self.sorting[0]==key else False)
+            self.render_index()
+
+        def render_index(self):
+            self.filter_text=self.filter_var.get()
+            q=self.filter_text.casefold().strip()
+            children=self.table.get_children()
+            if children:
+                self.table.delete(*children)
+            key, reverse = self.sorting
+            def order(f):
+                if key in ("used","limit"):
+                    return f["wallet"][key]
+                return SEVERITIES.index(f["severity"]) if key=="severity" else f[key]
+            found=[f for f in self.groups if q in (f["path"]+" "+f["owner"]).casefold()]
+            for f in sorted(found,key=order,reverse=reverse):
+                w=f["wallet"]
+                self.table.insert("","end",iid=f["id"],values=(short(f["path"],85),f["severity"],f["count"],
+                                  str(f["coverage"])+"%",short(f["owner"] or "—",24),f"{w['used']:,}",f"{w['limit']:,}"))
+            self.index_count.config(text=f"File index   ·   {len(found):,}")
+            if self.table.exists(str(self.active)):
+                self.table.selection_set(str(self.active))
+                self.table.see(str(self.active))
+
+        def table_pick(self,event=None):
+            sel=self.table.selection()
+            if sel and int(sel[0])!=self.active:
+                self.index=self.groups[int(sel[0])]["idx"][0]
+                self.refresh_map()
+
+        def pick_tile(self, key):
+            self.index=self.groups[int(key)]["idx"][0]
+            if self.paint is not None:
+                self.apply_paint([int(key)])
+            self.refresh_map()
+
+        def region(self, keys):
+            ids=[int(k) for k in keys]
+            if not ids:
+                return
+            if self.paint is not None:
+                if messagebox.askyesno("Apply allowances",f"Set {len(ids)} files to {self.paint:,} tokens each?",parent=self):
+                    self.apply_paint(ids)
+                    self.refresh_map()
+            else:
+                for i in ids:
+                    for j in self.groups[i]["idx"]:
+                        self.p["records"][j]["pinned"]=True
+                self.commit(f"Pinned records across {len(ids)} files")
+
+        def apply_paint(self,ids):
+            try:
+                paint_wallets(self.p,ids,self.paint)
+                self.commit(f"Set {len(ids)} allowances to {self.paint:,} tokens")
+            except ValueError as e:
+                self.notify(str(e))
+
+        def start_paint(self, amount):
+            self.paint=int(amount)
+            self.layer="Usage"
+            self.t=len(self.p["snapshots"])
+            self.show("Atlas")
+            self.notify("Paint mode   /   Click a block or Shift-drag a region. Press Escape to stop.")
+
+        def stop_paint(self):
+            if self.paint is not None:
+                self.paint=None
+                self.show("Atlas")
+                self.notify("Paint mode off")
+
+        def toggle_paint(self):
+            if self.paint is not None:
+                return self.stop_paint()
+            n=simpledialog.askinteger("Token brush","Set this many tokens per selected file",parent=self,
+                                       initialvalue=self.p["paintSize"],minvalue=0,maxvalue=self.p["total"])
+            if n is not None:
+                self.p["paintSize"]=n
+                self.start_paint(n)
+
+
+        def get_snap(self):
+            snaps = self.p["snapshots"]
+            return snaps[self.t] if 0 <= self.t < len(snaps) else None
+
+        def snapshot(self):
+            if not self.ensure_draft():
+                return
+            name = simpledialog.askstring("Capture milestone", "Milestone name", parent=self,
+                                          initialvalue=f"Review {len(self.p['snapshots'])+1}")
+            if not name or not name.strip():
+                return
+            rev = simpledialog.askstring("Revision label", "Commit SHA or revision label (optional)",
+                                          parent=self,initialvalue=self.p.get("revision",""))
+            if rev is None:
+                return
+            try:
+                snap=freeze({**self.p,"revision":rev}, name.strip())
+                self.p["revision"]=rev
+                self.p["snapshots"].append(snap)
+                self.t=len(self.p["snapshots"])
+                self.commit("Captured milestone · "+name)
+                self.show(self.page,force=True)
+            except ValueError as e:
+                messagebox.showerror("Cannot create milestone",str(e),parent=self)
+
+        def timeline_controls(self,where):
+            snaps=self.p["snapshots"]
+            if not snaps:
+                label(where,"Capture a milestone to start the timeline.",12,MUTED).pack(side="left")
+                return
+            self.playbutton=button(where,"Play",self.play)
+            self.playbutton.pack(side="left",padx=(0,9))
+            self.stamp_label=label(where,"",12,CYAN,True,width=28)
+            self.stamp_label.pack(side="left")
+            self.slider=tk.Scale(where,from_=0,to=len(snaps),resolution=1,orient="horizontal",
+                                bg=BG,fg=MINT,activebackground=MINT,troughcolor=EDGE,
+                                highlightthickness=0,showvalue=0,bd=0,sliderlength=17)
+            self.slider.set(self.t)
+            self.slider.pack(side="left",fill="x",expand=True,padx=10)
+            self.slider.bind("<ButtonRelease-1>",lambda e:self.seek(self.slider.get()))
+            self.slider.bind("<KeyRelease>",lambda e:self.seek(self.slider.get()))
+            button(where,"Current",lambda:self.seek(len(snaps))).pack(side="right")
+            self.stamp_text()
+
+        def stamp_text(self):
+            snap=self.get_snap()
+            self.stamp_label.configure(text=short(snap["name"]+"  /  "+snap.get("revision","") if snap else "Current workspace",29))
+
+        def seek(self,i,playing=False):
+            if not playing:
+                self.cancel_play()
+                self.playbutton.configure(text="Play")
+            self.t=int(i)
+            self.slider.set(self.t)
+            self.stamp_text()
+            if self.page=="Atlas":
+                if self.layer not in ("Severity","Coverage"):
+                    self.layer="Coverage"
+                    for k,b in self.layer_buttons.items():
+                        b.configure(fg=MINT if k==self.layer else FG,bg="#1c2a3f")
+                self.paint=None
+                self.paint_btn.config(text="Paint")
+                self.refresh_map()
+                self.notify("History changes the terrain and file index. Counters and inspector show current values.")
+            else:
+                self.compare_panel()
+
+        def play(self):
+            if self.tick is not None:
+                self.cancel_play()
+                self.playbutton.config(text="Play")
+                return
+            def step(i):
+                self.tick=None
+                self.seek(i,True)
+                if i<len(self.p["snapshots"]):
+                    self.tick=self.after(1550,lambda:step(i+1))
+                else:
+                    self.playbutton.config(text="Play")
+            self.playbutton.config(text="Pause")
+            step(0 if self.get_snap() is None else self.t)
+
+        def chronicle(self):
+            bar=strip(self.body,(0,12))
+            button(bar,"Compare new report",self.new_revision).pack(side="left")
+            button(bar,"Replay activity",self.replay_events).pack(side="left",padx=6)
+            button(bar,"Restore selected state",self.restore_snapshot).pack(side="right")
+            button(bar,"Save milestone",self.save_snapshot).pack(side="right",padx=6)
+            snaps=self.p["snapshots"]
+            if snaps and self.t==len(snaps):
+                self.t-=1
+            self.timeline_controls(strip(self.body,(0,12)))
+            self.comparison=strip(self.body)
+            self.compare_panel()
+            box=panel(self.body)
+            box.pack(fill="x",pady=(13,0))
+            label(box,"Activity   /   latest 150 actions",15,FG,True).pack(fill="x",pady=(0,10))
+            table=ttk.Treeview(box,show="headings",columns=("Time (UTC)","Record","Action"),height=10)
+            for k,w in (("Time (UTC)",160),("Record",92),("Action",500)):
+                table.heading(k,text=k,anchor="w")
+                table.column(k,width=w,stretch=k=="Action")
+            sb=ttk.Scrollbar(box,orient="vertical",command=table.yview)
+            table.configure(yscrollcommand=sb.set)
+            sb.pack(side="right",fill="y")
+            table.pack(fill="x")
+            for e in self.p["history"][:150]:
+                table.insert("","end",values=(e["at"][:19].replace("T"," "),e["id"],short(e["text"],130)))
+
+        def compare_panel(self):
+            clear(self.comparison)
+            snap=self.get_snap()
+            p=self.p
+            r=self.r
+            previous=None
+            if snap:
+                text=f"{snap['name']}  ·  {snap['at'][:19]}  ·  SHA-256  {snap['digest'][:20]}…"
+                if "state" in snap:
+                    try:
+                        previous=thaw(snap)["records"][self.index]
+                    except (ValueError, KeyError, TypeError, zlib.error, IndexError):
+                        text="Milestone data could not be read"
+            else:
+                text="Current state  /  Select an earlier milestone to compare review decisions."
+            label(self.comparison,short(text,110),12,MUTED).pack(fill="x",pady=(3,10))
+            row=strip(self.comparison)
+            for i,rec in enumerate((previous,r)):
+                row.columnconfigure(i,weight=1,uniform="rev")
+                box=panel(row)
+                box.grid(row=0,column=i,padx=(0,6) if i==0 else (6,0),sticky="nsew")
+                label(box, "THEN" if not i else "NOW",11,CYAN if not i else MINT,True).pack(fill="x")
+                if rec:
+                    title=f"{rec['severity']}    /    {rec['status']}    /    {len(rec['claims'])} linked"
+                    words="\n\n".join([rec["title"],"Owner   ·   "+(rec["owner"] or "Unassigned"),
+                                 rec["summary"] or "No review summary",rec["notes"] or "No decision yet"])
+                elif snap:
+                    title=snap["status"][self.index]
+                    words="Legacy count-only milestone. Linked items · "+str(snap["evidence"][self.index])
+                else:
+                    title="No milestone selected"
+                    words="Use the slider to choose an earlier state."
+                label(box,title,14,FG,True).pack(fill="x",pady=8)
+                content=tk.Text(box,wrap="word",height=9,width=35,font=(UI_FONT,-13),bg=DEEP,fg=FG,
+                                highlightthickness=0,padx=12,pady=10,bd=0)
+                content.insert("1.0",words)
+                content.config(state="disabled")
+                content.pack(fill="both",expand=True)
+
+        def save_snapshot(self):
+            snap=self.get_snap()
+            if snap is None:
+                return self.notify("Choose a milestone first.")
+            if messagebox.askyesno("Export milestone","This unencrypted file contains the captured review state. Save a trusted copy?",parent=self):
+                self.write_file("milestone.json",_data_bytes(snap))
+
+        def restore_snapshot(self):
+            snap=self.get_snap()
+            if not snap:
+                return self.notify("Choose an earlier milestone.")
+            if not messagebox.askyesno("Restore milestone","Take a recovery milestone, then restore the selected state?", parent=self):
+                return
+            try:
+                old=thaw(snap)
+                saved=freeze(self.p,"Before restore")
+                old["snapshots"]=self.p["snapshots"]+[saved]
+                old["history"]=self.p["history"]
+                self.load_session(validate_project(old),True)
+                self.commit("Restored "+snap["name"])
+            except (ValueError,TypeError,KeyError,zlib.error) as e:
+                messagebox.showerror("Cannot restore",str(e),parent=self)
+
+        def new_revision(self):
+            path=filedialog.askopenfilename(title="Choose next report for the same record set",parent=self)
+            if not path:
+                return
+            try:
+                incoming=load_report(Path(path))
+                rows=compare_revision(self.p,incoming)
+                rev=simpledialog.askstring("Compare imported revision",
+                    "Apply reported severity labels from this revision?\nA milestone will preserve the current state.\n"
+                    "Current review decisions and original text stay in place.",
+                    initialvalue=incoming.get("revision") or Path(path).name,parent=self)
+                if not rev:
+                    return
+                changed=sum(a["severity"]!=b["severity"] for a,b in zip(self.p["records"],rows))
+                snap=freeze(self.p,self.p.get("revision") or "Before revision import")
+                self.p["snapshots"].append(snap)
+                self.p.update(revision=rev,revisionHash=incoming["sourceHash"])
+                for row,new in zip(self.p["records"],rows):
+                    if new["severity"]!=row["severity"]:
+                        row.update(severity=new["severity"],approved=False)
+                    if row.get("reportedStatus")!=new["status"]:
+                        row["approved"]=False
+                    row["reportedStatus"]=new["status"]
+                self.t=len(self.p["snapshots"])
+                self.commit(f"Updated {changed} reported levels · {rev}")
+                self.show("Chronicle")
+            except (OSError,ValueError) as exc:
+                messagebox.showerror("Cannot compare",str(exc),parent=self)
+
+        def replay_events(self):
+            events=list(reversed(self.p["history"]))
+            if not events:
+                return
+            win=tk.Toplevel(self)
+            win.title("Activity replay")
+            win.configure(bg=PANEL,padx=22,pady=22)
+            info=label(win,"",13,CYAN,True)
+            info.pack(fill="x")
+            detail=label(win,"",16,FG,True,width=54,wraplength=550)
+            detail.pack(fill="x",pady=14)
+            seq=tk.Scale(win,from_=0,to=max(0,len(events)-1),orient="horizontal",bg=PANEL,fg=FG,
+                         bd=0,highlightthickness=0,troughcolor=DEEP,showvalue=0)
+            seq.pack(fill="x")
+            playing=[True]
+            def draw(i):
+                e=events[int(i)]
+                info.configure(text=f"{int(i)+1} / {len(events)}     {e['at'][:19]}     {e['id']}")
+                detail.configure(text=short(e["text"],260))
+            def advance():
+                i=seq.get()
+                if playing[0] and i+1<len(events):
+                    seq.set(i+1)
+                win.after(1200,advance)
+            def toggle():
+                playing[0]=not playing[0]
+                control.config(text="Pause" if playing[0] else "Resume")
+            seq.config(command=draw)
+            control=button(win,"Pause",toggle)
+            control.pack(pady=10)
+            draw(0)
+            win.after(1200,advance)
+
+
+        def write_file(self,suggested,data):
+            path=filedialog.asksaveasfilename(parent=self,title="Export local file",initialfile=suggested,
+                                              defaultextension=Path(suggested).suffix)
+            if path:
+                try:
+                    if Path(path) in (self.autosave_path,self.progress_path):
+                        raise ValueError("Select a different file from the automatic outputs.")
+                    atomic_write(Path(path),data)
+                    self.notify("Saved "+path)
+                except (OSError,ValueError) as exc:
+                    messagebox.showerror("Could not export",str(exc),parent=self)
+
+        def reports(self):
+            p=self.p
+            checks=section_metrics(p)
+            box=panel(self.body,16)
+            box.pack(fill="x",pady=(0,14))
+            label(box,"Documentation review",17,FG,True).pack(anchor="w")
+            label(box,f"{len(checks['evidence']):,} linked items    /    {len(checks['ownersMissing']):,} unassigned    /    "
+                      f"{len(checks['testReceiptsMissing']):,} without test receipts    /    {len(checks['disagreements']):,} conflicts",
+                  13,MUTED).pack(fill="x",pady=9)
+            if checks["disagreements"]:
+                r_id,issue=checks["disagreements"][0]
+                button(box,f"{r_id}   ·   {issue}   →",lambda:self.show("Orchestra",int(r_id[3:])-1)).pack(anchor="w")
+            box=strip(self.body)
+            formats=[
+                ("summary","Printable overview","Totals only. Save to PDF from the print dialog.","progress.html"),
+                ("markdown","Review decisions","Paths, owners and review notes in Markdown.","review.md"),
+                ("json","Full review JSON","Records, evidence metadata and saved assessments.","records.json"),
+                ("sarif","SARIF 2.1.0","Reported levels, review status and file references.","review.sarif"),
+                ("receipts","File receipts","Hashes and record IDs without file paths.","receipts.json"),
+                ("ledger","Usage ledger","Token charges by file and review section.","usage.csv"),
+                ("log","Activity log","Up to 1,500 timestamped project events.","activity.json"),
+                ("index","Evidence index","Quality checks, disagreements and artifact links.","evidence-index.json"),
+                ("pack","Approved handoff","Approved closed records and your glossary.","approved-notes.json"),
+                ("tests","Test manifest","Metadata and digests for existing test results.","test-manifest.json")]
+            for i,(kind,title,desc,name) in enumerate(formats):
+                box.columnconfigure(i%2,weight=1,uniform="exports")
+                card=panel(box)
+                card.grid(row=i//2,column=i%2,sticky="nsew",padx=(0,7) if i%2==0 else (7,0),pady=(0,12))
+                line=strip(card)
+                button(line,"Export",lambda k=kind,n=name:self.export(k,n)).pack(side="right")
+                label(line,title,15,FG,True).pack(side="left")
+                label(card,desc,12,MUTED,wraplength=390).pack(anchor="w",pady=6)
+            self.handoff_controls()
+
+        def handoff_controls(self):
+            box=panel(self.body)
+            box.pack(fill="x",pady=(8,6))
+            r=self.r
+            label(box,"Offline handoff   /   "+r["id"]+"   ·   "+short(r["path"]),15,FG,True).pack(fill="x")
+            label(box,"Approval applies to the current review. Changes to the decision, owner, severity, reviews or evidence invalidate it.",
+                  12,MUTED,wraplength=790).pack(anchor="w",pady=8)
+            row=strip(box)
+            valid=r.get("approved") and approval_digest(r)==r.get("approvalDigest")
+            button(row,"Withdraw approval" if valid else "Approve handoff",self.approve,True).pack(side="left")
+            button(row,"Open context",lambda:self.show("Context")).pack(side="left",padx=7)
+            button(row,"Find record",self.palette).pack(side="left",padx=(0,7))
+            button(row,"Add glossary term",self.glossary).pack(side="left")
+            label(row,f"{len(reviewed_pack(self.p)['entries'])} approved",12,CYAN,True).pack(side="right")
+
+        def approve(self):
+            r=self.r
+            if r.get("approved") and r.get("approvalDigest")==approval_digest(r):
+                r["approved"]=False
+                self.commit("Withdrew handoff approval")
+            else:
+                if r["status"] not in CLOSED or not r["notes"].strip():
+                    return self.notify("Record a decision and close the review in Context first.")
+                if disagreements(r):
+                    return self.notify("Resolve the structured disagreements before approving this record.")
+                if not messagebox.askyesno("Approve local handoff",short(r["summary"],200)+"\n\n"+short(r["notes"],360)+
+                        "\n\nInclude this record in the next approved handoff export?",parent=self):
+                    return
+                r.update(approved=True, approvalDigest=approval_digest(r))
+                self.commit("Approved record for local handoff")
+            self.show(self.page)
+
+        def glossary(self):
+            key=simpledialog.askstring("Project glossary","Term for the handoff glossary",parent=self)
+            if not key or not key.strip():
+                return
+            terms=self.p.setdefault("glossary",{})
+            text=simpledialog.askstring("Project glossary","Definition (leave empty to remove)",parent=self,
+                                        initialvalue=terms.get(key,""))
+            if text is None:
+                return
+            if text.strip():
+                terms[key]=text
+            else:
+                terms.pop(key,None)
+            self.commit("Updated project glossary")
+
+        def export(self,kind,name):
+            p=self.p
+            if kind=="pack":
+                pack=reviewed_pack(p)
+                if not pack["entries"]:
+                    return self.notify("Approve at least one closed record for this export.")
+                if not messagebox.askyesno("Review handoff",f"Include {len(pack['entries'])} approved decisions, "
+                        f"receipt hashes and {len(pack['glossary'])} glossary terms?",parent=self):
+                    return
+                data=_data_bytes(pack)
+            elif kind=="index":
+                data=_data_bytes(section_metrics(p))
+            elif kind=="tests":
+                tests=[e for e in section_metrics(p)["evidence"] if e["kind"]=="Test result"]
+                data=_data_bytes(dict(revision=p.get("revision",""),results=tests,
+                                note="Imported artifacts only. No tests run by this export."))
+            else:
+                data=export_bytes(p,kind)
+            self.write_file(name,data)
+
+        def auto_output(self,mode):
+            is_save=mode=="session"
+            if is_save and self.autosave_path:
+                self.autosave_path=None
+            elif not is_save and self.progress_path:
+                self.progress_path=None
+            else:
+                if is_save and not messagebox.askyesno("Plaintext autosave",
+                        "Keep a separate unencrypted session copy? This includes saved reviews and all evidence metadata.",parent=self):
+                    return
+                path=filedialog.asksaveasfilename(parent=self,title="Choose automatic output",
+                           initialfile="autosave.studio.json" if is_save else "progress.html")
+                if not path:
+                    return
+                if Path(path) in (self.autosave_path,self.progress_path):
+                    return self.notify("Use different files for the two outputs.")
+                if is_save:
+                    self.autosave_path=Path(path)
+                else:
+                    self.progress_path=Path(path)
+                self.write_updates()
+            self.show("Settings")
+
+        def settings(self):
+            box=panel(self.body,18)
+            box.pack(fill="x")
+            label(box,"Terrain and workspace",17,FG,True).pack(fill="x")
+            line=strip(box,12)
+            values={}
+            for k,title in (("hatch","Hatch disputed or incomplete tiles"),("size","Use recorded file size for height"),
+                            ("compact","Compact layout")):
+                v=tk.BooleanVar(master=self,value=self.prefs[k])
+                values[k]=v
+                tk.Checkbutton(line,text=title,variable=v,font=(UI_FONT,-13),bg=PANEL,fg=FG,
+                        activebackground=PANEL,activeforeground=MINT,selectcolor=DEEP).pack(side="left",padx=6)
+            label(box,"Gradient midpoint    /    shift contrast for numeric layers",12,MUTED).pack(anchor="w")
+            slider=tk.Scale(box,from_=10,to=90,orient="horizontal",fg=MINT,bg=PANEL,troughcolor=DEEP,
+                            highlightthickness=0,bd=0,activebackground=CYAN)
+            slider.set(self.p.get("midpoint",50))
+            slider.pack(fill="x",pady=(0,9))
+            def apply():
+                self.prefs.update({k:v.get() for k,v in values.items()})
+                self.prefs["layer"]=self.layer
+                self.p.update(midpoint=slider.get(),layout=self.prefs.copy())
+                self.commit("Saved layout in project")
+                self.show("Atlas")
+            button(box,"Apply display settings",apply,True).pack(anchor="w")
+            box=panel(self.body,18)
+            box.pack(fill="x",pady=14)
+            label(box,"Local automation",17,FG,True).pack(fill="x")
+            label(box,"Optional session outputs refresh after saved review actions. Opening another project stops both. "
+                      "A manual encrypted backup is independent of these files.",13,MUTED,wraplength=810).pack(anchor="w",pady=8)
+            row=strip(box)
+            button(row, "Stop autosave" if self.autosave_path else "Enable plaintext autosave",
+                   lambda:self.auto_output("session")).pack(side="left")
+            button(row, "Stop progress output" if self.progress_path else "Auto-update progress HTML",
+                   lambda:self.auto_output("progress")).pack(side="left",padx=9)
+            button(row,"Open sample",self.reopen_sample).pack(side="right")
+            button(row,"Rename",self.rename).pack(side="right",padx=9)
+            box=panel(self.body,18)
+            box.pack(fill="x")
+            label(box,"Offline   /   No provider connections",16,MINT,True).pack(fill="x")
+            label(box,"Ctrl or Cmd + K   Find record or command      ·      I   Import      ·      O   Open      ·      S   Save      ·      M   Milestone",
+                  12,FG,wraplength=810).pack(anchor="w",pady=10)
+            label(box,"Select a tile to inspect its records. Shift-drag to pin a region, or apply a budget while painting. "
+                      "Escape ends paint mode. Size uses report metadata only. A minimum height indicates an absent size. "
+                      "Disagreement checks compare explicit labels. No model calls, source execution or cloud provisioning take place.",
+                      13,MUTED,wraplength=820).pack(anchor="w")
+            label(box,"Source   /   "+short(self.p["origin"],100),12,CYAN).pack(anchor="w",pady=(12,6))
+            if self.p["sourceHash"]:
+                label(box,self.p["sourceHash"],12,MUTED).pack(anchor="w")
+                button(box,"Verify original report",self.verify_source).pack(anchor="w",pady=7)
+
+        def verify_source(self):
+            path=filedialog.askopenfilename(parent=self,title="Reselect the original report")
+            if path:
+                try:
+                    same=artifact_digest(Path(path))["hash"]==self.p["sourceHash"]
+                    self.notify("Source hash matches." if same else "The selected file differs from the imported report.")
+                except (OSError,ValueError) as e:
+                    self.notify(str(e))
+
+        def reopen_sample(self):
+            if self.can_replace():
+                self.load_session(sample_project())
+
+        def rename(self):
+            name=simpledialog.askstring("Project name","Display name",initialvalue=self.p["name"],parent=self)
+            if name and name.strip():
+                self.p["name"]=name.strip()
+                self.commit("Renamed project")
+                self.side_menu()
+
+
+    def regression_capsule(target):
+        """Run only the built-in synthetic review tests in a temporary directory."""
+        import subprocess
+        import zipfile
+        script=Path(__file__).resolve()
+        if target.exists():
+            raise ValueError("Choose a new filename for the regression capsule.")
+        with tempfile.TemporaryDirectory(prefix="daybreak-check-") as scratch:
+            run=subprocess.run([sys.executable,"-I",str(script),"--studio","--self-test"],
+                               cwd=scratch, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, check=False, timeout=180)
+        manifest=dict(format="daybreak.studio.test.v1", at=stamp(), exitCode=run.returncode,
+                      python=platform.python_version(), os=platform.system(), tk=tk.TkVersion,
+                      sourceSHA256=hashlib.sha256(script.read_bytes()).hexdigest(),
+                      stdoutSHA256=hashlib.sha256(run.stdout).hexdigest(),
+                      stderrSHA256=hashlib.sha256(run.stderr).hexdigest(),
+                      reproduce="python3 -I main.py --studio --self-test")
+        with zipfile.ZipFile(target,"x",compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.json",_data_bytes(manifest))
+            archive.writestr("stdout.log",run.stdout)
+            archive.writestr("stderr.log",run.stderr)
+        print("Test capsule:",target,"· exit",run.returncode)
+        return run.returncode
+
+
+    def studio_checks():
+        """Portable application tests using exclusively synthetic inputs. No display required."""
+        def check(ok, name):
+            if not ok:
+                raise RuntimeError("Check failed: "+name)
+            print("PASS  "+name)
+        def rejected(callback):
+            try:
+                callback()
+            except ValueError:
+                return True
+            return False
+        p=sample_project()
+        check(decode_project(encode_project(p))==p, "project round trip")
+        check(len(aggregate(p))==42, "file grouping")
+        check(len(parse_report(export_bytes(p,"sarif").decode(),"demo.sarif"))==42, "SARIF round trip")
+        check(len(parse_report(export_bytes(p,"json").decode(),"demo.json"))==42, "review JSON")
+        check(rejected(lambda:parse_report("invalid","review.json")), "malformed report")
+        check(len(parse_report(json.dumps([{"title":"Example"}]*5000),"x.json"))==5000, "5,000 records")
+        check(rejected(lambda:paint_wallets(p,[0,1],p["total"])), "budget limits")
+        w=p["wallets"][0]
+        w0=w["used"]
+        _budget_log(p,p["records"][0],10,4,3,"Synthetic task","Documentation")
+        check(w["used"]==w0+14 and p["ledger"][0]["citation"]=="DB-0001·01","token ledger")
+        check(sum(_BUDGET_PLAN.values())==180000, "operation plan")
+        check(len(thaw(p["snapshots"][0])["records"])==42, "restore milestone")
+        altered=copy.deepcopy(p["snapshots"][0])
+        altered["name"]="Different label"
+        check(rejected(lambda:thaw(altered)), "milestone integrity")
+        check(disagreements(p["records"][5]),"review disagreement")
+        record=p["records"][1]
+        record.update(approved=True,approvalDigest=approval_digest(record))
+        check(len(reviewed_pack(p)["entries"])==1,"approved exports")
+        record["notes"]="Changed"
+        check(not reviewed_pack(p)["entries"],"invalidate stale approvals")
+        text="# Section\n"+"Example. "*550
+        check("".join(review_parts({"detail":text}))==text,"lossless sections")
+        for kind in ("summary","markdown","log","ledger","receipts"):
+            check(export_bytes(p,kind),kind+" export")
+        check(len(compare_revision(p,p))==42,"revision matching")
+        check(len([tile(aggregate(p)[0],k,False,50000) for k in LAYERS])==7,"color layers")
+        try:
+            import cryptography
+        except ImportError:
+            print("SKIP  optional encrypted backup (cryptography is unavailable)")
+        else:
+            data=encode_project(p,"example test only")
+            check(decode_project(data,"example test only")==p, "encrypted backup")
+            check(rejected(lambda:decode_project(data,"incorrect")), "wrong passphrase")
+        return 0
+
+
+    def studio_entry(argv):
+        parser=argparse.ArgumentParser(prog="main.py --studio",description="Native offline review of existing reports.")
+        parser.add_argument("report",nargs="?",type=Path,help="Existing JSON, SARIF, Markdown or text report")
+        parser.add_argument("--self-test",action="store_true",help="Run synthetic application checks without a display")
+        parser.add_argument("--capsule",type=Path,help="Write a ZIP of synthetic Studio checks, logs and a version manifest")
+        args=parser.parse_args(argv)
+        if args.capsule:
+            try:
+                return regression_capsule(args.capsule)
+            except (OSError,ValueError) as exc:
+                parser.error(str(exc))
+        if args.self_test:
+            return studio_checks()
+        try:
+            project=load_report(args.report) if args.report else None
+            app=Studio(project)
+            app.mainloop()
+            return 0
+        except (ValueError,OSError,tk.TclError) as exc:
+            print(f"Review Studio could not start: {exc}",file=sys.stderr)
+            return 2
+
+    raise SystemExit(studio_entry(sys.argv[2:]))
+
+
+# ── Original command modes ───────────────────────────────────────────────────
 VERSION = "4.1.0"
 MAX_FILE_BYTES = 1_000_000
 DEFAULT_MAX_FILES = 25_000
