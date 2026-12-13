@@ -444,6 +444,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             return [dict(path=str(filename), title=str(filename), detail=text.removeprefix("\ufeff"),
                          severity="Unknown", line=0, rule="", owner="", status="Open", sourceId="")]
         doc = _data_json(text)
+        if isinstance(doc,dict) and (doc.get("encrypted")=="daybreak.v1" or
+                  {"records","wallets","snapshots","history","sourceHash"}.issubset(doc)):
+            raise ValueError("This is a Studio workspace. Use Open or --project to keep its saved review history.")
         rows, expanded = [], 0
         revisions = set()
 
@@ -599,6 +602,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                       and type(job.get("paused")) is bool, "planned job")
         loop_validate(p)
         reading_validate(p)
+        validate_sections(p)
+        gradient_validation(p)
         muse_validate(p)
         return p
 
@@ -702,7 +707,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
     MINT, CYAN, GOLD, ORANGE, RED, PURPLE, SILVER = (
         "#58e5b5", "#61c9f7", "#f3c164", "#fb915a", "#fa5777", "#b899ff", "#95a4bc"
     )
-    LAYERS = ("Severity", "Coverage", "Evidence", "Usage", "Ownership", "Decisions", "Repetition")
+    LAYERS = ("Severity", "Coverage", "Evidence", "Usage", "Ownership", "Decisions", "Repetition", "Reading", "Combined")
     LAYOUTS = ("Comfortable", "Compact")
     BG, PANEL, DEEP, EDGE, FG, MUTED = "#090f18", "#101a28", "#0c1420", "#263444", "#e5edf8", "#94a8c1"
     PAGES = ("Atlas", "Budget", "Context", "Capture", "Orchestra", "Muse", "Infinity Loop", "Chronicle", "Reports", "Settings")
@@ -818,7 +823,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         return notes
 
 
-    def aggregate(p, snapshot=None):
+    def aggregate(p, snapshot=None, read_ids=None, partial=None):
+        if read_ids is None:
+            read_ids = reading_current(p)
+        if partial is None:
+            partial = current_sections(p)
         groups = {w["path"]: [] for w in p["wallets"]}
         for idx, r in enumerate(p["records"]):
             groups[r["path"]].append(idx)
@@ -843,15 +852,16 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             status = ("Conflict" if conflicts else "Resolved" if all(s == "Resolved" for s in statuses)
                       else "Accepted" if closed == len(rs) else "Critical" if severity == "Critical"
                       else "Unknown" if severity == "Unknown" else "Incomplete" if count == 0 else "Pending")
-            result.append(dict(path=path, idx=indices, id=str(wi), wallet=w,
+            reading = 100*sum(record_read_fraction(r["id"],read_ids,partial) for r in rs)/len(rs)
+            result.append(dict(reading=reading,path=path, idx=indices, id=str(wi), wallet=w,
                                severity=severity, status=status, conflicts=conflicts, count=count,
                                quality=quality, coverage=percent(closed, len(rs)), owner=", ".join(owners),
                                repeated=repeated[path], size=max((r.get("fileSize", 0) for r in rs), default=0)))
         return result
 
 
-    def tile(f, layer, active, maximum, midpoint=50, hatch=False, by_size=False):
-        w = f["wallet"]
+    def tile(f, layer, active, maximum, midpoint=50, hatch=False, by_size=False,
+             palette="Studio",elevation="Metric"):
         rank = SEVERITIES.index(f["severity"])
         if layer == "Severity":
             value = (1, .78, .58, .34, .19, .09)[rank]
@@ -862,25 +872,30 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                          Unknown=SILVER, Incomplete=GOLD, Pending=ORANGE)[f["status"]]
             label, value = f["status"], .25 + .65*f["coverage"]/100
         elif layer == "Ownership":
-            palette = [MINT, CYAN, PURPLE, GOLD, "#7f9aff", "#de87cb", "#57d7dd"]
-            color = palette[zlib.crc32(f["owner"].encode()) % len(palette)] if f["owner"] else SILVER
+            owner_colors = [MINT, CYAN, PURPLE, GOLD, "#7f9aff", "#de87cb", "#57d7dd"]
+            color = owner_colors[zlib.crc32(f["owner"].encode()) % len(owner_colors)] if f["owner"] else SILVER
             value, label = (.64 if f["owner"] else .15), (f["owner"] or "Unassigned")
+        elif layer == "Combined":
+            color = gradient_pair(f["coverage"],f["quality"],midpoint,palette)
+            value = f["coverage"]/100
+            label = f"{f['coverage']}% closed   ·   {f['quality']}% documented"
         else:
-            score, end, unit = {"Coverage": (f["coverage"], MINT, "closed"),
-                                "Usage": (percent(w["used"], w["limit"]), PURPLE, "used"),
-                                "Repetition": (percent(f["repeated"], w["used"]), ORANGE, "logged repeat tokens"),
-                                "Evidence": (f["quality"], CYAN, "documented")}[layer]
-            value = min(1, score/100)
-            m = midpoint/100
-            light = value/(2*m) if value <= m else .5 + (value-m)/(2*(1-m))
-            color = blend("#34435c", end, light)
-            label = f"{score}% {unit}"
+            score = metric_percent(f,layer)
+            value = min(1,score/100)
+            color = gradient_color(layer,score,midpoint,palette)
+            label = f"{score:.1f}% {GRADIENT_LABELS[layer]}"
         out = dict(id=f["id"], label=filename(f["path"]), group=directory(f["path"]),
                    value=value, color=color, selected=active, desc=label,
                    uncertain=hatch and (f["conflicts"] or not f["count"] or f["severity"] == "Unknown"))
-        if by_size:
+        if by_size or elevation=="File size":
             out["height"] = math.sqrt(f["size"]/maximum) if maximum and f["size"] else .04
             out["desc"] += f" · {f['size']:,} B" if f["size"] else " · no size recorded"
+        elif elevation=="Flat":
+            out["height"] = 0
+        elif elevation in GRADIENT_METRICS:
+            amount = metric_percent(f,elevation)
+            out["height"] = min(1,amount/100)
+            out["desc"] += f"   ·   Height {elevation.lower()} {amount:.1f}%"
         return out
 
 
@@ -979,6 +994,150 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         return {"recordCount":len(project["records"]), "disagreements":warnings,"evidence":links,
                 "ownersMissing":[r["id"] for r in project["records"] if not r["owner"]],
                 "testReceiptsMissing":[r["id"] for r in project["records"] if not quality_fields(r)[4]]}
+
+
+    # Perceptual color ramps for documentation metrics. Stops use OKLab × 100.
+    GRADIENT_PALETTES = ("Studio", "Sunset", "Contrast")
+    _GRADIENT_STOPS = {
+        "Coverage": ((35,-1,-6), (51,-6,-7), (65,-10,-2), (77,-13,5), (90,-11,8)),
+        "Evidence": ((35,1,-7), (49,3,-15), (62,-2,-15), (76,-8,-9), (90,-8,-3)),
+        "Usage": ((35,2,-7), (48,7,-13), (61,12,-16), (75,13,-10), (89,7,-5)),
+        "Repetition": ((35,4,-5), (48,12,-4), (60,17,5), (74,12,12), (90,1,15)),
+        "Reading": ((35,-2,-6), (50,-8,-3), (66,-11,7), (80,-10,14), (93,-4,13)),
+        "Sunset": ((35,5,-10), (47,12,-12), (61,18,-2), (75,11,11), (92,0,13)),
+        "Contrast": ((32,-1,-7), (47,-3,-12), (63,-5,-8), (80,-3,6), (96,-3,16)),
+    }
+    # Rows follow evidence quality. Each row spans low to high review coverage.
+    _GRADIENT_CORNERS = {
+        "Studio": ((35,1,-6), (69,-12,3), (59,11,-14), (93,-4,-2)),
+        "Sunset": ((30,4,-8), (65,16,10), (66,13,-12), (96,-1,10)),
+        "Contrast": ((31,0,-4), (75,1,14), (55,-4,-14), (97,-1,1)),
+    }
+
+
+    def _gradient_hex(lab):
+        # Inverse OKLab transform followed by the sRGB transfer curve.
+        light, a, b = (v/100 for v in lab)
+        l = (light + .3963377774*a + .2158037573*b)**3
+        m = (light - .1055613458*a - .0638541728*b)**3
+        s = (light - .0894841775*a - 1.2914855480*b)**3
+        rgb = (4.0767416621*l - 3.3077115913*m + .2309699292*s,
+               -1.2684380046*l + 2.6097574011*m - .3413193965*s,
+               -.0041960863*l - .7034186147*m + 1.7076147010*s)
+        def channel(v):
+            v = min(1, max(0, v))
+            return round(255*(12.92*v if v <= .0031308 else 1.055*v**(1/2.4) - .055))
+        return "#%02x%02x%02x" % tuple(channel(v) for v in rgb)
+
+
+    def _gradient_fraction(score, midpoint):
+        x = min(100, max(0, score))
+        pivot = min(99, max(1, midpoint))
+        return .5*x/pivot if x <= pivot else .5 + .5*(x-pivot)/(100-pivot)
+
+
+    def _gradient_mix(left, right, amount):
+        return tuple(a+(b-a)*amount for a,b in zip(left, right))
+
+
+    def gradient_color(layer, score, midpoint=50, palette="Studio"):
+        stops = _GRADIENT_STOPS[layer if palette=="Studio" else palette]
+        pos = _gradient_fraction(score, midpoint)*(len(stops)-1)
+        index = min(int(pos), len(stops)-2)
+        return _gradient_hex(_gradient_mix(stops[index], stops[index+1], pos-index))
+
+
+    def gradient_pair(coverage, evidence, midpoint=50, palette="Studio"):
+        a, b, c, d = _GRADIENT_CORNERS[palette]
+        x = _gradient_fraction(coverage, midpoint)
+        y = _gradient_fraction(evidence, midpoint)
+        return _gradient_hex(_gradient_mix(_gradient_mix(a,b,x), _gradient_mix(c,d,x), y))
+
+
+    def gradient_self_test(check):
+        layers = ("Coverage", "Evidence", "Usage", "Repetition", "Reading")
+        check(_gradient_hex((0,0,0))=="#000000" and _gradient_hex((100,0,0))=="#ffffff"
+              and _gradient_hex((50,0,0))=="#636363", "OKLab neutral lightness conversion")
+        check(all(gradient_color(k, pivot, pivot, p) == gradient_color(k, 50, 50, p)
+                  for p in GRADIENT_PALETTES for k in layers for pivot in (1, 30, 80, 99))
+              and gradient_color("Usage", 120)==gradient_color("Usage", 100), "gradient midpoint and bounds")
+        check(all(len({gradient_pair(x,y,palette=p) for x in (0,50,100) for y in (0,50,100)})==9
+                  for p in GRADIENT_PALETTES), "coverage and evidence vary independently")
+        def luminance(color):
+            def linear(i):
+                c = int(color[i:i+2],16)/255
+                return c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4
+            return .2126*linear(1) + .7152*linear(3) + .0722*linear(5)
+        light = [luminance(gradient_color("Reading", x, palette="Contrast")) for x in range(101)]
+        check(all(a<b for a,b in zip(light,light[1:])), "contrast palette rises in luminance at each percent")
+
+
+    GRADIENT_METRICS = ("Coverage","Evidence","Reading","Usage","Repetition")
+    ELEVATIONS = ("Metric","File size",*GRADIENT_METRICS,"Flat")
+    GRADIENT_LABELS = {"Coverage":"closed", "Reading":"read", "Evidence":"documented",
+                       "Usage":"of allowance", "Repetition":"of logged tokens repeated"}
+
+
+    def metric_percent(group, name):
+        if name=="Coverage":
+            return group["coverage"]
+        if name=="Evidence":
+            return group["quality"]
+        if name=="Reading":
+            return group["reading"]
+        wallet = group["wallet"]
+        if name=="Usage":
+            return percent(wallet["used"],wallet["limit"])
+        if name=="Repetition":
+            return percent(group["repeated"],wallet["used"])
+        raise ValueError("Unknown visual metric.")
+
+
+    def gradient_validation(project):
+        if (project.get("palette","Studio") not in GRADIENT_PALETTES or
+                project.get("elevation","Metric") not in ELEVATIONS):
+            raise ValueError("Unknown gradient palette or elevation.")
+
+
+    def atlas_frame(project, snapshot, read_ids, partial):
+        """Match saved review rows by identity before using their file metrics."""
+        if snapshot is None:
+            return aggregate(project,read_ids=read_ids,partial=partial)
+        if "state" not in snapshot:
+            return aggregate(project,snapshot,read_ids,partial)
+        then = thaw(snapshot)
+        def identity(p):
+            return ([(r["path"],r["id"],r["sourceId"]) for r in p["records"]],
+                    [w["path"] for w in p["wallets"]])
+        if identity(then)!=identity(project):
+            raise ValueError("The saved file index belongs to a different review.")
+        return aggregate(then)
+
+
+    def atlas_self_test(check,rejected):
+        p = sample_project()
+        data = aggregate(p)
+        first = data[0]
+        p["records"][0]["status"]="Resolved"
+        p["records"][0]["owner"]="New owner"
+        old = atlas_frame(p,p["snapshots"][0],set(),{})
+        check(old[0]["coverage"]==0 and old[0]["owner"]!=p["records"][0]["owner"]
+              and aggregate(p)[0]["coverage"]==100,"historical file metrics use the selected milestone")
+        p["records"][0]["path"]="different"
+        check(rejected(lambda:atlas_frame(p,p["snapshots"][0],set(),{})), "mismatched milestone index rejected")
+        f = dict(first,reading=25,coverage=75,quality=60)
+        dual = tile(f,"Combined",False,100,palette="Contrast",elevation="Reading")
+        check(dual["color"]==gradient_pair(75,60,50,"Contrast") and dual["height"]==.25,
+              "dual color and separate height metric")
+        check(tile(f,"Reading",False,0)["color"]==gradient_color("Reading",25)
+              and tile(f,"Usage",False,0,elevation="Flat")["height"]==0,
+              "reading gradient and flat mode")
+        check(rejected(lambda:gradient_validation({"palette":"invalid"})) and
+              rejected(lambda:gradient_validation({"elevation":[] })), "unknown gradient settings rejected")
+        p = new_project("Reading",parse_report(json.dumps([{"path":"a.md","title":"Part 1"},
+                                                           {"path":"a.md","title":"Part 2"}]),"two.json"))
+        group = aggregate(p,read_ids={"DB-0001"},partial={"DB-0002":dict(done=[0],total=2)})[0]
+        check(group["reading"]==75,"reading surface gives each record equal weight")
 
 
     # Native isometric report visualization. Every value originates in the caller's tiles.
@@ -1338,6 +1497,261 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.on_region(selected)
 
 
+    # Manual progress uses saved report sections only. Paths remain display labels.
+    DEFAULT_READER = {"points":10, "pace":200, "focus":False}
+
+
+    def validate_sections(project):
+        prefs = project.get("reader", DEFAULT_READER)
+        if not (isinstance(prefs,dict) and set(prefs)==set(DEFAULT_READER)
+                and type(prefs["points"]) is int and 9 <= prefs["points"] <= 20
+                and type(prefs["pace"]) is int and 50 <= prefs["pace"] <= 1000
+                and type(prefs["focus"]) is bool):
+            raise ValueError("Invalid reading preferences.")
+        progress = project.get("sectionProgress",{})
+        if not isinstance(progress,dict) or len(progress)>len(project["records"]):
+            raise ValueError("Invalid section progress.")
+        for key, item in progress.items():
+            if not (isinstance(key,str) and re.fullmatch("DB-[0-9]{4}",key)
+                    and 1 <= int(key[3:]) <= len(project["records"])
+                    and isinstance(item,dict) and set(item)=={"digest","total","done","next"}
+                    and isinstance(item["digest"],str) and re.fullmatch("[0-9a-f]{64}",item["digest"])
+                    and type(item["total"]) is int and 2 <= item["total"] <= 250000
+                    and type(item["next"]) is int and 0 <= item["next"] < item["total"]
+                    and isinstance(item["done"],list) and 0 < len(item["done"]) < item["total"]
+                    and all(type(i) is int and 0 <= i < item["total"] for i in item["done"])
+                    and item["done"] == sorted(set(item["done"])) and item["next"] not in item["done"]):
+                raise ValueError("Invalid section checklist.")
+
+
+    def section_source(r):
+        return _context_hash(r["detail"] or r["title"])
+
+
+    def current_sections(p):
+        # Completed records are handled by reading_stamp, which also covers subsequent review edits.
+        active = {}
+        for key,item in p.get("sectionProgress",{}).items():
+            record = p["records"][int(key[3:])-1]
+            if (item["digest"] == section_source(record) and item["total"] == len(review_parts(record))
+                    and key not in p.get("reading",{}).get("seen",{})):
+                active[key] = item
+        return active
+
+
+    def section_next(total, done, start):
+        for offset in range(total):
+            i = (start+offset) % total
+            if i not in done:
+                return i
+        return None
+
+
+    def section_minutes(words, done, pace):
+        return math.ceil(sum(n for i,n in enumerate(words) if i not in done)/pace)
+
+
+    def record_read_fraction(key, read_ids, partial):
+        if key in read_ids:
+            return 1.0
+        s = partial.get(key)
+        return len(s["done"])/s["total"] if s else 0.0
+
+
+    def section_self_test(check,rejected):
+        p = sample_project()
+        r = p["records"][0]
+        total = len(review_parts(r))
+        done = {0,total-1}
+        check(total>=3 and section_next(total,done,total-1)==1 and section_next(3,{0,1,2},2) is None,
+              "skip completed sections and wrap once")
+        key = r["id"]
+        row = dict(digest=section_source(r),total=total,done=sorted(done),next=1)
+        p["sectionProgress"] = {key:row}
+        p["reader"] = dict(points=14,pace=300,focus=True)
+        saved = decode_project(encode_project(p))
+        check(current_sections(saved)=={key:row} and thaw(freeze(p,"Reading"))["reader"]==p["reader"],
+              "reading preferences and partial progress persist")
+        r["annotations"].append(dict(chunk=1,at=stamp(),note="Editorial note"))
+        check(bool(current_sections(p)) and record_read_fraction(key,set(),current_sections(p))==2/total,
+              "adding a note preserves partial reading")
+        r["detail"] += " Replaced"
+        check(not current_sections(p), "stale document progress is ignored")
+        check(rejected(lambda:validate_sections(dict(p,reader=dict(DEFAULT_READER,pace=0)))) and
+              all(rejected(lambda:validate_sections(dict(p,sectionProgress={key:dict(row,done=marks)})))
+                  for marks in ([0,0],[1],[False],[-1],[total])), "invalid section and pace rejection")
+        check(section_minutes([301,34,400],{1},300)==3 and section_minutes([200],{0},150)==0,
+              "remaining reading time excludes completed sections")
+
+
+    # In-document navigation over the selected record's already loaded sections.
+    def _finder_matches(chunks, query, allowed, start, stop):
+        pattern = re.compile(re.escape(query), re.IGNORECASE) if query else None
+        for index in range(start, min(len(chunks), stop)):
+            if allowed is not None and index not in allowed:
+                continue
+            if pattern is None:
+                yield index, 0
+            else:
+                hit = pattern.search(chunks[index])
+                if hit:
+                    yield index, hit.start()
+
+
+    def _finder_excerpt(text, offset):
+        left = max(0, offset-18)
+        return ("…" if left else "") + short(text[left:left+140], 65)
+
+
+    class SectionFinder(tk.Toplevel):
+        """Page through matching sections without storing a second copy of the report."""
+        PAGE = 8
+
+        def __init__(self, desk):
+            super().__init__(desk)
+            self.desk, self.job = desk, None
+            self.marks = desk._marks()
+            self.notes = {n["chunk"] for n in desk.record["annotations"]}
+            self.title("Find in this record")
+            self.transient(desk.winfo_toplevel())
+            self.configure(bg=PANEL, padx=16, pady=14)
+            self.minsize(660, 445)
+            self.query = tk.StringVar(self)
+            self.scope = tk.StringVar(self, value="All sections")
+            row = strip(self)
+            label(row, "Find in this record", 17, FG, True).pack(side="left")
+            badge(row, desk.record["id"], CYAN).pack(side="right")
+            row = strip(self, (10, 6))
+            field = input_line(row, self.query)
+            field.pack(side="left", fill="x", expand=True)
+            menu = ttk.Combobox(row, values=("All sections", "Bookmarks", "Annotated", "Unread", "Read"),
+                                textvariable=self.scope, width=15, state="readonly")
+            menu.pack(side="right", padx=(8, 0))
+            self.caption = label(self, "", 12, MUTED)
+            self.caption.pack(anchor="w", pady=(0, 6))
+            cols = ("Section", "Markers", "Excerpt")
+            self.listing = ttk.Treeview(self, columns=cols, show="headings", height=self.PAGE, selectmode="browse")
+            for name, width in zip(cols, (84, 112, 474)):
+                self.listing.heading(name, text=name, anchor="w")
+                self.listing.column(name, width=width, anchor="w", stretch=name=="Excerpt")
+            self.listing.pack(fill="both", expand=True)
+            row = strip(self, (10, 0))
+            self.prev = button(row, "‹ Back", lambda: self._page(-1))
+            self.prev.pack(side="left")
+            self.next = button(row, "Next ›", lambda: self._page(1))
+            self.next.pack(side="left", padx=6)
+            self.open_btn = button(row, "Open section", self._open, True)
+            self.open_btn.pack(side="right")
+            button(row, "Close", self.destroy).pack(side="right", padx=6)
+            label(self, "Literal text within each section  ·  ↑ ↓ select  ·  Enter opens  ·  Esc closes", 11,
+                  MUTED).pack(anchor="w", pady=(8, 0))
+            for widget in (field, self.listing):
+                widget.bind("<Down>", lambda e: self._move(1))
+                widget.bind("<Up>", lambda e: self._move(-1))
+                widget.bind("<Return>", self._open)
+            self.listing.bind("<Double-Button-1>", self._open)
+            self.bind("<Escape>", lambda e: self.destroy())
+            menu.bind("<<ComboboxSelected>>", self._reset)
+            self.trace_id = self.query.trace_add("write", self._reset)
+            self._reset()
+            self.grab_set()
+            field.focus_set()
+
+        def _cancel(self):
+            if self.job is not None:
+                self.after_cancel(self.job)
+                self.job = None
+
+        def destroy(self):
+            self._cancel()
+            self.query.trace_remove("write", self.trace_id)
+            super().destroy()
+
+        def _reset(self, *_):
+            self._cancel()
+            self.results, self.offset = [], 0
+            self.term = self.query.get().strip()
+            self.allowed = {"Bookmarks": self.marks, "Annotated": self.notes, "Read":self.desk.done}.get(self.scope.get())
+            if self.scope.get()=="Unread":
+                self.allowed = set(range(len(self.desk.chunks))) - self.desk.done
+            self._render()
+            if len(self.term)>160:
+                self.caption.config(text="Enter up to 160 characters.")
+                return
+            self.caption.config(text="Searching section text…")
+            self.job = self.after(80, self._batch, 0)
+
+        def _batch(self, start):
+            chunks = self.desk.chunks
+            end = min(start+128, len(chunks))
+            self.results.extend(_finder_matches(chunks, self.term, self.allowed, start, end))
+            if end < len(chunks):
+                self.caption.config(text=f"Searching   ·   {end:,} of {len(chunks):,} sections")
+                self.job = self.after(1, self._batch, end)
+                return
+            self.job = None
+            self._render()
+
+        def _render(self, selected=0):
+            total = len(self.results)
+            for key in self.listing.get_children():
+                self.listing.delete(key)
+            shown = self.results[self.offset:self.offset+self.PAGE]
+            for index, pos in shown:
+                marker = " · ".join(k for k, ids in (("★", self.marks), ("Note", self.notes), ("✓", self.desk.done)) if index in ids)
+                self.listing.insert("", "end", iid=str(index),
+                                    values=(f"§ {index+1:,}", marker, _finder_excerpt(self.desk.chunks[index], pos)))
+            if shown:
+                key = str(shown[selected][0])
+                self.listing.selection_set(key)
+                self.listing.focus(key)
+                self.listing.see(key)
+            self.caption.config(text=(f"{self.offset+1:,}–{self.offset+len(shown):,} of {total:,} matching sections"
+                                      if total else "No matching sections. Try a shorter phrase or a different filter."))
+            self.prev.config(state="normal" if self.offset else "disabled")
+            self.next.config(state="normal" if self.offset+len(shown)<total else "disabled")
+            self.open_btn.config(state="normal" if shown else "disabled")
+
+        def _page(self, direction):
+            target = self.offset + direction*self.PAGE
+            if 0 <= target < len(self.results):
+                self.offset = target
+                self._render()
+
+        def _move(self, delta):
+            current = self.listing.selection()
+            if current and self.job is None:
+                i = self.listing.get_children().index(current[0])
+                target = max(0, min(len(self.results)-1, self.offset+i+delta))
+                self.offset = target//self.PAGE*self.PAGE
+                self._render(target % self.PAGE)
+            return "break"
+
+        def _open(self, event=None):
+            current = self.listing.selection()
+            if current and self.job is None:
+                i = self.listing.get_children().index(current[0])
+                index, pos = self.results[self.offset+i]
+                self.destroy()
+                self.desk._jump(index)
+                if self.term:
+                    reader = self.desk.reader
+                    reader.tag_configure("matched", background="#55421d", foreground="#ffe9aa")
+                    reader.tag_add("matched", f"1.0+{pos}c", f"1.0+{pos+len(self.term)}c")
+                    reader.see(f"1.0+{pos}c")
+            return "break"
+
+
+    def finder_self_test(check):
+        chunks = ["Start", "Résumé [A+]. [a+]", "Another résumé", "End"]
+        check(list(_finder_matches(chunks, "[a+]", None, 0, 4)) == [(1,7)],
+              "literal section search returns a single hit per section")
+        check(list(_finder_matches(chunks, "RÉSUMÉ", {2}, 0, 4)) == [(2,8)] and
+              not list(_finder_matches(chunks, "", set(), 0, 4)), "section search respects marker filters")
+        check(list(_finder_matches(chunks, "", {0,2,3}, 2, 128)) == [(2,0),(3,0)] and
+              "needle" in _finder_excerpt("x"*800+"needle",800), "section batches preserve offsets and excerpts")
+
+
     # Context desk • existing report text, review decisions and stable project citations
     import hashlib
     import re
@@ -1426,8 +1840,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             body = self._panel(self)
             body.grid(column=1, row=0, sticky="nsew")
             self._label(nav, "REPORT INDEX", self.MUTED, 9, True).pack(anchor="w", padx=13, pady=(13, 6))
+            self.nav_panel = nav
             self._build_tree(nav)
             self._build_reader(body)
+            self.reader_style()
             self._fill_tree()
             self._show()
 
@@ -1449,7 +1865,19 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             row.pack(fill="x", padx=14, pady=5)
             return row
 
+        INDEX_PAGE = 100
+
         def _build_tree(self, parent):
+            if len(self.project["records"]) > self.INDEX_PAGE:
+                row = tk.Frame(parent, bg=self.PANEL)
+                row.pack(fill="x", padx=6, pady=4)
+                self.index_back = self._button(row, "‹", lambda: self._fill_tree(self.index_page-1))
+                self.index_back.pack(side="left")
+                self.index_next = self._button(row, "›", lambda: self._fill_tree(self.index_page+1))
+                self.index_next.pack(side="right")
+                self.index_range = self._label(row, "", self.MINT, 9, True)
+                self.index_range.pack(anchor="center", pady=4)
+                self._button(parent, "Locate " + self.record["id"], self._fill_tree).pack(fill="x", padx=6)
             style = ttk.Style(parent)
             style.configure("ReviewContext.Treeview", background=self.PANEL, fieldbackground=self.PANEL,
                             foreground=self.INK, font=("Sans", 9), rowheight=25, borderwidth=0)
@@ -1457,6 +1885,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                       foreground=[("selected", self.MINT)])
             box = tk.Frame(parent, bg=self.PANEL)
             box.pack(fill="both", expand=True, padx=6, pady=7)
+            self._tree_width = 360
             self.tree = tree = ttk.Treeview(box, show="tree", height=17, selectmode="browse",
                                             style="ReviewContext.Treeview")
             tree.column("#0", width=214, stretch=True)
@@ -1471,10 +1900,25 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             tree.tag_configure("annotation", foreground=self.PURPLE)
             tree.bind("<<TreeviewSelect>>", self._on_tree)
             tree.bind("<Return>", self._on_tree)
-            self._label(parent, "Expand a file to choose a record.", self.MUTED, 9).pack(
-                anchor="w", padx=10, pady=(0, 12))
+            tree.bind("<Configure>", self._resize_tree)
+            self._label(parent, "Expand a file to choose a record.\n✓ Read    • Pinned", self.MUTED, 9,
+                        wraplength=210).pack(anchor="w", padx=10, pady=(0, 12))
 
-        def _fill_tree(self):
+        def _fill_tree(self, page=None):
+            # Paging does not select a different record. Only explicit selection opens it.
+            records = self.project["records"]
+            total = len(records)
+            last = (total-1)//self.INDEX_PAGE
+            if page is None:
+                page = self.by_id[self.record["id"]]//self.INDEX_PAGE
+            self.index_page = max(0, min(last, page))
+            start = self.index_page*self.INDEX_PAGE
+            stop = min(start+self.INDEX_PAGE, total)
+            if last:
+                self.index_range.config(text=f"{start+1:,}–{stop:,} / {total:,}")
+                self.index_back.config(state="normal" if start else "disabled")
+                self.index_next.config(state="normal" if stop < total else "disabled")
+            read_ids = getattr(self.winfo_toplevel(), "read_ids", ())
             tree = self.tree
             if tree.get_children():
                 tree.delete(*tree.get_children())
@@ -1483,7 +1927,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.dest = {}
             width = 214
             active = None
-            for index, item in enumerate(self.project["records"]):
+            for index in range(start, stop):
+                item = records[index]
                 key = item["path"]
                 if key not in paths:
                     node, depth = root, 1
@@ -1502,6 +1947,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 file_node = paths[key]
                 selected = item["id"] == self.record["id"]
                 marker = "  •" if item.get("pinned") else ""
+                if not selected and item["id"] in read_ids:
+                    marker += "  ✓"
                 node = tree.insert(file_node, "end", text=item["id"] + marker,
                                    tags=("active",) if selected else (), open=selected)
                 self.dest[node] = ("record", index)
@@ -1518,13 +1965,17 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 for i in sorted(self._marks()):
                     dest = tree.insert(node, "end", text=f"Bookmark · §{i+1}", tags=("active",))
                     self.dest[dest] = ("mark", i)
+            tree.xview_moveto(0)
             if active:
                 tree.see(active)
                 tree.focus(active)
                 tree.selection_set(active)
-            # Keep a narrow viewport even when paths are deeply nested.
+            else:
+                tree.focus(root)
+                tree.yview_moveto(0)
+            # Refresh the horizontal extent even if the viewport size did not change.
             self._tree_width = max(width, 360)
-            tree.bind("<Configure>", self._resize_tree)
+            tree.column("#0", width=max(tree.winfo_width(), self._tree_width), stretch=False)
 
         def _resize_tree(self, event):
             wanted = max(event.width, self._tree_width)
@@ -1575,6 +2026,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             for mode in ("Section", "Notes", "Brief", "Passport", "Decision"):
                 self.tabs[mode] = self._button(tabs, mode, lambda m=mode: self._set_mode(m))
                 self.tabs[mode].pack(side="left", padx=(0, 4))
+            self.section_toolbar(body,self.nav_panel)
             text_frame = self._row(body)
             self.reader = tk.Text(text_frame, width=1, height=13, wrap="word", bg="#0c1420",
                                   fg=self.INK, font=("Sans", 10), relief="flat", borderwidth=0,
@@ -1643,6 +2095,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             width = max(1, canvas.winfo_width())
             groups = min(len(self.chunks), max(1, width // 6))
             step = width / groups
+            done = getattr(self,"done",set())
             notes = {n["chunk"] for n in self.record["annotations"]}
             marks = self._marks()
             for i in range(groups):
@@ -1651,7 +2104,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 ids = range(start, stop)
                 x = i*step
                 h = 8 + 23 * min(1, max(len(self.chunks[k]) for k in ids) / 1800)
-                color = self.PURPLE if any(k in notes for k in ids) else "#35506d"
+                amount = sum(k in done for k in ids)/len(ids)
+                color = gradient_color("Reading",100*amount,self.project.get("midpoint",50),
+                                       self.project.get("palette","Studio"))
+                if any(k in notes for k in ids):
+                    canvas.create_rectangle(x,0,x+max(1,step-2),3,fill=self.PURPLE,outline="")
                 if self.index in ids:
                     color = self.MINT
                     h = max(22, h)
@@ -1725,7 +2182,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                                 fg=self.PURPLE if len(votes) > 1 else self.MUTED)
             self.section.configure(text=f"{self.index+1:,} / {len(self.chunks):,}")
             self.mark.configure(text="Unmark" if self.index in self._marks() else "Bookmark")
-            self._draw_map()
+            self.refresh_sections()
             for mode, button in self.tabs.items():
                 button.configure(bg="#19413d" if mode == self.mode else "#1d2d41",
                                  fg=self.MINT if mode == self.mode else self.INK)
@@ -1820,6 +2277,104 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self._button(win, "Save note" if note else "Save review", save, True).pack(side="right")
             self._button(win, "Cancel", win.destroy).pack(side="right", padx=8)
             win.grab_set()
+
+
+        def section_toolbar(self, body, nav):
+            self.nav = nav
+            self.source_digest = section_source(self.record)
+            self.words = [len(s.split()) for s in self.chunks]
+            self.read_options = dict(self.project.get("reader",DEFAULT_READER))
+            row = self._row(body)
+            self._button(row,"Find section",lambda:SectionFinder(self)).pack(side="left")
+            self.focus_btn = self._button(row,"Focus",lambda:self.style_reader(focus=not self.read_options["focus"]))
+            self.focus_btn.pack(side="left",padx=5)
+            self._button(row,"A−",lambda:self.resize_text(-1)).pack(side="left")
+            self._button(row,"A+",lambda:self.resize_text(1)).pack(side="left",padx=5)
+            self.pace_btn = self._button(row,"",self.set_pace)
+            self.pace_btn.pack(side="right")
+            self.remaining = self._label(row,"",self.MUTED,9)
+            self.remaining.pack(side="right",padx=7)
+            row = self._row(body)
+            self.done_label = self._label(row,"",self.MINT,9,True)
+            self.done_label.pack(side="left")
+            self.done_btn = self._button(row,"Section read + next",self.section_action,True)
+            self.done_btn.pack(side="right")
+            self.skip_btn = self._button(row,"Next unread §",self.unread_section)
+            self.skip_btn.pack(side="right",padx=5)
+
+        def reader_style(self):
+            opts = self.read_options
+            if opts["focus"]:
+                self.nav.grid_remove()
+            else:
+                self.nav.grid(row=0,column=0,sticky="nsew",padx=(0,12))
+            self.focus_btn.configure(text="Show index" if opts["focus"] else "Focus")
+            self.reader.configure(font=("Sans",opts["points"]),height=18 if opts["focus"] else 13,
+                                  spacing1=2 if opts["focus"] else 0,spacing3=6 if opts["focus"] else 4)
+            self.pace_btn.configure(text=str(opts["pace"])+" wpm")
+
+        def style_reader(self, **changes):
+            settings = {**self.read_options,**changes}
+            if settings==self.read_options:
+                return
+            self.project["reader"] = self.read_options = settings
+            self.reader_style()
+            self.refresh_sections()
+            self.commit("Saved reader preferences")
+
+        def set_pace(self):
+            pace = simpledialog.askinteger("Reading pace", "Estimated words per minute (50–1,000)",
+                                           parent=self,initialvalue=self.read_options["pace"],minvalue=50,maxvalue=1000)
+            if pace is not None:
+                self.style_reader(pace=pace)
+
+        def resize_text(self, delta):
+            self.style_reader(points=min(20,max(9,self.read_options["points"]+delta)))
+
+        def refresh_sections(self):
+            key, total = self.record["id"],len(self.chunks)
+            app = self.winfo_toplevel()
+            if key in getattr(app,"read_ids",()):
+                self.done = set(range(total))
+            else:
+                self.done = set(getattr(app,"partial",{}).get(key,{}).get("done",[]))
+            read = self.index in self.done
+            count = len(self.done)
+            self.done_label.configure(text=f"{count:,} / {total:,} sections read")
+            mins = section_minutes(self.words,self.done,self.read_options["pace"])
+            self.remaining.configure(text=f"≈ {mins:,} min left" if mins else "0 min left")
+            self.skip_btn.configure(state="normal" if count<total and total>1 else "disabled")
+            name = "Reopen section" if read else "Finish record" if count+1==total else "Section read + next"
+            self.done_btn.configure(text=name)
+            self._draw_map()
+
+        def unread_section(self):
+            next_index = section_next(len(self.chunks),self.done,self.index+1)
+            if next_index is not None:
+                self._jump(next_index)
+
+        def section_action(self):
+            app = self.winfo_toplevel()
+            key, total = self.record["id"],len(self.chunks)
+            done = self.done.copy()
+            reopening = self.index in done
+            if reopening:
+                done.remove(self.index)
+            else:
+                done.add(self.index)
+            if len(done)==total:
+                return app.mark_read()
+            if not done:
+                app.mark_read(False)
+                return
+            dest = self.index if reopening else section_next(total,done,self.index+1)
+            state = self.project.setdefault("reading",dict(cursor=key,section=dest,seen={}))
+            state["cursor"],state["section"] = key,dest
+            state["seen"].pop(key,None)
+            progress = dict(total=total,digest=self.source_digest,done=sorted(done),next=dest)
+            self.project.setdefault("sectionProgress",{})[key] = app.partial[key] = progress
+            self.commit(("Reopened " if reopening else "Read ")+self._citation())
+            self._jump(dest)
 
 
     import tkinter as tk
@@ -2168,7 +2723,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.preview.pack(fill="x")
             self.preview.bind("<Configure>", self._preview)
             for field in (self.capacity, self.reserve, self.vram):
-                field.trace_add("write", self._preview)
+                _watch_text(self, field, self._preview)
             self.window_label = self._label(panel, "", self.MUTED, wraplength=755)
             self.window_label.pack(anchor="w", pady=(10, 0))
             self.queue = self._row(panel, 12)
@@ -2765,7 +3320,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.pending = self._label(buttons)
             self.pending.pack(side="left")
             for k in ("input", "output", "repeated"):
-                self.vars[k].trace_add("write", self._preview_log)
+                _watch_text(self, self.vars[k], self._preview_log)
 
         def _build_scenario(self):
             p = self.project
@@ -2793,7 +3348,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self._button(actions, "Use as project limits", self._use_plan)
             self._button(actions, "Example amounts", self._example)
             for k in [*_BUDGET_PLAN, "tps", "gpu", "price"]:
-                self.vars[k].trace_add("write", self._predict)
+                _watch_text(self, self.vars[k], self._predict)
 
         def _build_history(self):
             panel = self._panel(self, "Usage ledger")
@@ -3690,7 +4245,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self._comparison()
             self._restore()
             for var in self.fields.values():
-                var.trace_add("write", self._refresh)
+                _watch_text(self, var, self._refresh)
 
         def _form(self):
             pane = panel(self)
@@ -4385,6 +4940,20 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
 
 
     def loop_validate(project):
+        if "pausedReview" in project:
+            hold = project["pausedReview"]
+            def invalid():
+                raise ValueError("Invalid saved timer. Open a trusted project copy.")
+            if not (isinstance(hold,dict) and set(hold)=={"plan","topic","count","quiet","leftMs","waitMs","digest"}
+                    and isinstance(hold["plan"],list) and len(hold["plan"])==4
+                    and hold["topic"]==loop_identity(project) and hold["digest"]==_data_snapshot_digest(hold)
+                    and all(type(hold[k]) is int for k in ("count","quiet","leftMs","waitMs"))):
+                invalid()
+            n,mins,interval,q = loop_plan(*hold["plan"])
+            if not (0 <= hold["quiet"] <= hold["count"] <= 2**53
+                    and (not n or hold["count"]<=n) and (not q or hold["quiet"]<=q)
+                    and 0 <= hold["leftMs"] <= mins*60000 and 0 <= hold["waitMs"] <= interval*1000):
+                invalid()
         if "infinity" not in project:
             return
         s = project["infinity"]
@@ -4452,9 +5021,27 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.job = self.rows = self.last_version = None
             self.version = self.count = self.quiet = 0
             self.remaining = self.plan[1]*60
-            self.deadline = self.due = 0
+            self.deadline = self.due = self.wait_remaining = 0
             self.filter = "Open prompts" if "infinity" in app.p else "Unread"
             self.focus = None
+            hold = app.p.get("pausedReview")
+            if hold:
+                self.state, self.reason = "Paused", "Restored timer"
+                self.plan = hold["plan"][:]
+                self.remaining, self.wait_remaining = hold["leftMs"]/1000, hold["waitMs"]/1000
+                self.count, self.quiet = hold["count"], hold["quiet"]
+
+        def park(self):
+            """Only an explicit user pause persists clocks. Never store a live callback."""
+            if self.state != "Running":
+                return
+            self.pause()
+            hold = dict(plan=self.plan[:], topic=loop_identity(self.app.p),count=self.count,quiet=self.quiet,
+                        leftMs=round(self.remaining*1000),waitMs=round(self.wait_remaining*1000))
+            hold["digest"] = _data_snapshot_digest(hold)
+            self.app.p["pausedReview"] = hold
+            self.app.commit("Paused review timer")
+            self.refresh()
 
         def cancel(self):
             if self.job is not None:
@@ -4477,28 +5064,44 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.last_version = None
             self._run()
 
-        def _run(self):
+        def _run(self, wait=0):
             self.cancel()
             self.state, self.reason = "Running", ""
-            self.due = self.clock()
-            self.deadline = self.due + self.remaining
+            now = self.clock()
+            self.due = now + wait
+            self.deadline = now + self.remaining
             self._schedule(1)
             self.refresh()
 
         def pause(self, reason="Paused by you"):
             if self.state != "Running":
                 return
-            self.remaining = max(0, self.deadline-self.clock())
+            # Freeze both clocks. A pass interrupted mid-batch restarts immediately.
+            now = self.clock()
+            self.remaining = max(0, self.deadline-now)
+            self.wait_remaining = max(0, self.due-now)
             self.cancel()
             self.state, self.reason = "Paused", reason
             self.refresh()
 
         def resume(self):
             if self.state == "Paused":
-                self._run()
+                hold = self.app.p.pop("pausedReview",None)
+                if hold and self.app.commit("Requested timer resume") is False:
+                    self.app.p["pausedReview"] = hold
+                    self.app.dirty = True
+                    self.app.set_title()
+                    self.reason = "Automatic output failed"
+                    self.refresh()
+                    return
+                self._run(self.wait_remaining)
 
         def end(self, reason="Session ended"):
+            if self.state=="Running":
+                self.remaining = max(0,self.deadline-self.clock())
             self.cancel()
+            if self.app.p.pop("pausedReview",None):
+                self.app.commit("Ended saved timer")
             self.state, self.reason = "Ended", reason
             self.refresh()
             self.app.notify("Infinity Loop   ·   " + reason)
@@ -4569,6 +5172,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.app.dirty = True
                 self.app.set_title()
                 if not self.app.write_updates():
+                    # This pass already counted. A later resume must wait for the next one.
+                    self.due = self.clock() + self.plan[2]
                     self.pause("Automatic output failed")
                     self.refresh(True)
                     return
@@ -4695,6 +5300,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.writes += 1
                 return self.writable
 
+            def commit(self, message):
+                self.dirty = True
+
             def notify(self, *args):
                 pass
 
@@ -4712,6 +5320,35 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         s.resume()
         app.advance(1)
         check(app.job is None and s.state == "Ended" and s.count == 2, "seven-day timer excludes paused time")
+        app = ClockApp()
+        s = app.session
+        s.start([0,60,300,1])
+        app.advance()
+        app.time = 30
+        s.pause()
+        app.time += 970
+        s.resume()
+        app.advance()
+        app.advance(269)
+        check(s.state == "Running" and s.count == 1 and s.quiet == 0 and s.deadline == 4570,
+              "pause preserves the check interval and active time")
+        app.advance(1)
+        check(s.state == "Ended" and s.count == 2 and s.quiet == 1 and app.job is None,
+              "quiet limit applies only at the restored due time")
+        app = ClockApp(193)
+        s = app.session
+        s.start([1,5,30,0])
+        app.advance()
+        s.pause()
+        app.time += 300
+        s.resume()
+        app.advance()
+        check(s.state == "Running" and s.count == 0 and "infinity" not in app.p,
+              "pause defers partial results")
+        app.advance()
+        app.advance()
+        check(s.state == "Ended" and app.writes == 1 and s.count == 1,
+              "interrupted pass restarts and publishes once")
         app = ClockApp()
         app.session.start([0,1,5,2])
         for elapsed in (0,5,5):
@@ -4742,11 +5379,320 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         app.advance()
         check(app.job is None and app.session.state=="Ended" and app.session.count==1,
               "resuming after failed output respects the check limit")
+        app = ClockApp()
+        app.session.start([3,120,90,0])
+        app.advance()
+        app.time = 20.125
+        app.session.park()
+        saved = decode_project(encode_project(app.p))
+        timer = saved["pausedReview"]
+        check(timer["waitMs"]==69875 and timer["leftMs"]==7179875 and app.job is None,
+              "explicit pause preserves both clocks")
+        broken = dict(timer,waitMs=90001)
+        broken["digest"]=_data_snapshot_digest(broken)
+        check(rejected(lambda:loop_validate(dict(saved,pausedReview=broken))),
+              "saved pause rejects invalid intervals")
+        new = ClockApp()
+        new.p = saved
+        new.session = ReviewSession(new,lambda:new.time)
+        s = new.session
+        check(s.state=="Paused" and new.job is None and s.count==1,"saved timers never start on open")
+        new.time = 10000
+        s.resume()
+        new.advance(69)
+        check(s.count==1 and "pausedReview" not in new.p and s.deadline==17179.875,
+              "restored session ignores time away")
+        new.advance(1)
+        s.park()
+        s.end()
+        check(s.count==2 and s.state=="Ended" and new.job is None and "pausedReview" not in new.p,
+              "ending a saved timer removes its resume state")
+        s.start([0,10,120,0])
+        s.park()
+        new.commit = lambda message:False
+        s.resume()
+        check(s.state=="Paused" and new.job is None and new.dirty and "pausedReview" in new.p,
+              "failed autosave on resume preserves paused state")
+
+
+    def atlas_svg(project):
+        """An aggregate-only Atlas graphic. All labels are fixed or numeric."""
+        files = aggregate(project)
+        pivot, palette = project.get("midpoint", 50), project.get("palette", "Studio")
+        # Halfway values round up to the next ten percentage points.
+        bins = collections.Counter(((f["coverage"]+5)//10, (f["quality"]+5)//10) for f in files)
+        svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="492" viewBox="0 0 1000 492"',
+               ' role="img" font-family="DejaVu Sans,sans-serif">',
+               '<title>Daybreak review atlas</title>',
+               '<desc>File counts by coverage and evidence, and unweighted averages across files.</desc>']
+        white, soft, mint = "#f0f6ff", "#abbed3", "#67e4bf"
+
+        def box(x, y, w, h, fill, radius=0, extra=""):
+            svg.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="{fill}"{extra}/>')
+
+        def caption(x, y, value, size, color=white, weight=400, anchor="start", extra=""):
+            svg.append(f'<text x="{x}" y="{y}" text-anchor="{anchor}" font-size="{size}" '
+                       f'font-weight="{weight}" fill="{color}"{extra}>{value}</text>')
+
+        box(0, 0, 1000, 492, "#09111d")
+        svg.append(f'<circle cx="50" cy="43" r="14" fill="{mint}"/>')
+        box(34, 43, 32, 17, "#09111d")
+        for j, w in enumerate((42, 32, 20)):
+            box(50-w//2, 44+j*6, w, 3, mint, 1)
+        caption(86, 53, "Review atlas", 28, white, 700)
+        if project["demo"]:
+            box(303, 30, 86, 27, "#322b50", 13)
+            caption(346, 48, "SAMPLE", 12, "#d4bcff", 700, "middle")
+        for x, total, name in ((805,len(files),"file"), (969,len(project["records"]),"record")):
+            caption(x, 50, f"{total:,} {name}{'s' if total != 1 else ''}", 17, soft, 700, "end")
+
+        box(26, 84, 450, 386, "#101c2c", 18)
+        for row in range(11):
+            y = 106+28*(10-row)
+            caption(96, y+17, row*10, 12, soft, 400, "end")
+            for col in range(11):
+                x = 112+28*col
+                if not row:
+                    caption(x+13, 431, col*10, 12, soft, 400, "middle")
+                shade = gradient_pair(col*10, row*10, pivot, palette)
+                count = bins[col, row]
+                box(x, y, 26, 26, shade, 5)
+                if count:
+                    def linear(i):
+                        v = int(shade[i:i+2], 16)/255
+                        return v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4
+                    luminance = .2126*linear(1)+.7152*linear(3)+.0722*linear(5)
+                    ink = "#ffffff" if luminance < .179 else "#000000"
+                    size = 14 if count < 100 else 11 if count < 1000 else 8
+                    caption(x+13, y+13+round(size*.35), count, size, ink, 700, "middle", ' class="file-count"')
+        caption(265, 456, "Coverage (%)", 14, white, 700, "middle")
+        caption(55, 259, "Evidence (%)", 14, white, 700, "middle", ' transform="rotate(-90 55 259)"')
+
+        box(492, 84, 482, 386, "#101c2c", 18)
+        caption(520, 124, "File averages", 21, white, 700)
+        caption(520, 147, "Each file has equal weight.", 14, soft)
+        rows = (("Reading", "reading", "Records read, including partial sections"),
+                ("Coverage", "coverage", "Resolved or accepted records"),
+                ("Evidence", "quality", "Documentation checks met"))
+        for i,(name,field,hint) in enumerate(rows):
+            y = 186+75*i
+            avg = sum(f[field] for f in files)/len(files)
+            color = gradient_color(name, avg, pivot, palette)
+            caption(520, y, name, 16, white, 700)
+            caption(946, y, f"{avg:.1f}%", 18, white, 700, "end")
+            box(520, y+11, 426, 9, "#253449", 4)
+            if avg:
+                box(520, y+11, round(4.26*avg, 3), 9, color, 4)
+            caption(520, y+40, hint, 13, soft)
+        box(520, 395, 426, 1, "#2a3c50")
+        caption(520, 422, "Reading the grid", 14, mint, 700)
+        caption(520, 446, "Numbers count files. Both axes round to the nearest 10%.", 13, soft)
+        return ("\n".join(svg) + "\n</svg>\n").encode("utf-8")
+
+
+    def atlas_svg_self_test(check):
+        import xml.etree.ElementTree as ET
+        p = sample_project()
+        p["name"] = p["records"][0]["owner"] = "private & <example>"
+        raw = atlas_svg(p)
+        root = ET.fromstring(raw)
+        counts = [int(el.text) for el in root if el.get("class")=="file-count"]
+        check(sum(counts)==len(p["wallets"]) and b"SAMPLE" in raw and raw==atlas_svg(p),
+              "Atlas chart counts every file once and renders consistently")
+        check(not any(t in raw for t in (b"private",b"DB-",b"src/",b"<script",b"href=",b"<!",b"<?")) and
+              {el.tag.split("}")[-1] for el in root} <= {"rect","text","title","desc","circle"},
+              "Atlas export contains only aggregate labels and static shapes")
+        p.update(demo=False, palette="Sunset", midpoint=35)
+        alternative = atlas_svg(p)
+        check(b"SAMPLE" not in alternative and gradient_pair(30,70,35,"Sunset").encode() in alternative,
+              "Atlas graphic follows the selected palette and midpoint")
+
+
+    def gradient_project():
+        """A reproducible mix of review states for exploring every visual control."""
+        base = sample_project()
+        rows = []
+        for group in range(80):
+            path = f"handbook/part-{1+group//10:02d}/chapter-{1+group%10:02d}.md"
+            for section in range(6):
+                source = base["records"][(group+section)%len(base["records"])]
+                rows.append(dict(path=path,title=source["title"],rule="Editorial review",
+                                 sourceId=f"demo-{group}-{section}",status="Open",line=section*20+1,
+                                 detail=f"# Chapter {group+1}\nReview the documentation for section {section+1}.\n\n"
+                                        "## Editorial note\nThe example contains synthetic review decisions.\n\n"
+                                        "## Handoff\nConfirm the assigned editor and the release notes.",
+                                 owner="",severity="Info",fileSize=1500+(group*6571)%26000))
+        p = new_project("Field guide / Atlas demo",rows,True)
+        p.update(layout=dict(layer="Combined"),elevation="Reading",revision="demo-01")
+        p["reading"] = dict(cursor="DB-0001",section=0,seen={})
+        p["sectionProgress"] = {}
+        for i,w in enumerate(p["wallets"]):
+            w["used"] = round(w["limit"]*((i*47)%101)/100)
+            if w["used"]:
+                p["ledger"].append(dict(path=w["path"],memo="Sample documentation",at=p["created"],
+                                         n=w["used"],repeated=w["used"]*(i%5)//10))
+        for day in range(12):
+            for i,r in enumerate(p["records"]):
+                g,j = divmod(i,6)
+                closed = (g*11+3)%7
+                evidence = (g*13+g//7)%24
+                if day >= (g+2*j)%10 and j<closed:
+                    r.update(status="Resolved",notes="The editor recorded the decision.")
+                if day >= (g*3+j)%12:
+                    if (j+g)%6 < min(6,evidence):
+                        r["owner"] = ("Kai","Leila","Sam","Jo")[g%4]
+                    if j+6 < evidence:
+                        r["summary"] = "The chapter has an editorial summary."
+                    if (j+2)%6+12 < evidence and not r["claims"]:
+                        receipt = j+18 < evidence
+                        r["claims"] = [dict(kind="Test result" if receipt else "Note",
+                                            name="Synthetic receipt" if receipt else "Editorial comment",
+                                            note="Illustrative review data.",at=p["created"],size=0,
+                                            hash=_context_hash(r["id"]) if receipt else "")]
+                    if (g+j)%4:
+                        r["reviews"] = [dict(note="Sample review",verdict=v)
+                                        for v in ("Clear","Clear","Pending")]
+                if day >= (g+3*j)%12:
+                    if j < (g*3+1)%7:
+                        p["reading"]["seen"][r["id"]] = reading_stamp(r)
+                    elif j == (g*3+1)%7 and i:
+                        p["sectionProgress"][r["id"]] = dict(digest=section_source(r),total=3,done=[0],next=1)
+            p["infinity"] = loop_checkpoint(p,list(LOOP_PRESETS["Focus · 45m"]),[loop_row(r) for r in p["records"]])
+            if day in (0,5):
+                p["revision"] = f"demo-{day+1:02d}"
+                p["snapshots"].append(freeze(p,f"Review {day+1}"))
+        p["revision"]="demo-12"
+        return validate_project(p)
+
+
+    def atlas_file(args):
+        """Headless SVG export. Require a new path, just like the test capsule."""
+        if args.project:
+            if not args.project.is_file():
+                raise ValueError("Choose a regular Studio project file.")
+            with args.project.open("rb") as source:
+                raw=source.read(_data_project_bytes+1)
+            if is_encrypted(raw):
+                raise ValueError("Open the encrypted project in Studio and use Reports to export the chart.")
+            project=decode_project(raw)
+        else:
+            project=load_report(args.report) if args.report else gradient_project()
+        content=atlas_svg(project)
+        with args.atlas_svg.open("xb") as target:
+            target.write(content)
+        return 0
+
+
+    class CheckpointRibbon(tk.Frame):
+        """Inspect up to 128 complete checkpoints in the open review."""
+        def __init__(self, parent, project):
+            super().__init__(parent, bg=BG, height=1)
+            self.project, self.samples, self.pinned = project, [], None
+            self.box = panel(self, 11)
+            row = strip(self.box)
+            label(row, "Records without prompts", 14, FG, True).pack(side="left")
+            label(row, "Dark  0%", 11, MUTED).pack(side="left", padx=(20, 7))
+            self.legend = tk.Canvas(row, width=82, height=9, bg=PANEL, highlightthickness=0)
+            self.legend.pack(side="left")
+            label(row, "100%  Bright", 11, MUTED).pack(side="left", padx=7)
+            button(row, "Latest", lambda: self.select(-1)).pack(side="right")
+            label(row, "Click a column or use ← →", 11, MUTED).pack(side="right", padx=12)
+            grid = strip(self.box, (6, 8))
+            grid.columnconfigure(1, weight=1)
+            self.values = []
+            for j, name in enumerate(LOOP_LANES):
+                grid.rowconfigure(j, weight=1, uniform="lanes")
+                label(grid, name, 12, LOOP_TINTS[j], True).grid(row=j, column=0, sticky="w", padx=(0, 12))
+                value = label(grid, "", 12, FG, width=22)
+                value.grid(row=j, column=2, sticky="w", padx=(12, 0))
+                self.values.append(value)
+            self.map = c = tk.Canvas(grid, width=240, height=82, takefocus=True, cursor="crosshair",
+                                     bg=DEEP, highlightthickness=1, highlightbackground=EDGE, highlightcolor=MINT)
+            c.grid(row=0, column=1, rowspan=4, sticky="nsew")
+            c.bind("<Configure>", lambda e: self.draw())
+            c.bind("<Motion>", lambda e: self.inspect(self.column(e.x)))
+            c.bind("<Leave>", lambda e: self.inspect(self.anchor()))
+            c.bind("<Button-1>", lambda e: self.select(self.column(e.x)))
+            c.bind("<Left>", lambda e: self.select(max(0, self.index-1)))
+            c.bind("<Right>", lambda e: self.select(self.index+1))
+            c.bind("<Home>", lambda e: self.select(0))
+            c.bind("<End>", lambda e: self.select(-1))
+            self.caption = label(self.box, "", 12, FG, wraplength=850)
+            self.caption.pack(anchor="w")
+            self.refresh()
+
+        def refresh(self):
+            self.samples = self.project.get("infinity", {}).get("history", [])[-128:]
+            if not self.samples:
+                self.box.pack_forget()
+                self.pinned = None
+                return
+            if not self.box.winfo_manager():
+                self.box.pack(fill="x", pady=(0, 12))
+            self.total = len(self.project["records"])
+            self.legend.delete("all")
+            for x in range(82):
+                self.legend.create_line(x, 0, x, 9, fill=self.color(100*x/81))
+            self.draw()
+
+        def color(self, score):
+            return gradient_color("Coverage", score, self.project.get("midpoint", 50),
+                                  self.project.get("palette", "Studio"))
+
+        def anchor(self):
+            if self.pinned is None:
+                return len(self.samples)-1
+            return max(0, min(len(self.samples)-1, self.pinned-self.samples[0]["n"]))
+
+        def draw(self):
+            if not self.samples:
+                return
+            c = self.map
+            c.delete("all")
+            self.width = max(1, c.winfo_width()-4)
+            self.height = max(4, c.winfo_height()-4)
+            self.step = self.width/len(self.samples)
+            gap = 1 if self.step >= 4 else 0
+            for i, sample in enumerate(self.samples):
+                for j, count in enumerate(sample["lanes"]):
+                    c.create_rectangle(2+i*self.step, 2+j*self.height/4,
+                                       2+(i+1)*self.step-gap, 2+(j+1)*self.height/4-2,
+                                       fill=self.color(100*(self.total-count)/self.total), outline="")
+            self.cursor = c.create_rectangle(0,0,1,1,outline=DEEP,width=3)
+            self.border = c.create_rectangle(0,0,1,1,outline="white")
+            self.inspect(self.anchor())
+
+        def column(self, x):
+            return max(0, min(len(self.samples)-1, int((x-2)/self.step)))
+
+        def select(self, index):
+            if self.samples:
+                self.map.focus_set()
+                self.pinned = None if index < 0 or index >= len(self.samples)-1 else self.samples[index]["n"]
+                self.inspect(self.anchor())
+            return "break"
+
+        def inspect(self, index):
+            if not self.samples:
+                return
+            self.index = index
+            previous = self.samples[index-1] if index else None
+            sample = self.samples[index]
+            for item in (self.cursor, self.border):
+                self.map.coords(item, 2+index*self.step, 2, 2+(index+1)*self.step, self.height+1)
+            for j, count in enumerate(sample["lanes"]):
+                delta = f"   ({previous['lanes'][j]-count:+,})" if previous else ""
+                self.values[j].config(text=f"{self.total-count:,} / {self.total:,}{delta}")
+            when = sample["at"][:-1].replace("T"," ")
+            change = (f"Change from #{previous['n']:,}" if previous else
+                      "Baseline" if sample["n"]==1 else "Oldest retained checkpoint")
+            self.caption.config(text=f"#{sample['n']:,}    ·    {when} UTC    ·    {change}    ·    "
+                                f"{self.total-sample['pending']:,} of {self.total:,} clear across all four groups")
 
 
     class LoopDesk(tk.Frame):
         """Long review sessions over the current project's saved documentation."""
-        READING = ("Unread", "Changed since read", "Read")
+        READING = ("Unread", "In progress", "Changed since read", "Read")
         FILTERS = (*READING, "Open prompts", "Last changes", "Cleared", "New prompts", *LOOP_LANES, "All records")
         PAGE = 50
 
@@ -4761,7 +5707,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.build_history()
             self.build_queue()
             for field in self.fields:
-                field.trace_add("write", lambda *_: self.render())
+                _watch_text(self, field, lambda *_: self.render())
             self.render(True)
 
         def build_session(self):
@@ -4827,7 +5773,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             if self.session.state == "Paused":
                 self.session.resume()
             else:
-                self.session.pause()
+                self.session.park()
 
         def draw_progress(self):
             s = self.session
@@ -4835,8 +5781,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             value = max(1-left/(s.plan[1]*60), s.count/s.plan[0] if s.plan[0] else 0)
             if s.rows is not None:
                 value = len(s.rows)/len(self.app.p["records"])
-            if s.state not in ("Running","Paused"):
-                value = 1 if s.state=="Ended" else 0
+            if s.state=="Ready":
+                value = 0
             self.bar.delete("all")
             self.bar.create_rectangle(0,0,self.bar.winfo_width()*max(0,min(1,value)),6,
                                       fill=CYAN if s.rows is not None else MINT,outline="")
@@ -4848,7 +5794,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             checked = "infinity" in app.p
             now = s.clock()
             left = s.deadline-now if on else s.remaining
-            if not active:
+            if s.state=="Ready":
                 left = int(self.fields[1].get())*60 if re.fullmatch("[0-9]{1,5}",self.fields[1].get()) else 0
             self.state.config(text=s.state,fg=MINT if on else GOLD if paused else FG)
             self.timer.config(text=loop_hms(left),fg=MINT if on else MUTED)
@@ -4860,7 +5806,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                     detail = f"Next check in {loop_hms(s.due-now)}"
                     if s.last_version != s.version:
                         detail += "   ·   Refresh pending"
-            if not active and checked:
+            if paused and "pausedReview" in app.p:
+                detail += "   ·   Timer included in project" if not app.dirty else "   ·   Save to keep this timer"
+            if s.state=="Ended":
+                detail += f"   ·   Active time {loop_hms(s.plan[1]*60-s.remaining)}"
+            elif not active and checked:
                 detail += "   ·   Start again to update the last checkpoint"
             self.status.config(text=f"{s.count:,} checks   /   {s.quiet:,} quiet   /   {detail}")
             self.draw_progress()
@@ -4902,6 +5852,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.cards.append((count,chart))
             self.descr = label(self,"",12,MUTED,wraplength=885)
             self.descr.pack(anchor="w",pady=(10,13))
+            self.ribbon = CheckpointRibbon(self,self.app.p)
+            self.ribbon.pack(fill="x")
 
         def spark(self, i):
             chart = self.cards[i][1]
@@ -4922,6 +5874,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             chart.create_oval(x-3,y-3,x+3,y+3,fill=tint,outline="")
 
         def draw_history(self):
+            self.ribbon.refresh()
             data = self.app.p.get("infinity")
             last = data["history"][-1] if data else None
             for i,(count,chart) in enumerate(self.cards):
@@ -4999,6 +5952,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 for i,r in enumerate(records):
                     done = r["id"] in self.app.read_ids
                     if (name=="All records" or (name=="Read" and done) or (name=="Unread" and not done)
+                            or (name=="In progress" and r["id"] in self.app.partial)
                             or (name=="Changed since read" and not done and r["id"] in seen)):
                         self.indices.append(i)
             for i,mask in enumerate(data["masks"] if data and not reading else ()):
@@ -5027,6 +5981,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 r = records[i]
                 if reading:
                     flag = "Read" if r["id"] in self.app.read_ids else "Revisit" if r["id"] in seen else "Unread"
+                    progress = self.app.partial.get(r["id"])
+                    if progress:
+                        flag = f"{len(progress['done']):,}/{progress['total']:,} §"
                     self.table.insert("","end",iid=str(i),values=(r["id"],short(filename(r["path"]),23),flag,short(r["title"],55)))
                     continue
                 mask = data["masks"][i]
@@ -5067,6 +6024,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             i = int(selection[0])
             if page is None and (self.session.filter in self.READING or "infinity" not in self.app.p):
                 self.app.index = i
+                progress = self.app.partial.get(self.app.r["id"])
+                if progress:
+                    self.app.r["currentChunk"] = progress["next"]
                 self.app.save_place()
                 page = "Context"
             if page is None:
@@ -5087,6 +6047,35 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
     # Native shell. All imports below are confined to the --studio entry point.
     from tkinter import filedialog, messagebox, simpledialog, ttk
     from tkinter import font as tkfont
+    from functools import wraps
+
+
+    def _watch_text(owner, variable, callback):
+        # Tcl owns the trace independently of the widget or its Python references.
+        token = variable.trace_add("write", callback)
+        def release(event):
+            if event.widget is owner:
+                variable.trace_remove("write", token)
+        owner.bind("<Destroy>", release, add="+")
+
+
+    def _project_change(action):
+        '''Hold the current session while a project dialog is open.'''
+        @wraps(action)
+        def guarded(self, *args, **kwargs):
+            if not self.ensure_draft():
+                return
+            current = self.session
+            running = current.state == "Running"
+            if running:
+                current.pause("Paused for project change")
+            try:
+                return action(self, *args, **kwargs)
+            finally:
+                # Cancel and failed imports return to the same project.
+                if running and self.session is current:
+                    current.resume()
+        return guarded
 
 
     def panel(parent, padding=14, bg=PANEL):
@@ -5207,6 +6196,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 if sys.platform == "darwin":
                     self.bind("<Command-"+key+">", lambda e, fn=func: fn())
             self.bind("<Escape>", lambda e: self.stop_paint())
+            for key, fn in (("<Control-f>",lambda d:SectionFinder(d)), ("<Control-Return>",lambda d:d.section_action()),
+                            ("<Alt-Left>",lambda d:d._jump(d.index-1)), ("<Alt-Right>",lambda d:d._jump(d.index+1))):
+                self.bind(key, lambda e, action=fn: self.reader_key(action))
+                if sys.platform=="darwin" and "Control" in key:
+                    self.bind(key.replace("Control","Command"), lambda e, action=fn:self.reader_key(action))
             self.desk, self.tick, self.page = None, None, "Atlas"
             self.session = None
             self.load_session(project or sample_project())
@@ -5230,8 +6224,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             if self.session is not None:
                 self.session.cancel()
             self.p = p
+            self.camera = (0,1.0)
+            self.frame_source = self.frame_data = None
             self.session = ReviewSession(self)
             self.read_ids = reading_current(p)
+            self.partial = current_sections(p)
             self._auto_files = {}
             self.autosave_password = ""
             self.index = 0
@@ -5245,6 +6242,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.progress_path = None
             self.dirty = changed
             self.desk = None
+            self.page = None
             self.retained_decisions = {r["id"]: r["status"] for r in p["records"]}
             self.show("Atlas", force=True)
             self.notify("Sample data  /  Import a report or open a saved project." if p["demo"] else "Workspace loaded.")
@@ -5278,9 +6276,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.notify(message)
             self.set_title()
             self.update_reading()
-            if not self.write_updates():
+            wrote = self.write_updates()
+            if not wrote:
                 self.session.pause("Automatic output failed")
             self.loop_indicator()
+            return wrote
 
         def set_title(self):
             self.title(f"{'* ' if self.dirty else ''}{short(self.p['name'])}  ·  Daybreak Review Studio")
@@ -5295,18 +6295,17 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             return True
 
         def can_replace(self):
-            if not self.ensure_draft():
-                return False
-            self.session.pause("Paused for project change")
             if not self.dirty:
                 return True
             choice = messagebox.askyesnocancel("Unsaved project", "Save the current project before leaving?", parent=self)
             return choice is False or (choice is True and self.save_project())
 
+        @_project_change
         def close_studio(self):
             if self.can_replace():
                 self.cancel_play()
                 self.session.cancel()
+                self.session = None
                 self.autosave_password = ""
                 self.destroy()
 
@@ -5331,12 +6330,14 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 atomic_write(Path(path), encode_project(self.p, password))
                 self.dirty = False
                 self.set_title()
+                self.session.refresh()
                 self.notify("Project saved · " + path)
                 return True
             except (OSError, ValueError, RuntimeError) as exc:
                 messagebox.showerror("Could not save", str(exc), parent=self)
                 return False
 
+        @_project_change
         def open_project(self, path=None):
             if not self.can_replace():
                 return
@@ -5362,6 +6363,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             except (OSError, ValueError, RuntimeError) as exc:
                 messagebox.showerror("Cannot open project", str(exc), parent=self)
 
+        @_project_change
         def import_report(self):
             if not self.can_replace():
                 return
@@ -5423,6 +6425,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.paint = None
             if self.page != page:
                 self.t = len(self.p["snapshots"])
+            if self.page=="Atlas" and hasattr(self,"terrain"):
+                self.camera = self.terrain._angle,self.terrain._magnification
             self.page = page
             self.desk = None
             clear(self.body)
@@ -5523,7 +6527,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                     action = choices[lst.curselection()[0]]
                     dlg.destroy()
                     action()
-            q.trace_add("write",update)
+            _watch_text(dlg, q, update)
             update()
             dlg.bind("<Return>",select)
             dlg.bind("<Escape>",lambda e:dlg.destroy())
@@ -5669,6 +6673,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 label(row, short(self.progress_path.name, 48), 12, CYAN, True).pack(side="left", padx=10)
 
 
+        def reader_key(self, action):
+            if isinstance(self.desk, ContextDesk) and self.grab_current() is None:
+                action(self.desk)
+                return "break"
+
         def loop_indicator(self):
             s = self.session
             if s.state in ("Running","Paused"):
@@ -5696,7 +6705,23 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             caption = "No timer required. Mark a record read in Context. Save the project to keep your place."
             if changed:
                 caption = f"{changed:,} previously read records changed and returned to the list. Reading leaves approvals untouched."
-            label(box,caption,12,MUTED).pack(anchor="w")
+            if self.partial:
+                caption = f"{len(self.partial):,} in progress   ·   "+caption
+            label(box,caption,12,MUTED,wraplength=850).pack(anchor="w")
+            row = strip(box,(8,0))
+            button(row,"Reading gradient",lambda:self.switch_layer("Reading")).pack(side="left")
+            button(row,"Coverage × evidence",lambda:self.switch_layer("Combined")).pack(side="left",padx=6)
+            if self.partial:
+                button(row,"Continue partial record",self.continue_partial).pack(side="right")
+
+        def continue_partial(self):
+            key = self.p.get("reading",{}).get("cursor")
+            if key not in self.partial:
+                key = next(iter(self.partial))
+            self.index = int(key[3:])-1
+            self.r["currentChunk"] = self.partial[key]["next"]
+            self.save_place()
+            self.show("Context")
 
         def read_at(self, next_unread=False):
             state = self.p.get("reading")
@@ -5707,6 +6732,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                     return self.notify("All current records are read.")
             if not state or next_unread:
                 self.index = i
+                if self.r["id"] in self.partial:
+                    self.r["currentChunk"] = self.partial[self.r["id"]]["next"]
                 self.save_place()
             else:
                 self.p["records"][i]["currentChunk"] = state["section"]
@@ -5737,22 +6764,29 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             else:
                 self.read_ids.discard(key)
             if hasattr(self,"read_label") and self.read_label.winfo_exists():
-                position = "Read" if key in self.read_ids else "Unread"
+                position = "Read" if key in self.read_ids else "In progress" if key in self.partial else "Unread"
                 self.read_label.config(text=f"{position}    /    {len(self.read_ids):,} of {len(self.p['records']):,} read")
                 self.unread_button.config(state="normal" if key in self.read_ids else "disabled")
 
         def mark_read(self, advance=True):
             state = self.p.setdefault("reading",{"seen":{},"cursor":self.r["id"],"section":0})
             key = self.r["id"]
+            self.p.get("sectionProgress",{}).pop(key,None)
+            self.partial.pop(key,None)
             if not advance:
                 state["seen"].pop(key,None)
                 state["cursor"] = key
                 state["section"] = self.r.get("currentChunk",0)
-                return self.commit("Marked unread")
+                self.commit("Marked unread")
+                if isinstance(self.desk,ContextDesk):
+                    self.desk.refresh_sections()
+                return
             state["seen"][key] = reading_stamp(self.r)
             self.read_ids.add(key)
             target = reading_next(self.p["records"],self.read_ids,self.index+1)
             destination = self.r if target is None else self.p["records"][target]
+            if destination["id"] in self.partial:
+                destination["currentChunk"] = self.partial[destination["id"]]["next"]
             state["cursor"] = destination["id"]
             state["section"] = destination.get("currentChunk",0)
             self.commit("Marked read")
@@ -5763,6 +6797,116 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 self.notify("You have read every current record. Review decisions are unchanged.")
 
 
+        def gradient_controls(self):
+            row = strip(self.body,(0,12))
+            self.palette_choice = tk.StringVar(self,value=self.p.get("palette","Studio"))
+            self.height_choice = tk.StringVar(self,value="File size" if self.prefs["size"] else self.p.get("elevation","Metric"))
+            for title,var,choices in (("Palette",self.palette_choice,GRADIENT_PALETTES),
+                                      ("Height",self.height_choice,ELEVATIONS)):
+                label(row,title,12,MUTED,True).pack(side="left",padx=(0,6))
+                field = ttk.Combobox(row,values=choices,textvariable=var,state="readonly",width=11)
+                field.pack(side="left",padx=(0,14))
+                field.bind("<<ComboboxSelected>>",self.change_gradient)
+            label(row,"Midpoint",12,MUTED,True).pack(side="left")
+            self.pivot = tk.Scale(row,from_=1,to=99,resolution=1,length=154,orient="horizontal",bg=BG,fg=CYAN,
+                                troughcolor=EDGE,showvalue=False,activebackground=MINT,bd=0,highlightthickness=0)
+            self.pivot.set(self.p.get("midpoint",50))
+            self.pivot.pack(side="left",fill="x",expand=True,padx=7)
+            self.pivot_text = label(row,str(self.p.get("midpoint",50))+"%",12,CYAN,True,width=5)
+            self.pivot_text.pack(side="left")
+            self.pivot.configure(command=lambda val:self.pivot_text.config(text=f"{int(float(val))}%"))
+            self.pivot.bind("<ButtonRelease-1>",self.change_gradient)
+            self.pivot.bind("<KeyRelease>",self.change_gradient)
+            button(row,"Reading list",lambda:self.show("Infinity Loop")).pack(side="right")
+            button(row,"Reset colors",self.reset_gradient).pack(side="right",padx=6)
+
+        def reset_gradient(self):
+            self.palette_choice.set("Studio")
+            self.pivot.set(50)
+            self.change_gradient()
+
+        def change_gradient(self, event=None):
+            palette = self.palette_choice.get()
+            elevation = self.height_choice.get()
+            pivot = int(self.pivot.get())
+            self.pivot_text.config(text=f"{pivot}%")
+            self.prefs.update(size=elevation=="File size",layer=self.layer)
+            self.p.update(palette=palette,midpoint=pivot,elevation=elevation,layout=self.prefs.copy())
+            self.commit(f"Display · {palette} palette, {pivot}% midpoint, {elevation.lower()} height")
+            self.refresh_map()
+
+        def gradient_legend(self):
+            """Plot the full project. Clicking a point selects a file without applying a token brush."""
+            pair = self.layer=="Combined"
+            midpoint,palette = self.p.get("midpoint",50),self.p.get("palette","Studio")
+            f = self.groups[self.active]
+            row = strip(self.legend)
+            canvas = tk.Canvas(row,width=224,height=130 if pair else 61,bg=DEEP,
+                               highlightthickness=0,cursor="crosshair")
+            canvas.pack(side="left",padx=(4,12))
+            info = tk.Frame(row,bg=row["bg"])
+            info.pack(side="left",expand=True,fill="both")
+            if pair:
+                label(info,"Coverage × evidence",13,FG,True).pack(anchor="w")
+                label(info,f"{f['coverage']}% closed   ·   {f['quality']}% documented",12,CYAN,True).pack(anchor="w",pady=4)
+                label(info,"Coverage increases to the right.\nEvidence completeness increases upward.",11,MUTED).pack(anchor="w")
+                cols,rows = 25,17
+                for x in range(cols):
+                    for y in range(rows):
+                        color = gradient_pair(100*x/(cols-1),100*y/(rows-1),midpoint,palette)
+                        canvas.create_rectangle(12+8*x,106-6*y,20+8*x,112-6*y,fill=color,outline="")
+                def position(g):
+                    return 16+1.92*g["coverage"],109-.96*g["quality"]
+                canvas.create_text(112,121,text="Coverage   →",fill=FG,font=(UI_FONT,-10))
+            else:
+                score = metric_percent(f,self.layer)
+                label(info,f"{score:.1f}% {GRADIENT_LABELS[self.layer]}",12,CYAN,True,wraplength=235).pack(anchor="w")
+                def position(g):
+                    return 12+min(100,metric_percent(g,self.layer))*2,30
+                for x in range(201):
+                    canvas.create_line(12+x,23,12+x,38,fill=gradient_color(self.layer,x/2,midpoint,palette))
+                for x in (0,50,100):
+                    canvas.create_text(12+2*x,49,text=f"{x}%",fill=MUTED,font=(UI_FONT,-10))
+            buckets = {}
+            for group in self.groups:
+                x,y = position(group)
+                buckets.setdefault((round(x),round(y)),[]).append(int(group["id"]))
+            peak = max(len(g) for g in buckets.values())
+            for (x,y),ids in buckets.items():
+                if pair:
+                    radius = 2+min(3,math.log2(len(ids)))
+                    canvas.create_oval(x-radius,y-radius,x+radius,y+radius,fill="#122337",outline="#edf8ff")
+                else:
+                    h = 2+15*math.sqrt(len(ids)/peak)
+                    canvas.create_line(x,21,x,21-h,width=2,fill="#93b8da")
+            x,y = position(f)
+            canvas.create_oval(x-5,y-5,x+5,y+5,outline=DEEP,width=3)
+            canvas.create_oval(x-5,y-5,x+5,y+5,outline="#ffffff",width=1.6)
+            point = (round(x),round(y))
+            ids = buckets[point]
+            where = ids.index(self.active)+1
+            choice = label(info,f"File {where:,} of {len(ids):,} at this point",11,FG)
+            choice.pack(anchor="w",pady=(4,2))
+            label(info,"Click to select the nearest value. Click again to cycle files.",11,MUTED,
+                  wraplength=235).pack(anchor="w")
+            def nearest(event):
+                return min(buckets,key=lambda pt:(pt[0]-event.x)**2 + (pt[1]-event.y)**2)
+            def hover(event):
+                near = nearest(event)
+                entry = self.groups[buckets[near][0]]
+                detail = (f"{entry['coverage']}% × {entry['quality']}%" if pair else
+                          f"{metric_percent(entry,self.layer):.1f}%")
+                choice.config(text=f"{detail}   ·   {len(buckets[near]):,} files at this point")
+            def choose(event):
+                values = buckets[nearest(event)]
+                offset = (values.index(self.active)+1)%len(values) if self.active in values else 0
+                self.index = self.groups[values[offset]]["idx"][0]
+                self.refresh_map()
+            canvas.bind("<Motion>",hover)
+            canvas.bind("<Leave>",lambda e:choice.config(text=f"File {where:,} of {len(ids):,} at this point"))
+            canvas.bind("<Button-1>",choose)
+
+
         def atlas(self):
             self.cards = strip(self.body, (0,14))
             self.metrics()
@@ -5770,9 +6914,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.layer_buttons = {}
             for name in LAYERS:
                 b = button(self.controls, name, lambda n=name:self.switch_layer(n), self.layer == name)
-                b.pack(side="left", padx=(0,5))
+                b.configure(padx=8)
+                b.pack(side="left", padx=(0,4))
                 self.layer_buttons[name] = b
             button(self.controls, "Display", lambda:self.show("Settings")).pack(side="right")
+            self.gradient_controls()
             terrain_row = strip(self.body)
             self.detail = panel(terrain_row, 14)
             self.detail.pack(side="right", fill="y", padx=(12,0))
@@ -5787,6 +6933,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.paint_btn = button(tools, "Paint" if self.paint is None else "End paint", self.toggle_paint, self.paint is not None)
             self.paint_btn.pack(side="right",padx=2)
             self.terrain = Terrain(surface, [], self.pick_tile, height=305 if self.prefs["compact"] else 370, width=515)
+            self.terrain._angle, self.terrain._magnification = self.camera
             self.terrain.on_region = self.region
             self.terrain.pack(fill="both", expand=True)
             self.legend = strip(surface, (8,2))
@@ -5803,10 +6950,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             find.pack(side="right",padx=8)
             find.bind("<Return>", lambda e:self.render_index())
             label(header,"Path or owner",12,MUTED).pack(side="right")
-            columns = ("path","severity","count","coverage","owner","used","limit")
+            columns = ("path","severity","count","coverage","quality","reading","owner","used","limit")
             self.table = ttk.Treeview(box, columns=columns, show="headings", selectmode="browse",height=10)
-            for name,title,width in zip(columns,["File","Severity","Evidence","Closed","Owner","Logged","Allowance"],
-                                         [250,90,78,70,130,80,90]):
+            for name,title,width in zip(columns,["File","Severity","Links","Closed","Evidence","Read","Owner","Logged","Allowance"],
+                                         [198,80,60,70,80,66,108,75,87]):
                 self.table.heading(name,text=title,anchor="w",command=lambda n=name:self.sort_table(n))
                 self.table.column(name,width=width,stretch=(name=="path"),minwidth=56)
             scroll = ttk.Scrollbar(box, orient="vertical",command=self.table.yview)
@@ -5847,18 +6994,39 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.layer = layer
             self.prefs["layer"] = layer
             self.p["layout"] = self.prefs.copy()
+            self.dirty = True
+            if not self.write_updates():
+                self.session.pause('Automatic output failed')
             self.paint = None
             self.show("Atlas")
 
         def refresh_map(self):
             snap = self.get_snap()
-            self.groups = aggregate(self.p, snap)
+            try:
+                if snap and snap is self.frame_source:
+                    self.groups = self.frame_data
+                else:
+                    self.groups = atlas_frame(self.p,snap,self.read_ids,self.partial)
+                    self.frame_source, self.frame_data = snap, self.groups if snap else None
+            except (ValueError,KeyError,TypeError,zlib.error,IndexError):
+                self.cancel_play()
+                self.playbutton.configure(text="Play")
+                self.t = len(self.p["snapshots"])
+                self.slider.set(self.t)
+                self.stamp_text()
+                self.groups = aggregate(self.p,read_ids=self.read_ids,partial=self.partial)
+                snap = None
+                self.notify("Milestone unavailable. Showing the current review.")
             self.active = next(i for i,f in enumerate(self.groups) if self.index in f["idx"])
             start = self.active//500*500
             current = self.groups[start:start+500]
             maximum = max(f["size"] for f in self.groups)
+            height = self.p.get("elevation","Metric")
+            if snap and "state" not in snap:
+                height = "Metric"
             self.terrain.set_tiles([tile(f,self.layer,str(self.active)==f["id"],maximum,
-                                   self.p.get("midpoint",50),self.prefs["hatch"],self.prefs["size"]) for f in current])
+                                   self.p.get("midpoint",50),self.prefs["hatch"],self.prefs["size"],
+                                   self.p.get("palette","Studio"),height) for f in current])
             if self.paint is not None:
                 title = f"Paint  ·  {self.paint:,} tokens"
             else:
@@ -5872,19 +7040,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                                  (MINT,CYAN,GOLD,ORANGE,RED,PURPLE,SILVER)))
             else:
                 items = []
-                caption = {"Ownership":"Color by assigned owner   ·   Silver for unassigned",
-                           "Usage":"Logged tokens / file allowance", "Repetition":"Repeated input / logged tokens",
-                           "Coverage":"Resolved and accepted / total records",
-                           "Evidence":"Documentation completeness · five checks"}[self.layer]
-                if self.layer != "Ownership":
-                    end = {"Usage":PURPLE, "Repetition":ORANGE, "Coverage":MINT, "Evidence":CYAN}[self.layer]
-                    label(self.legend,"0%",11,MUTED).pack(side="left",padx=5)
-                    bar = tk.Canvas(self.legend,width=112,height=7,bg=DEEP,highlightthickness=0)
-                    bar.pack(side="left")
-                    for x in range(112):
-                        bar.create_line(x,0,x,7,fill=blend("#34435c",end,x/111))
-                    label(self.legend,"100%",11,MUTED).pack(side="left",padx=6)
-                label(self.legend,caption,12,MUTED).pack(side="left")
+                if self.layer=="Ownership":
+                    label(self.legend,"Color by owner   ·   Silver for unassigned",12,MUTED).pack(side="left")
+                else:
+                    self.gradient_legend()
             for k,c in items:
                 label(self.legend,"● "+k,11,c,True).pack(side="left",padx=5)
             self.inspector()
@@ -5893,7 +7052,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         def inspector(self):
             clear(self.detail)
             f, r = self.groups[self.active], self.r
-            w = f["wallet"]
+            w = self.p["wallets"][self.active]
             label(self.detail, "FILE INSPECTOR    /    CURRENT", 11, MUTED, True, width=34).pack(fill="x")
             label(self.detail, short(filename(r["path"]),23),18,FG,True).pack(fill="x",pady=(12,3))
             label(self.detail, short(directory(r["path"]),31),12,MUTED).pack(fill="x")
@@ -5908,6 +7067,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 row = strip(self.detail, 3)
                 label(row,name,12,MUTED).pack(side="left")
                 label(row,short(value,21),12).pack(side="right")
+            frame = "Milestone" if self.get_snap() else "File"
+            label(self.detail,f"{frame}   ·   {f['reading']:.1f}% read",12,CYAN,True).pack(anchor="w",pady=(6,0))
+            meter(self.detail,f["reading"],gradient_color("Reading",f["reading"],self.p.get("midpoint",50),
+                                                       self.p.get("palette","Studio")),4)
             row = strip(self.detail,(12,0))
             label(row,"Tokens",12,FG,True).pack(side="left")
             label(row,f"{w['used']:,} / {w['limit']:,}",12,PURPLE).pack(side="right")
@@ -5946,7 +7109,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             for f in sorted(found,key=order,reverse=reverse):
                 w=f["wallet"]
                 self.table.insert("","end",iid=f["id"],values=(short(f["path"],85),f["severity"],f["count"],
-                                  str(f["coverage"])+"%",short(f["owner"] or "—",24),f"{w['used']:,}",f"{w['limit']:,}"))
+                                  str(f["coverage"])+"%",str(f["quality"])+"%",f"{f['reading']:.1f}%",short(f["owner"] or "—",24),f"{w['used']:,}",f"{w['limit']:,}"))
             self.index_count.config(text=f"File index   ·   {len(found):,}")
             if self.table.exists(str(self.active)):
                 self.table.selection_set(str(self.active))
@@ -6064,14 +7227,16 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             self.slider.set(self.t)
             self.stamp_text()
             if self.page=="Atlas":
-                if self.layer not in ("Severity","Coverage"):
+                snap = self.get_snap()
+                if snap and "state" not in snap and self.layer not in ("Severity","Coverage"):
                     self.layer="Coverage"
                     for k,b in self.layer_buttons.items():
                         b.configure(fg=MINT if k==self.layer else FG,bg="#1c2a3f")
                 self.paint=None
                 self.paint_btn.config(text="Paint")
+                self.notify("Legacy milestone · only supported counts are historical." if snap and "state" not in snap else
+                            "Terrain and file index follow the timeline. The header and selected record stay current.")
                 self.refresh_map()
-                self.notify("History changes the terrain and file index. Counters and inspector show current values.")
             else:
                 self.compare_panel()
 
@@ -6268,6 +7433,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 button(box,f"{r_id}   ·   {issue}   →",lambda:self.show("Orchestra",int(r_id[3:])-1)).pack(anchor="w")
             box=strip(self.body)
             formats=[
+                ("atlas","Atlas chart","Current file counts and averages without names or notes.","review-atlas.svg"),
                 ("summary","Printable overview","Totals only. Save to PDF from the print dialog.","progress.html"),
                 ("markdown","Review decisions","Paths, owners and review notes in Markdown.","review.md"),
                 ("json","Full review JSON","Records, evidence metadata and saved assessments.","records.json"),
@@ -6339,7 +7505,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
 
         def export(self,kind,name):
             p=self.p
-            if kind=="book":
+            if kind=="atlas":
+                data=atlas_svg(p)
+            elif kind=="book":
                 try:
                     data=review_book(p)
                 except ValueError as exc:
@@ -6384,13 +7552,17 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 tk.Checkbutton(line,text=title,variable=v,font=(UI_FONT,-13),bg=PANEL,fg=FG,
                         activebackground=PANEL,activeforeground=MINT,selectcolor=DEEP).pack(side="left",padx=6)
             label(box,"Gradient midpoint    /    shift contrast for numeric layers",12,MUTED).pack(anchor="w")
-            slider=tk.Scale(box,from_=10,to=90,orient="horizontal",fg=MINT,bg=PANEL,troughcolor=DEEP,
+            slider=tk.Scale(box,from_=1,to=99,orient="horizontal",fg=MINT,bg=PANEL,troughcolor=DEEP,
                             highlightthickness=0,bd=0,activebackground=CYAN)
             slider.set(self.p.get("midpoint",50))
             slider.pack(fill="x",pady=(0,9))
             def apply():
                 self.prefs.update({k:v.get() for k,v in values.items()})
                 self.prefs["layer"]=self.layer
+                if self.prefs["size"]:
+                    self.p["elevation"]="File size"
+                elif self.p.get("elevation")=="File size":
+                    self.p["elevation"]="Metric"
                 self.p.update(midpoint=slider.get(),layout=self.prefs.copy())
                 self.commit("Saved layout in project")
                 self.show("Atlas")
@@ -6399,6 +7571,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
             box.pack(fill="x",pady=14)
             label(box,"Local automation",17,FG,True).pack(fill="x")
             self.autosave_controls(box)
+            box=panel(self.body,16)
+            box.pack(fill="x",pady=(0,14))
+            button(box,"Open Atlas demo",self.open_atlas_demo).pack(side="right")
+            label(box,"Explore 80 sample files, 480 records and 12 review checkpoints.",13,CYAN).pack(side="left")
             box=panel(self.body,18)
             box.pack(fill="x")
             label(box,"Offline   /   No provider connections",16,MINT,True).pack(fill="x")
@@ -6422,6 +7598,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
                 except (OSError,ValueError) as e:
                     self.notify(str(e))
 
+        @_project_change
+        def open_atlas_demo(self):
+            if self.can_replace():
+                self.load_session(gradient_project())
+
+        @_project_change
         def reopen_sample(self):
             if self.can_replace():
                 self.load_session(sample_project())
@@ -6474,11 +7656,21 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         muse_self_checks(check,rejected)
         loop_self_test(check,rejected)
         reading_self_test(check,rejected)
+        section_self_test(check,rejected)
+        finder_self_test(check)
+        gradient_self_test(check)
+        atlas_self_test(check,rejected)
+        atlas_svg_self_test(check)
+        demo=gradient_project()
+        check(len(demo["infinity"]["history"])==12 and len(demo["wallets"])==80 and
+              len(current_sections(demo))>0 and len(demo["records"])==480, "gradient demo and twelve checkpoints")
         lens_self_test(check)
         book_self_test(check)
         p=sample_project()
         check(decode_project(encode_project(p))==p, "project round trip")
         check(len(aggregate(p))==42, "file grouping")
+        check(rejected(lambda:parse_report(encode_project(p).decode(),"saved.json")),
+              "workspace cannot be imported as a new report")
         check(len(parse_report(export_bytes(p,"sarif").decode(),"demo.sarif"))==42, "SARIF round trip")
         check(len(parse_report(export_bytes(p,"json").decode(),"demo.json"))==42, "review JSON")
         check(rejected(lambda:parse_report("invalid","review.json")), "malformed report")
@@ -6504,7 +7696,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         for kind in ("summary","markdown","log","ledger","receipts"):
             check(export_bytes(p,kind),kind+" export")
         check(len(compare_revision(p,p))==42,"revision matching")
-        check(len([tile(aggregate(p)[0],k,False,50000) for k in LAYERS])==7,"color layers")
+        check(len([tile(aggregate(p)[0],k,False,50000) for k in LAYERS])==9,"color layers")
         try:
             import cryptography
         except ImportError:
@@ -6521,6 +7713,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         parser.add_argument("report",nargs="?",type=Path,help="Existing JSON, SARIF, Markdown or text report")
         parser.add_argument("--project",type=Path,help="Reopen a saved Studio project, prompting for a passphrase if needed")
         mode=parser.add_mutually_exclusive_group()
+        mode.add_argument("--atlas-demo",action="store_true",help="Open the synthetic gradient demo")
+        mode.add_argument("--atlas-svg",type=Path,metavar="NEW.svg",help="Export aggregate chart from a report, plaintext project or synthetic demo")
         mode.add_argument("--infinity",action="store_true",help="Open the offline reading list and session controls")
         mode.add_argument("--muse-manifest",action="store_true",help="Print the offline Muse reference as JSON")
         mode.add_argument("--muse-compare",type=Path,metavar="FILE",help="Compare a manifest or Muse Python reference without executing it")
@@ -6529,9 +7723,16 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         mode.add_argument("--self-test",action="store_true",help="Run synthetic application checks without a display")
         mode.add_argument("--capsule",type=Path,help="Write a ZIP of synthetic Studio checks, logs and a version manifest")
         args=parser.parse_args(argv)
+        if args.atlas_demo and (args.report or args.project):
+            parser.error("Choose either the Atlas demo or your own review.")
         if args.project and (args.report or args.muse_manifest or args.muse_compare or args.muse_check or
                              args.capsule or args.self_test):
-            parser.error("Use --project alone or with --infinity.")
+            parser.error("Use --project alone or with --infinity or --atlas-svg.")
+        if args.atlas_svg:
+            try:
+                return atlas_file(args)
+            except (ValueError, OSError, RuntimeError) as exc:
+                parser.error(str(exc))
         if args.muse_manifest or args.muse_compare or args.muse_check:
             if args.report:
                 parser.error("Choose either a review report or a Muse comparison.")
@@ -6547,7 +7748,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--studio"], ["--receipt"]):
         if args.self_test:
             return studio_checks()
         try:
-            project=load_report(args.report) if args.report else None
+            project=load_report(args.report) if args.report else gradient_project() if args.atlas_demo else None
             app=Studio(project)
             if args.project and not app.open_project(args.project):
                 app.destroy()
