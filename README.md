@@ -12,6 +12,8 @@ not contact a provider, execute supplied artifacts or validate exploits.
 For a long review, [open Infinity Loop](#infinity-loop). Read without a timer,
 resume a saved section, or follow changes to your documentation for up to seven days.
 
+For an interactive example, [try the Gradient Atlas](#gradient-atlas).
+
 ### Start here
 
 ```bash
@@ -56,6 +58,64 @@ tab that opens the same native window. Its separate dependencies still apply.
 | **Chronicle** | Milestone slider and review comparison | Compare, replay or restore a checkpoint |
 | **Reports** | Export cards and approval control | Write a local report, evidence index or approved handoff |
 | **Settings** | Display controls and automatic outputs | Change contrast, compact mode and local persistence |
+
+### Gradient Atlas
+
+![Synthetic review of 80 files showing closure, evidence and reading progress](docs/review-atlas.svg)
+
+Open **Settings → Open Atlas demo** or run the command below. The demo
+contains 80 synthetic files, 480 records, two restorable milestones and
+12 checklist checkpoints. It opens on **Combined** with reading progress
+as the height of each block.
+
+```bash
+python3 main.py --studio --atlas-demo
+```
+
+**Try this first.** Pick the lightest group in the upper right of the
+Combined chart. Those files have high closure and documentation scores.
+Now select a point near the lower right. That group has high closure
+and fewer completed documentation checks. Open **Context** to read the
+underlying records.
+
+| Control | How to read it |
+| --- | --- |
+| **Combined** | Horizontal position represents closure. Vertical position represents evidence completeness. The two values determine each tile’s color together. Default metric height follows closure. |
+| **Reading** | Each finished record counts as one. A record with three of four sections read counts as 0.75. The file shows the average of its records. |
+| **Palette** | Studio uses distinct ramps by metric. Sunset applies a warm ramp. Contrast increases brightness across the range. The numeric labels remain available for every palette. |
+| **Height** | Choose the selected metric, recorded file size, a separate numeric layer, or Flat for equal base heights. |
+| **Midpoint** | Move the middle shade to a percentage between 1 and 99. For example, 25 gives more color variation to the first quarter of the scale. The underlying values stay fixed. |
+| **Distribution** | The legend covers all files, including those outside the visible terrain. Click to select the nearest point, then click again to cycle through files grouped at that point. |
+
+Numeric colors use OKLab interpolation. On Combined, the four corners of
+the Studio palette are indigo for low values on both axes, green for high
+closure, violet for high documentation, and pale cyan for high values on
+both. **Evidence** gives equal weight to provenance, summary, owner,
+a recorded closure decision and a test receipt. A complete checklist
+does not establish that a reported issue is valid or that a test passed.
+
+Rotate or zoom and switch layers to keep the same camera. Scrub the timeline
+to compare full milestones on the same layer. Terrain and index values come
+from the selected milestone. The header and current record continue to show
+the live workspace. Older count-only milestones support limited playback.
+
+#### Export a chart
+
+Choose **Reports → Atlas chart** for the current project. The SVG contains
+aggregate counts and equally weighted file averages. Grid counts group files
+by closure and documentation scores rounded to the nearest ten percentage
+points. There are no paths, review notes, record IDs, scripts or external loads.
+
+These commands work without a graphical display when Python has Tk installed.
+Use a new output filename for each command. Without an input, the first command
+recreates the synthetic example above. For encrypted projects, unlock the
+workspace in Studio and export from Reports.
+
+```bash
+python3 main.py --studio --atlas-svg example.svg
+python3 main.py --studio --atlas-svg report.svg existing-report.json
+python3 main.py --studio --atlas-svg current.svg --project saved.studio.json
+```
 
 ### Reading the terrain
 
@@ -267,6 +327,25 @@ When you return, open the project and choose **Return to DB-…**. A record whos
 saved text, notes, evidence or decision changed appears under **Changed since read**.
 Marking a record read leaves its decision, approval and token ledger alone.
 
+For a long record, use **Section read + next** to complete only the current
+section. Studio skips completed sections, wraps once and changes the button to
+**Finish record** for the last one. **Reopen section** reverses one mark.
+**Mark read + next** still marks the entire record. You can leave several
+records unfinished. Choose **In progress** in the Infinity Loop queue to
+return to any one of them. Changing the underlying document invalidates its
+partial marks. Adding an annotation preserves them.
+
+**Find section** searches within the selected record for literal text, ignoring
+case. Results show the first matching passage in each section. Filter by
+bookmarks, annotations or reading state. Use the arrow keys to select a result
+and Enter to open it. The section map shows progress with the Reading palette,
+violet marks for annotations, gold marks for bookmarks and mint for your position.
+
+**Focus** hides the index. Adjust the font with **A−** or **A+**. Click the
+words-per-minute control to change the estimate. Minutes remaining use the
+whitespace-separated word count of unread sections, rounded up at your chosen
+pace. The default is 200 words per minute.
+
 #### Follow a long review
 
 The session controls borrow the time limit and checkpoint pattern from
@@ -288,13 +367,19 @@ contacts a model or executes an attachment.
 You can set 1–10,080 minutes, 0–100,000 checks, 5–3,600 seconds between
 checks and 0–10,000 consecutive quiet checks. Zero disables the corresponding
 count limit. The first active limit ends the session. **Check now** brings
-the next check forward. **Pause** freezes the timer. **Resume** starts from
-the last complete result. **End** keeps the latest completed checkpoint.
+the next check forward. **End** keeps the latest completed checkpoint.
 
-The app must stay open for a timed session. Opening another project stops
-the current session. Reopening a saved project restores its history and
-last checked settings. **Continue history** starts a fresh time window
-only when you choose it. No work runs while the app is closed.
+**To pause overnight**, click **Pause**, then **Save** or use an enabled
+project autosave. Reopen the saved workspace and press **Resume**. Both the
+remaining active time and the wait until the next check are preserved, along
+with completed and quiet check counts. A pass interrupted in the middle
+restarts from the first record. No work runs while the app is closed.
+
+Saving while running preserves the history and last checked settings. Use
+**Pause** before saving to retain the exact timer as well. Opening another
+project ends the active session. Canceling an Open, Import or Close dialog
+restores the previous timer state. **Continue history** starts a fresh time
+window when there is no saved pause.
 
 #### Turn changes into a reading list
 
@@ -322,6 +407,13 @@ checkpoints. **Export trend** saves up to 128 as JSON with UTC timestamps,
 counts and fixed labels. It excludes record text, identifiers and hashes.
 These checkpoints keep the latest checklist and a history of counts. Use
 **Milestone** for a restorable copy of the full review.
+
+The four small charts show how many records still have prompts. The heatmap
+below them shows the share **without** prompts in each group. Brighter cells
+mean more records have cleared that group. Hover a column to preview its UTC
+time and counts. Click to hold a point, use the arrow keys to move and
+**Latest** to return to the newest result. Signed changes compare the count
+with the preceding retained checkpoint.
 
 #### Saved notes and long-form handoffs
 
@@ -363,6 +455,29 @@ sharing the unencrypted file.
 - [x] **69** Search saved reviewer notes and open the matching record.
 - [x] **70** Export a chaptered review book with linked receipt references.
 
+#### 71–90 · Gradients, section reading and session recovery
+
+- [x] **71** Display reading progress alongside the seven original layers.
+- [x] **72** Combine closure and evidence completeness in one chart.
+- [x] **73** Select a separate elevation metric or a flat view.
+- [x] **74** Switch among three palettes and move the gradient midpoint.
+- [x] **75** Choose a file by clicking a chart or distribution.
+- [x] **76** Keep the camera position when switching layers.
+- [x] **77** Rebuild historical views from matching full milestones.
+- [x] **78** Try the Atlas demo without importing a report.
+- [x] **79** Export a static SVG from Reports or the terminal.
+- [x] **80** Compare four review groups over up to 128 checkpoints.
+- [x] **81** Inspect the time and count changes for an individual checkpoint.
+- [x] **82** Save both clocks and the check counters on an explicit pause.
+- [x] **83** Restore the prior timer state after canceling a project dialog.
+- [x] **84** Keep progress in multiple partially read documents.
+- [x] **85** Mark or reopen sections individually and skip completed sections.
+- [x] **86** Filter the queue to records in progress.
+- [x] **87** Find passages in bookmarked, annotated, read or unread sections.
+- [x] **88** Browse large report indexes in groups of 100 records.
+- [x] **89** Hide the index, resize the text and set a personal reading pace.
+- [x] **90** Detect a saved project selected as an import and direct the user to Open.
+
 ### Extra controls and safeguards
 
 - [x] Adjustable gradient midpoint, optional hatching, file-size elevation and compact layout.
@@ -376,6 +491,9 @@ sharing the unencrypted file.
 
 | Shortcut | Action |
 | --- | --- |
+| Ctrl / Cmd + F | Find a section in Context |
+| Ctrl / Cmd + Enter | Apply the current section button in Context |
+| Alt + Left / Right | Previous or next section in Context |
 | Ctrl / Cmd + K | Find a file, owner, record or workspace |
 | Ctrl / Cmd + I | Import an existing report |
 | Ctrl / Cmd + O | Open a saved project |
@@ -431,7 +549,9 @@ with the reference. It cannot establish that tests passed or that a reported
 issue is valid.
 
 The self-test uses synthetic inputs and needs Tk installed but no graphical
-display. The capsule contains a manifest with the source digest and version
+display. If a window cannot open, check that the same interpreter can open
+`python3 -m tkinter` on your desktop. On a machine without a desktop, use
+`--self-test` or `--atlas-svg` to check the installation. The capsule contains a manifest with the source digest and version
 information, plus standard output and error logs. It only runs the built-in
 review checks. The temporary directory is a working directory, not a sandbox.
 Use a fresh ZIP filename each time.
