@@ -2,7 +2,7 @@
 
 ## Native Review Studio
 
-**One Python file. Six connected workspaces. No Daybreak API needed.**
+**One Python file. Nine connected views. No Daybreak API needed.**
 
 Open an existing report, select a file on the terrain, and follow its review through
 a decision, an evidence receipt and a dated milestone. The Studio runs locally.
@@ -48,6 +48,7 @@ tab that opens the same native window. Its separate dependencies still apply.
 | **Context** | Folder tree and section minimap | Annotate, cite, cache an excerpt or document a decision |
 | **Capture** | Evidence graph and radar | Link notes, commits, screenshots and test receipts |
 | **Orchestra** | Review columns and memory plan | Compare saved assessments and plan sequential jobs |
+| **Muse** | Profile comparison, local file checks and receipts | Compare saved documentation plans and pinned files |
 | **Chronicle** | Milestone slider and review comparison | Compare, replay or restore a checkpoint |
 | **Reports** | Export cards and approval control | Write a local report, evidence index or approved handoff |
 | **Settings** | Display controls and automatic outputs | Change contrast, compact mode and local persistence |
@@ -149,6 +150,91 @@ with no outside billing enforcement.
 - [x] **28 · Local Codex continuity.** Import saved findings and notes, review decisions and export approved documentation without a Daybreak API. No account access is required.
 - [ ] **29 · Managed cloud regression environments.** A portable test capsule runs built-in Studio checks in a temporary working directory on the current machine. It does not provision an isolated cloud machine.
 - [x] **30 · Automatic local reporting.** Saved actions update the project log and documentation state. Enable automatic progress HTML under Settings. Export the evidence index or approved records when needed.
+
+### Muse Glimmer · 20 offline additions
+
+Choose **Muse** in the sidebar or **Orchestra → Muse settings**. The page uses
+the **Muse-Glimmer-30B** reference from
+[Super Trellis](https://github.com/ornab74/super-trellis/blob/main/forge/muse_engine.py).
+You can compare documentation plans and check files you already have without
+installing CUDA or opening a provider account.
+
+| Profile | Context | Thinking | Strength | Initial | Maximum |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Fast (default) | 32,768 | 2,048 | medium | 0 | 16,000 |
+| Studio | 65,536 | 8,192 | high | 16,384 | 32,768 |
+| Deep | 131,072 | 24,576 | xhigh | 32,768 | 49,152 |
+
+#### Plan a documentation review
+
+- [x] **31 · Compare profiles.** See all five reference fields for Fast, Studio and Deep together.
+- [x] **32 · Save an opt-in profile.** Projects without Muse settings start on Fast. Choose Save Studio or Save Deep to change it.
+- [x] **33 · Estimate input size.** Choose the saved summary, decision, glossary or a manually entered token count.
+- [x] **34 · Reserve context.** Set a margin from 0% to 90% and inspect the segmented context bars.
+- [x] **35 · Catch two distinct limits.** See when the request exceeds context or the profile’s output ceiling.
+- [x] **36 · Check file allowances.** Compare the plan against the selected file’s available tokens without charging its wallet.
+- [x] **37 · Compare duration and cost.** Apply saved throughput, token price and GPU rental rate to each profile.
+- [x] **38 · Export a comparison.** Save the current estimates as JSON without the underlying review text or file path.
+
+For a concrete example, set manual input to 1,200, output to 500 and headroom
+to 10%. Fast reserves 3,277 tokens and counts 3,748 for the task, leaving
+25,743 free. At 50 tokens per second that is about 75 seconds. Text estimates
+use four characters per token. The planner counts the full thinking allowance,
+treats Maximum as an output limit and shows Initial for reference. These are
+planning assumptions. No model is loaded and no bill is incurred.
+
+#### Compare reference data and check local files
+
+- [x] **39 · Freeze a reference manifest.** Export the pinned metadata, source revision and six artifact roles from **Reference**.
+- [x] **40 · Compare source declarations.** Read the tracked values in a selected `muse_engine.py` without importing it.
+- [x] **41 · Review field changes.** Compare exported JSON and identify changed or missing fields by name.
+- [x] **42 · Check base and draft identities.** Compare the GGUFs separately so a matching draft cannot stand in for the base file.
+- [x] **43 · Check vision size and digest.** Show the projector revision and require both the pinned length and SHA-256.
+- [x] **44 · Check the CUDA archive.** Compare its digest and display the three declared library names. The archive stays compressed.
+- [x] **45 · Distinguish source from settings.** Check the full bytes of both Python files separately from the tracked declarations.
+- [x] **46 · Monitor or cancel a read.** Watch progress while hashing a selected file. Cancel without saving a partial receipt.
+
+| Check files role | Reference |
+| --- | --- |
+| `model` | `Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf` from [trellis_forge.py](https://github.com/ornab74/super-trellis/blob/main/forge/trellis_forge.py) |
+| `draft` | `dflash-Muse-Glimmer-30B-Q4_K_M.gguf` |
+| `vision` | `mmproj-Muse-Glimmer-30B-Q4_K_M.gguf` · 1,400,328,928 bytes |
+| `cuda` | `cudart-llama-b12821-bin-ubuntu-cuda-12.8-x64.tar.gz` |
+| `engine` | `forge/muse_engine.py` |
+| `entropy` | `forge/quantum_entropy.py` |
+
+Source snapshot recorded for this build
+`b94e62eb831780c9bf7df7a5c0e3e02ab5d08d9a8278923c3a9a4e5059e1bbf6`
+
+The full JSON manifest contains the expected SHA-256 values, vision revision,
+archive URL and CUDA library names. These are reference values from this snapshot.
+The two Python file digests cover the exact UTF-8 source copies, including line
+endings. A file with a different name can still match by content. A declaration
+comparison covers top-level constants and the `quantum_entropy` import only.
+It does not establish that the whole file is identical or that any runtime works.
+
+#### Keep the review record
+
+- [x] **47 · Track receipt history.** Keep the last 120 completed comparisons in the project. Double-click a receipt for the observed and expected hashes.
+- [x] **48 · Flag outdated references.** Checks from a different manifest are labeled separately from matches and mismatches.
+- [x] **49 · Export path-free receipts.** Export role, byte count, time, digests, filename-match flag and result without local paths or file contents.
+- [x] **50 · Keep the note’s planning context.** Orchestra shows the profile selected when the Muse review was last edited, even after the active plan changes. The setting does not identify the author of the note.
+
+The same checks are available from the terminal. These commands need Python
+with Tk installed but can run without a display. Supply your own local files.
+
+```bash
+python3 main.py --studio --muse-manifest > muse-reference.json
+python3 main.py --studio --muse-compare muse-reference.json
+python3 main.py --studio --muse-compare /path/to/forge/muse_engine.py
+python3 main.py --studio --muse-check entropy /path/to/forge/quantum_entropy.py
+```
+
+Exit code 0 indicates a match or successful manifest output, 1 indicates a
+difference, and 2 indicates a usage or file error. Terminal checks print a
+result without changing a project. In the GUI, save your project to retain
+receipts. Review Studio never imports the selected modules, downloads weights,
+connects to a GPU, or invokes model inference.
 
 ### Extra controls and safeguards
 
