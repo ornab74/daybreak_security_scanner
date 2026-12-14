@@ -1513,6 +1513,37 @@ on first use without deleting their source files. Generic JSON evidence can be
 imported with `SecureVault.import_json()`; the original remains untouched so
 the operator can verify migration before any cleanup.
 
+Reusable Python lab workflows can be imported into the same encrypted vault:
+
+```bash
+python workflow_catalog.py import aws_kvm_workflow.py --mission kvmctf \
+  --title "AWS KVM workflow" --purpose "Bounded AWS KVM lab control" \
+  --runtime aws --tag kvm --tag nested-virtualization
+python workflow_catalog.py search "nested VMX event state" --mission kvmctf
+```
+
+Use another mission slug and `--runtime docker` for Docker-based workflows.
+The exact SQLite vector index contains only opaque IDs and keyed vectors;
+source, titles, tags, and review status stay AES-GCM encrypted in the vault.
+LanceDB can be enabled with `DAYBREAK_WORKFLOW_LANCE=1` when its native
+backend is healthy; it is an optional accelerator with the same opaque schema.
+`list` and `get ID`
+return metadata; `get ID --source` explicitly prints source to the terminal.
+Imports preserve the original file, reject symlinks and malformed Python, and
+deduplicate identical source, runtime, and contract within a mission. `--parent-id` links revised
+versions. An optional `--contract contract.json` stores bounded capability,
+parameter, matched-control, evidence, stop-condition, runtime, and cost fields
+alongside each version; changing the contract creates a new version. The
+template planner can retrieve reference metadata, but catalog
+entries are **reference-only**. Importing or retrieving one never authorizes
+or executes it; execution remains in the code-owned reviewed runner registry.
+If the vector backend is unavailable, search falls back to the encrypted
+catalog. `rebuild` recreates the index without exposing plaintext to LanceDB.
+
+HTML reports use `nh3.escape` for dynamic text and allowlist CSS classes.
+The desktop uses Tk plain-text widgets, so it preserves text and filters
+control characters instead of applying an HTML sanitizer to Python or logs.
+
 The DigitalOcean node installs kernel build and analysis prerequisites. Standard
 Droplets do not guarantee nested virtualization, so the tab treats them as
 build/analysis nodes. Run local exploit validation only on an operator-owned KVM

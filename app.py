@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import html
 import json
 import os
 import queue
@@ -56,7 +55,6 @@ def _prepare_linux_gui_home() -> Path | None:
 DAYBREAK_GUI_HOME = _prepare_linux_gui_home()
 
 import customtkinter as ctk
-import nh3
 from openai import OpenAI
 from lockfiles import parse_dependency_file
 from customtkinter.windows.widgets.core_rendering import DrawEngine
@@ -225,11 +223,8 @@ class Risk(str, Enum):
 
 
 def clean_for_ui(value: object, max_len: int = 100_000) -> str:
+    """Normalize plain Tk text without HTML round-tripping or source mangling."""
     text = str(value)
-    try:
-        text = html.unescape(nh3.clean(text, tags=set(), attributes={}))
-    except Exception:
-        pass
     text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
     return text[:max_len]
 

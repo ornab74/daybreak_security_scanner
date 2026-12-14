@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -132,6 +134,17 @@ class SecureVault:
             return db.execute(
                 "SELECT 1 FROM vault_records WHERE record_key=?", (key,)
             ).fetchone() is not None
+
+    def list_keys(self, prefix: str) -> list[str]:
+        """List opaque logical keys without decrypting or exposing record values."""
+        key = self._key(prefix)
+        if not self.path.exists():
+            return []
+        with self._connect() as db:
+            return [row[0] for row in db.execute(
+                "SELECT record_key FROM vault_records WHERE substr(record_key,1,?)=? "
+                "ORDER BY record_key", (len(key), key)
+            )]
 
     def import_json(self, path: Path, *, record_key: str) -> dict[str, object]:
         """Validate and encrypt a JSON file without deleting or rewriting it."""
@@ -346,6 +359,13 @@ def decrypt_secret(nonce: bytes, ciphertext: bytes, *, aad: bytes) -> bytes:
         return AESGCM(_get_or_create_master_key()).decrypt(nonce, ciphertext, aad)
     except Exception as exc:
         raise SecureStoreError("Secret decryption or authentication failed.") from exc
+
+
+def vault_hmac(purpose: bytes, value: bytes) -> bytes:
+    """Domain-separated keyed digest for private, rebuildable search features."""
+    if not purpose or not value:
+        raise SecureStoreError("Keyed digest requires a purpose and value.")
+    return hmac.new(_get_or_create_master_key(), purpose + b"\x00" + value, hashlib.sha256).digest()
 
 
 def _save_secret(value: str, path: Path, aad: bytes, label: str) -> None:

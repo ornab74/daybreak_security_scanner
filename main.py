@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
-import html
 import json
 import math
 import os
@@ -3703,6 +3702,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"AUTONOMOUS DISPATCHER · {controller_state} · "
                     f"{len(fresh_controllers)}/{self.aws_lane_count.get()} lanes responding · "
                     f"last heartbeat {controller_age:.0f}s ago"
+                    + (f" · {str(controller.get('blocker', ''))[:150]}" if controller.get("blocker") else "")
                 ), fg=controller_color)
                 live_states = []
                 live_paths = sorted(
@@ -3753,7 +3753,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 template_by_lane = {
                     str(item.get("owner", "")).removeprefix("template-"): item
                     for item in template_tasks if item.get("state") == "planning" and
-                    str(item.get("owner", "")).startswith("template-")
+                    str(item.get("owner", "")).startswith("template-") and
+                    time.time() - float(item.get("updated_at", 0) or 0) < 120
                 }
                 template_counts = {}
                 for task in template_tasks:
@@ -10389,12 +10390,15 @@ def render_sarif(findings: Sequence[Finding], metadata: dict) -> dict:
 
 
 def render_html(findings: Sequence[Finding], metadata: dict) -> str:
+    from nh3 import escape as html_escape
+
     rows = []
     for f in findings:
+        severity = f.severity if f.severity in {"critical", "high", "medium", "low"} else "unknown"
         rows.append("<tr><td class='%s'>%s</td><td>%s</td><td><code>%s:%d</code></td><td>%s</td><td><code>%s</code></td><td>%s</td></tr>" % (
-            f.severity, html.escape(f.severity.upper()), html.escape(f.rule_id), html.escape(f.path), f.line,
-            html.escape(f.title), html.escape(f.evidence), html.escape(f.guidance)))
-    payload = html.escape(json.dumps(metadata, indent=2))
+            severity, html_escape(f.severity.upper()), html_escape(f.rule_id), html_escape(f.path), int(f.line),
+            html_escape(f.title), html_escape(f.evidence), html_escape(f.guidance)))
+    payload = html_escape(json.dumps(metadata, indent=2))
     return f"""<!doctype html><meta charset='utf-8'><title>Daybreak scan</title>
 <style>body{{font:14px system-ui;margin:2rem;background:#10151c;color:#e8eef7}}table{{border-collapse:collapse;width:100%}}th,td{{padding:.6rem;border:1px solid #34404f;text-align:left;vertical-align:top}}code,pre{{white-space:pre-wrap}}.critical{{color:#ff657a}}.high{{color:#ff9f5b}}.medium{{color:#ffd166}}</style>
 <h1>Daybreak Super Scanner</h1><pre>{payload}</pre><table><thead><tr><th>Risk</th><th>Rule</th><th>Location</th><th>Finding</th><th>Evidence</th><th>Remediation</th></tr></thead><tbody>{''.join(rows)}</tbody></table>"""
