@@ -374,6 +374,24 @@ AWS_KVM_EXPLORATORY_XSAVE_USER_DATA = AWS_KVM_EXPLORATORY_XSAVE_USER_DATA.replac
     "-cpu host",
 )
 
+# These are AWS-only build/feature gates for queued candidates.  They do not
+# decide a vulnerability and intentionally self-delete with the instance.
+AWS_KVM_XFD_PREFLIGHT_USER_DATA = AWS_KVM_EXPLORATORY_XSAVE_USER_DATA.replace(
+    "DAYBREAK_STAGE=exploratory-xsave", "DAYBREAK_STAGE=candidate-xfd-preflight"
+).replace(
+    "printf 'DAYBREAK_XSAVE_UNAME='; uname -r",
+    "printf 'DAYBREAK_XSAVE_UNAME='; uname -r\n"
+    "if grep -qw xfd /proc/cpuinfo; then echo 'DAYBREAK_XFD_FEATURE=available'; "
+    "else echo 'DAYBREAK_XFD_FEATURE=unavailable'; fi",
+).replace(
+    "DAYBREAK_EXPLORATORY_XSAVE=PASS", "DAYBREAK_XFD_PREFLIGHT=PASS",
+)
+AWS_KVM_XSAVE_BOUNDARY_PREFLIGHT_USER_DATA = AWS_KVM_EXPLORATORY_XSAVE_USER_DATA.replace(
+    "DAYBREAK_STAGE=exploratory-xsave", "DAYBREAK_STAGE=candidate-xsave-boundary-preflight"
+).replace(
+    "DAYBREAK_EXPLORATORY_XSAVE=PASS", "DAYBREAK_XSAVE_BOUNDARY_PREFLIGHT=PASS",
+)
+
 _CANDIDATE_VMX_EPT_NMI_PATCH = (
     POC_HARNESS_ROOT / "poc-2de819924f1a43bd.patch"
 ).read_text(encoding="utf-8")
@@ -432,6 +450,8 @@ WORKLOAD_USER_DATA = {
     "target-boot-control": AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA,
     "exploratory-vmx": AWS_KVM_EXPLORATORY_VMX_USER_DATA,
     "exploratory-xsave": AWS_KVM_EXPLORATORY_XSAVE_USER_DATA,
+    "candidate-xfd-preflight": AWS_KVM_XFD_PREFLIGHT_USER_DATA,
+    "candidate-xsave-boundary-preflight": AWS_KVM_XSAVE_BOUNDARY_PREFLIGHT_USER_DATA,
     "candidate-vmx-ept-nmi": AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA,
 }
 
@@ -1504,6 +1524,10 @@ def launch_control(
             "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS",
             "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS",
         ))
+    elif plan.workload == "candidate-xfd-preflight":
+        workload_passed = "DAYBREAK_XFD_PREFLIGHT=PASS" in output
+    elif plan.workload == "candidate-xsave-boundary-preflight":
+        workload_passed = "DAYBREAK_XSAVE_BOUNDARY_PREFLIGHT=PASS" in output
     else:
         workload_passed = all(marker in output for marker in (
             f"DAYBREAK_ARCHIVE_ACTUAL_BYTES={KVMCTF_ARCHIVE_BYTES}",
@@ -1543,6 +1567,9 @@ def launch_control(
                 "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS" in output
             ),
             "candidate_two_rounds": "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS" in output,
+            "xfd_feature_available": "DAYBREAK_XFD_FEATURE=available" in output,
+            "xfd_preflight": "DAYBREAK_XFD_PREFLIGHT=PASS" in output,
+            "xsave_boundary_preflight": "DAYBREAK_XSAVE_BOUNDARY_PREFLIGHT=PASS" in output,
             "script_pass": "DAYBREAK_RESULT=PASS" in output,
             "complete": "DAYBREAK_COMPLETE=1" in output,
             "operator_stopped": operator_stopped,

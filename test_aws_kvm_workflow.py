@@ -9,6 +9,8 @@ from aws_kvm_workflow import (
     AWS_KVM_EXPLORATORY_VMX_USER_DATA,
     AWS_KVM_EXPLORATORY_XSAVE_USER_DATA,
     AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA,
+    AWS_KVM_XFD_PREFLIGHT_USER_DATA,
+    AWS_KVM_XSAVE_BOUNDARY_PREFLIGHT_USER_DATA,
     AWS_KVM_USER_DATA,
     KVMCTF_ARCHIVE_BYTES,
     KVMCTF_ARCHIVE_URL,
@@ -146,6 +148,18 @@ class AWSKVMWorkflowTests(unittest.TestCase):
         self.assertIn("DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS", script)
         self.assertIn("for round in 1 2", script)
         self.assertIn("DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS", script)
+
+    def test_candidate_preflights_are_aws_only_bounded_xsave_builds(self):
+        for script, stage, marker in (
+            (AWS_KVM_XFD_PREFLIGHT_USER_DATA, "candidate-xfd-preflight", "DAYBREAK_XFD_PREFLIGHT=PASS"),
+            (AWS_KVM_XSAVE_BOUNDARY_PREFLIGHT_USER_DATA, "candidate-xsave-boundary-preflight", "DAYBREAK_XSAVE_BOUNDARY_PREFLIGHT=PASS"),
+        ):
+            self.assertLess(len(script.encode("utf-8")), MAX_USER_DATA_BYTES)
+            self.assertIn(f"DAYBREAK_STAGE={stage}", script)
+            self.assertIn("kvm-unit-tests", script)
+            self.assertIn("./x86/run ./x86/xsave.flat", script)
+            self.assertIn(marker, script)
+        self.assertIn("DAYBREAK_XFD_FEATURE=", AWS_KVM_XFD_PREFLIGHT_USER_DATA)
 
     def test_plan_is_exactly_one_zero_ingress_console_only_node(self):
         plan = _plan()
