@@ -5,6 +5,8 @@ import unittest
 from aws_kvm_workflow import (
     AWSKVMPlan,
     AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
+    AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA,
+    AWS_KVM_EXPLORATORY_VMX_USER_DATA,
     AWS_KVM_USER_DATA,
     KVMCTF_ARCHIVE_BYTES,
     KVMCTF_ARCHIVE_URL,
@@ -95,6 +97,29 @@ class AWSKVMWorkflowTests(unittest.TestCase):
             if control_params[key] != archive_params[key]
         }
         self.assertEqual(differing, {"UserData"})
+
+    def test_exact_target_boot_control_is_bounded_and_fail_closed(self):
+        script = AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA
+        self.assertLess(len(script.encode("utf-8")), MAX_USER_DATA_BYTES)
+        self.assertIn("kvmctf-6.18.54/bzImage/bzImage", script)
+        self.assertIn("modules/6.18.54-kasan+", script)
+        self.assertIn("kexec -l", script)
+        self.assertIn("systemctl kexec", script)
+        self.assertIn("DAYBREAK_TARGET_UNAME=", script)
+        self.assertIn("DAYBREAK_TARGET_CREATE_VM=PASS", script)
+        self.assertIn("shutdown -h +12", script)
+        self.assertNotIn("AWS_ACCESS_KEY", script)
+
+    def test_exploratory_vmx_is_bounded_and_labeled_non_target(self):
+        script = AWS_KVM_EXPLORATORY_VMX_USER_DATA
+        self.assertLess(len(script.encode("utf-8")), MAX_USER_DATA_BYTES)
+        self.assertIn("DAYBREAK_STAGE=exploratory-vmx", script)
+        self.assertIn("kvm-unit-tests", script)
+        self.assertIn("ea91ac1763561b23e7eba3f7c1fa3d45f29b89be", script)
+        self.assertIn("git -C /tmp/kvm-unit-tests fetch --depth 1", script)
+        self.assertIn("-g vmx", script)
+        self.assertIn("DAYBREAK_EXPLORATORY_UNAME=", script)
+        self.assertIn("DAYBREAK_EXPLORATORY_VMX=PASS", script)
 
     def test_plan_is_exactly_one_zero_ingress_console_only_node(self):
         plan = _plan()

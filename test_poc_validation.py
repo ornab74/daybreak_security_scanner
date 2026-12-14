@@ -33,6 +33,7 @@ class ValidationPlannerTests(unittest.TestCase):
             self.assertEqual(metrics["approved_candidates"], 2)
             self.assertLessEqual(metrics["root_cause_clusters"], 2)
             self.assertEqual(metrics["confirmed_vulnerabilities"], 0)
+            self.assertEqual(metrics["executed_cases"], 0)
             self.assertEqual(metrics["validation_rate"], 0)
 
             source = Path(directory) / "linux"
@@ -46,6 +47,12 @@ class ValidationPlannerTests(unittest.TestCase):
                 "user.email=test@example.invalid", "commit", "-qm", "fixture"], check=True)
             binding = planner.bind_source(source, 2)
             self.assertGreaterEqual(binding["source_bound"], 1)
+            case = planner.top_cases(1)[0]
+            planner.record_runtime(
+                case["id"], state="runtime_exploratory", disposition="deferred",
+                method="non-target-control", evidence={"proves": "control executed"},
+            )
+            self.assertEqual(planner.metrics()["executed_cases"], 1)
             self.assertEqual(planner.chainable_cases(), [])
 
 

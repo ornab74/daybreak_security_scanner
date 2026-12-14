@@ -217,9 +217,142 @@ echo 'DAYBREAK_ARCHIVE_REMOVED=1'
 result=PASS
 '''
 
+AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA = rf'''#!/bin/bash
+set -Eeuo pipefail
+exec > >(tee -a /var/log/daybreak-target-boot.log /dev/console) 2>&1
+archive=/var/tmp/kvmctf-latest.tar.gz
+release=6.18.54-kasan+
+finish() {{
+  rc=$?
+  echo "DAYBREAK_SCRIPT_RC=${{rc}}"
+  echo 'DAYBREAK_RESULT=FAIL'
+  echo 'DAYBREAK_COMPLETE=1'
+  sync; sleep 180
+  shutdown -h now || poweroff -f || true
+}}
+trap finish EXIT
+shutdown -h +12
+echo 'DAYBREAK_STAGE=target-boot-prepare'
+export DEBIAN_FRONTEND=noninteractive
+timeout 300 apt-get -o Acquire::Retries=2 update -qq
+timeout 300 apt-get -o Acquire::Retries=2 install -y -qq ca-certificates curl gzip tar initramfs-tools kexec-tools
+timeout 720 curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+  --retry 3 --retry-all-errors --connect-timeout 20 --max-time 700 \
+  --max-filesize 3600000000 --output "${{archive}}" '{KVMCTF_ARCHIVE_URL}'
+test "$(stat -c %s "${{archive}}")" -eq {KVMCTF_ARCHIVE_BYTES}
+tar -xzf "${{archive}}" -C /var/tmp \
+  kvmctf-6.18.54/bzImage/bzImage \
+  kvmctf-6.18.54/modules/6.18.54-kasan+
+install -m 0644 /var/tmp/kvmctf-6.18.54/bzImage/bzImage "/boot/vmlinuz-${{release}}"
+rm -rf "/lib/modules/${{release}}"
+cp -a "/var/tmp/kvmctf-6.18.54/modules/${{release}}" "/lib/modules/${{release}}"
+depmod "${{release}}"
+update-initramfs -c -k "${{release}}"
+
+cat >/usr/local/sbin/daybreak-target-control <<'DAYBREAK_STAGE2'
+#!/bin/bash
+set -Eeuo pipefail
+exec > >(tee -a /var/log/daybreak-target-control.log /dev/console) 2>&1
+result=FAIL
+finish() {{
+  rc=$?
+  echo "DAYBREAK_SCRIPT_RC=${{rc}}"
+  echo "DAYBREAK_RESULT=${{result}}"
+  echo 'DAYBREAK_COMPLETE=1'
+  sync; sleep 180
+  shutdown -h now || poweroff -f || true
+}}
+trap finish EXIT
+shutdown -h +8
+echo 'DAYBREAK_STAGE=target-boot-control'
+printf 'DAYBREAK_TARGET_UNAME='; uname -r
+test "$(uname -r)" = '6.18.54-kasan+'
+grep -qw vmx /proc/cpuinfo
+modprobe kvm
+modprobe kvm_intel || true
+test -c /dev/kvm
+python3 - <<'DAYBREAK_PY'
+import fcntl, os
+fd = os.open('/dev/kvm', os.O_RDWR | os.O_CLOEXEC)
+api = fcntl.ioctl(fd, 0xAE00, 0)
+assert api == 12, api
+vm = fcntl.ioctl(fd, 0xAE01, 0)
+assert vm >= 0, vm
+os.close(vm); os.close(fd)
+print('DAYBREAK_TARGET_KVM_API=12')
+print('DAYBREAK_TARGET_CREATE_VM=PASS')
+DAYBREAK_PY
+result=PASS
+DAYBREAK_STAGE2
+chmod 0700 /usr/local/sbin/daybreak-target-control
+cat >/etc/systemd/system/daybreak-target-control.service <<'DAYBREAK_UNIT'
+[Unit]
+Description=Daybreak exact kvmCTF target control
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/daybreak-target-control
+[Install]
+WantedBy=multi-user.target
+DAYBREAK_UNIT
+systemctl enable daybreak-target-control.service
+kexec -l "/boot/vmlinuz-${{release}}" \
+  --initrd="/boot/initrd.img-${{release}}" \
+  --command-line="$(cat /proc/cmdline)"
+echo 'DAYBREAK_TARGET_BOOT_PREPARED=1'
+rm -f "${{archive}}"
+sync
+trap - EXIT
+systemctl kexec
+'''
+
+AWS_KVM_EXPLORATORY_VMX_USER_DATA = r'''#!/bin/bash
+set -Eeuo pipefail
+exec > >(tee -a /var/log/daybreak-exploratory-vmx.log /dev/console) 2>&1
+result=FAIL
+finish() {
+  rc=$?
+  echo "DAYBREAK_SCRIPT_RC=${rc}"
+  echo "DAYBREAK_RESULT=${result}"
+  echo 'DAYBREAK_COMPLETE=1'
+  sync; sleep 180
+  shutdown -h now || poweroff -f || true
+}
+trap finish EXIT
+shutdown -h +12
+echo 'DAYBREAK_STAGE=exploratory-vmx'
+printf 'DAYBREAK_EXPLORATORY_UNAME='; uname -r
+grep -qw vmx /proc/cpuinfo
+export DEBIAN_FRONTEND=noninteractive
+timeout 300 apt-get -o Acquire::Retries=2 update -qq
+timeout 420 apt-get -o Acquire::Retries=2 install -y -qq qemu-system-x86 git build-essential
+mkdir /tmp/kvm-unit-tests
+git -C /tmp/kvm-unit-tests init -q
+git -C /tmp/kvm-unit-tests remote add origin https://gitlab.com/kvm-unit-tests/kvm-unit-tests.git
+timeout 180 git -C /tmp/kvm-unit-tests fetch --depth 1 origin ea91ac1763561b23e7eba3f7c1fa3d45f29b89be
+git -C /tmp/kvm-unit-tests checkout -q --detach FETCH_HEAD
+test "$(git -C /tmp/kvm-unit-tests rev-parse HEAD)" = ea91ac1763561b23e7eba3f7c1fa3d45f29b89be
+echo 'DAYBREAK_KUT_COMMIT=ea91ac1763561b23e7eba3f7c1fa3d45f29b89be'
+(cd /tmp/kvm-unit-tests && timeout 120 ./configure && timeout 300 make -j4)
+runner=/tmp/kvm-unit-tests/run_tests.sh
+test -x "${runner}"
+echo "DAYBREAK_KUT_RUNNER=${runner}"
+set +e
+(cd /tmp/kvm-unit-tests && timeout 240 ./run_tests.sh -g vmx) 2>&1 | tee /tmp/daybreak-vmx-tests.log
+test_rc=${PIPESTATUS[0]}
+set -e
+tail -n 120 /tmp/daybreak-vmx-tests.log | sed 's/^/DAYBREAK_VMX_TEST_LOG=/'
+echo "DAYBREAK_VMX_TEST_RC=${test_rc}"
+test "${test_rc}" -eq 0
+echo 'DAYBREAK_EXPLORATORY_VMX=PASS'
+result=PASS
+'''
+
 WORKLOAD_USER_DATA = {
     "control": AWS_KVM_USER_DATA,
     "archive-preflight": AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
+    "target-boot-control": AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA,
+    "exploratory-vmx": AWS_KVM_EXPLORATORY_VMX_USER_DATA,
 }
 
 
@@ -1267,15 +1400,22 @@ def launch_control(
     leftovers = _leftovers(client, instance_id) if instance_id else {
         "clean": False, "reason": "Instance identity was not established after launch attempt."
     }
-    workload_passed = (
-        "DAYBREAK_KVM_CONTROL=PASS" in output
-        if plan.workload == "control"
-        else all(marker in output for marker in (
+    if plan.workload == "control":
+        workload_passed = "DAYBREAK_KVM_CONTROL=PASS" in output
+    elif plan.workload == "target-boot-control":
+        workload_passed = all(marker in output for marker in (
+            "DAYBREAK_TARGET_UNAME=6.18.54-kasan+",
+            "DAYBREAK_TARGET_KVM_API=12",
+            "DAYBREAK_TARGET_CREATE_VM=PASS",
+        ))
+    elif plan.workload == "exploratory-vmx":
+        workload_passed = "DAYBREAK_EXPLORATORY_VMX=PASS" in output
+    else:
+        workload_passed = all(marker in output for marker in (
             f"DAYBREAK_ARCHIVE_ACTUAL_BYTES={KVMCTF_ARCHIVE_BYTES}",
             "DAYBREAK_ARCHIVE_GZIP=PASS",
             "DAYBREAK_ARCHIVE_REMOVED=1",
         ))
-    )
     passed = (
         workload_passed
         and "DAYBREAK_RESULT=PASS" in output
@@ -1299,6 +1439,10 @@ def launch_control(
             ),
             "archive_gzip_pass": "DAYBREAK_ARCHIVE_GZIP=PASS" in output,
             "archive_removed": "DAYBREAK_ARCHIVE_REMOVED=1" in output,
+            "target_kernel": "DAYBREAK_TARGET_UNAME=6.18.54-kasan+" in output,
+            "target_kvm_api": "DAYBREAK_TARGET_KVM_API=12" in output,
+            "target_create_vm": "DAYBREAK_TARGET_CREATE_VM=PASS" in output,
+            "exploratory_vmx": "DAYBREAK_EXPLORATORY_VMX=PASS" in output,
             "script_pass": "DAYBREAK_RESULT=PASS" in output,
             "complete": "DAYBREAK_COMPLETE=1" in output,
             "operator_stopped": operator_stopped,
