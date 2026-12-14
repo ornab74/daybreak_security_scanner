@@ -195,7 +195,7 @@ test "${{available}}" -ge 8000000000
 
 export DEBIAN_FRONTEND=noninteractive
 timeout 300 apt-get -o Acquire::Retries=2 update -qq
-timeout 300 apt-get -o Acquire::Retries=2 install -y -qq ca-certificates curl gzip
+timeout 300 apt-get -o Acquire::Retries=2 install -y -qq ca-certificates curl gzip tar
 timeout 720 curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
   --retry 3 --retry-all-errors --connect-timeout 20 \
   --max-time 700 --max-filesize 3600000000 \
@@ -204,7 +204,7 @@ actual=$(stat -c %s "${{archive}}")
 echo "DAYBREAK_ARCHIVE_ACTUAL_BYTES=${{actual}}"
 test "${{actual}}" -eq {KVMCTF_ARCHIVE_BYTES}
 sha256sum "${{archive}}" | sed 's/^/DAYBREAK_ARCHIVE_SHA256=/'
-timeout 600 gzip -t "${{archive}}"
+timeout 600 tar -tzf "${{archive}}" | sed -n '1,120p' | sed 's/^/DAYBREAK_ARCHIVE_ENTRY=/'
 echo 'DAYBREAK_ARCHIVE_GZIP=PASS'
 rm -f "${{archive}}"
 echo 'DAYBREAK_ARCHIVE_REMOVED=1'
