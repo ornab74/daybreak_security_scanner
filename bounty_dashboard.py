@@ -262,6 +262,8 @@ class BountyDashboard(tk.Frame):
         self._fleet_active = False
         self._fleet_queue = queue.Queue()
         self._fleet_checks = {}
+        self._fleet_page = 0
+        self._fleet_page_size = 40
         setup = self._card(page, 11); setup.pack(fill="x", pady=(0, 9))
         self._label(setup, "BOUNDED POC IDEA FLEET", 14, self.colors["mint"], True).pack(anchor="w")
         self._label(
@@ -270,8 +272,10 @@ class BountyDashboard(tk.Frame):
             "it does not execute a POC. AWS validation remains a separate one-candidate DryRun workflow.",
             11, self.colors["muted"], wraplength=1050,
         ).pack(anchor="w", pady=(4, 8))
+        self._label(setup, f"Saved POC database · {self.fleet_store.path}",
+                    9, self.colors["muted"], wraplength=1050).pack(anchor="w", pady=(0, 6))
         controls = tk.Frame(setup, bg=setup["bg"]); controls.pack(fill="x")
-        self.fleet_model = tk.StringVar(value="gpt-5.6-luna")
+        self.fleet_model = tk.StringVar(value="gpt-6-sol")
         self.fleet_workers = tk.StringVar(value="40")
         self.fleet_seconds = tk.StringVar(value="90")
         self.fleet_budget = tk.StringVar(value="15")
@@ -304,8 +308,10 @@ class BountyDashboard(tk.Frame):
         actions = tk.Frame(page, bg=page["bg"]); actions.pack(fill="x", pady=(0, 7))
         self._button(actions, "Refresh", self._refresh_fleet).pack(side="left")
         self._button(actions, "Apply checkbox reviews", self._apply_fleet_reviews, True).pack(side="left", padx=7)
-        self._label(actions, "Thumbs rate usefulness; the approval checkbox is the execution gate.",
-                    10, self.colors["muted"]).pack(side="left", padx=8)
+        self._button(actions, "Older", lambda: self._change_fleet_page(1)).pack(side="right", padx=3)
+        self._button(actions, "Newer", lambda: self._change_fleet_page(-1)).pack(side="right", padx=3)
+        self.fleet_page_label = self._label(actions, "Loading saved POCs…", 10, self.colors["muted"])
+        self.fleet_page_label.pack(side="right", padx=8)
         outer = self._card(page, 8); outer.pack(fill="both", expand=True)
         self.fleet_canvas = tk.Canvas(outer, bg=outer["bg"], highlightthickness=0)
         scrollbar = ttk.Scrollbar(outer, orient="vertical", command=self.fleet_canvas.yview)
@@ -404,27 +410,41 @@ class BountyDashboard(tk.Frame):
         elif self.winfo_exists():
             self.after(150, self._poll_fleet)
 
+    def _change_fleet_page(self, direction):
+        total = self.fleet_store.candidate_count()
+        last_page = max(0, (total - 1) // self._fleet_page_size)
+        self._fleet_page = max(0, min(last_page, self._fleet_page + direction))
+        self._refresh_fleet()
+
     def _refresh_fleet(self):
         for child in self.fleet_rows.winfo_children():
             child.destroy()
         self._fleet_checks = {}
-        campaigns = self.fleet_store.campaigns(1)
-        if not campaigns:
-            self._label(self.fleet_rows, "No campaigns yet.", 11, self.colors["muted"]).pack(anchor="w", padx=8, pady=8)
+        total = self.fleet_store.candidate_count()
+        last_page = max(0, (total - 1) // self._fleet_page_size)
+        self._fleet_page = min(self._fleet_page, last_page)
+        offset = self._fleet_page * self._fleet_page_size
+        self.fleet_page_label.configure(text=(
+            f"Saved POCs {offset + 1}-{min(total, offset + self._fleet_page_size)} of {total}"
+            if total else "No saved POCs"))
+        if not total:
+            self._label(self.fleet_rows, "No saved POCs yet.", 11, self.colors["muted"]).pack(anchor="w", padx=8, pady=8)
             return
-        for row in self.fleet_store.candidates(campaigns[0]["id"]):
+        for row in self.fleet_store.recent_candidates(limit=self._fleet_page_size, offset=offset):
             card = tk.Frame(self.fleet_rows, bg=self.colors["deep"], padx=8, pady=7,
                             highlightbackground=self.colors["edge"], highlightthickness=1)
             card.pack(fill="x", padx=3, pady=3)
             selected = tk.BooleanVar(value=row["review_state"] == "approved")
-            self._fleet_checks[row["id"]] = selected
+            self._fleet_checks[row["id"]] = (selected, selected.get())
             tk.Checkbutton(card, text="APPROVE", variable=selected, bg=card["bg"], fg=self.colors["mint"],
                            selectcolor=self.colors["panel"], activebackground=card["bg"],
                            activeforeground=self.colors["mint"]).pack(side="left")
             self._label(card, row["title"], 11, bold=True, wraplength=600).pack(side="left", padx=8)
             self._button(card, "Thumbs up", lambda cid=row["id"]: self._vote_fleet(cid, 1)).pack(side="right")
             self._button(card, "Thumbs down", lambda cid=row["id"]: self._vote_fleet(cid, -1)).pack(side="right", padx=5)
-            self._label(card, f"similarity {row['nearest_score']:.2f} · {row['review_state']} · rating {row['rating']}",
+            review_label = ("previously approved · review again" if row["review_state"] == "needs_reapproval"
+                            and row.get("prior_state") == "approved" else row["review_state"])
+            self._label(card, f"similarity {row['nearest_score']:.2f} · {review_label} · rating {row['rating']}",
                         9, self.colors["muted"]).pack(side="right", padx=8)
 
     def _vote_fleet(self, candidate_id, rating):
@@ -432,9 +452,12 @@ class BountyDashboard(tk.Frame):
         self._refresh_fleet()
 
     def _apply_fleet_reviews(self):
-        for candidate_id, selected in self._fleet_checks.items():
-            self.fleet_store.review(candidate_id, selected.get())
-        self.notify("Saved individual POC approval checkboxes; no POC was executed")
+        changed = 0
+        for candidate_id, (selected, original) in self._fleet_checks.items():
+            if selected.get() != original:
+                self.fleet_store.review(candidate_id, selected.get())
+                changed += 1
+        self.notify(f"Saved {changed} individual POC review changes; no POC was executed")
         self._refresh_fleet()
 
     def _on_tab_changed(self, _event=None):
@@ -632,12 +655,12 @@ class BountyDashboard(tk.Frame):
             title = fields["title"].get().strip()
             if not title:
                 return messagebox.showerror("Report title required", "Enter a report title.", parent=window)
-            self.store.add_report(
+            self.store.save_report_draft(
                 title,
                 engagement_id=report.get("engagement_id") or self._selected_engagement(),
                 platform=fields["platform"].get(), severity=fields["severity"].get(),
                 status=fields["status"].get(), external_id=fields["external_id"].get(),
-                body=body.get("1.0", "end-1c"), report_path=report.get("report_path", ""),
+                body=body.get("1.0", "end-1c"),
                 report_id=report.get("id"),
             )
             window.destroy(); self.refresh(force=True); self.notify("Report draft saved to the shared library.")

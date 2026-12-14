@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "changed_files", "tests", "remaining_gate", "summary"],
+  "properties": {
+    "status": {"type": "string", "enum": ["fixed", "blocked", "failed"]},
+    "changed_files": {"type": "array", "items": {"type": "string"}},
+    "tests": {"type": "array", "items": {"type": "string"}},
+    "remaining_gate": {"type": "string"},
+    "summary": {"type": "string", "maxLength": 180}
+  }
+}

@@ -17,7 +17,7 @@ from prompt_surfaces import MissionContext, render_validation_lane_prompt
 
 
 DEFAULT_DB = Path(user_data_dir("DaybreakSecurityScanner", "Local")) / "poc-fleet.sqlite3"
-DEFAULT_MODEL = "gpt-5.6-luna"
+DEFAULT_MODEL = "gpt-6-sol"
 DEFAULT_CODEX = Path(
     "/home/user/.vscode/extensions/openai.chatgpt-26.1209.41427-linux-x64/"
     "bin/linux-x86_64/codex"
@@ -106,7 +106,8 @@ def run_worker(*, case_id: str, owner: str, db_path: Path, model: str,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case_id")
-    parser.add_argument("--owner", required=True, choices=("lane-a", "lane-b"))
+    parser.add_argument("--owner", required=True,
+                        choices=tuple(f"lane-{chr(ord('a') + index)}" for index in range(8)))
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--reasoning-effort", default="low", choices=("minimal", "low", "medium"))

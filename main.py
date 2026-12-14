@@ -967,8 +967,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         check(all(strings(e, "path", "memo", "at") and natural(e.get("n")) for e in p["ledger"]), "usage ledger")
         for s in p["snapshots"]:
             check(strings(s, "name", "at", "digest") and lists(s, "status", "usage", "evidence"), "milestone")
-            check(len(s["status"]) == len(s["evidence"]) == len(p["records"]), "milestone")
-            check(len(s["usage"]) == len(p["wallets"]) and all(v in _data_statuses for v in s["status"]), "milestone")
+            check(len(s["status"]) == len(s["evidence"]) and
+                  all(v in _data_statuses for v in s["status"]), "milestone")
             check(all(map(natural, s["usage"])) and all(map(natural, s["evidence"])), "milestone")
             if "severity" in s:
                 check(lists(s,"severity") and len(s["severity"])==len(s["status"])
@@ -976,6 +976,27 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             check(isinstance(s.get("state",""),str) and isinstance(s.get("revision",""),str), "milestone revision")
             if s["digest"] != _data_snapshot_digest(s):
                 raise ValueError("A milestone differs from its stored checksum. Open a trusted backup.")
+            if "recordIds" in s or "walletPaths" in s:
+                check(lists(s, "recordIds", "walletPaths") and
+                      len(s["recordIds"]) == len(s["status"]) and
+                      len(s["walletPaths"]) == len(s["usage"]) and
+                      all(isinstance(v, str) for v in s["recordIds"] + s["walletPaths"]) and
+                      len(set(s["recordIds"])) == len(s["recordIds"]) and
+                      len(set(s["walletPaths"])) == len(s["walletPaths"]),
+                      "milestone index")
+            elif "state" in s and (len(s["status"]) != len(p["records"]) or
+                                    len(s["usage"]) != len(p["wallets"])):
+                # Earlier exports have a complete state but no explicit index.
+                # Compare counts with that state, not with today's forked review.
+                try:
+                    past = thaw(s)
+                except (TypeError, KeyError, zlib.error, ValueError) as exc:
+                    raise ValueError("Invalid or incompatible Daybreak milestone state.") from exc
+                check(len(s["status"]) == len(past["records"]) and
+                      len(s["usage"]) == len(past["wallets"]), "milestone index")
+            else:
+                check(len(s["status"]) <= len(p["records"]) and
+                      len(s["usage"]) <= len(p["wallets"]), "milestone index")
         terms=p.get("glossary", {})
         check(isinstance(terms,dict) and all(isinstance(v,str) for v in terms.values()), "glossary")
         if "planner" in p:
@@ -1470,6 +1491,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         snap = dict(name=name, at=stamp(), status=[r["status"] for r in p["records"]],
                     evidence=[len(r["claims"]) for r in p["records"]], usage=[w["used"] for w in p["wallets"]],
                     severity=[r["severity"] for r in p["records"]], revision=p.get("revision", ""),
+                    recordIds=[r["id"] for r in p["records"]],
+                    walletPaths=[w["path"] for w in p["wallets"]],
                     state=base64.b64encode(zlib.compress(data, 5)).decode("ascii"))
         snap["digest"] = _data_snapshot_digest(snap)
         return snap
@@ -1654,12 +1677,22 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         if snapshot is None:
             return aggregate(project,read_ids=read_ids,partial=partial)
         if "state" not in snapshot:
-            return aggregate(project,snapshot,read_ids,partial)
+            count = len(snapshot["status"])
+            wallet_count = len(snapshot["usage"])
+            if count > len(project["records"]) or wallet_count > len(project["wallets"]):
+                raise ValueError("Legacy milestone index is no longer available in this review.")
+            past = {**project, "records": project["records"][:count],
+                    "wallets": project["wallets"][:wallet_count]}
+            return aggregate(past,snapshot,read_ids,partial)
         then = thaw(snapshot)
         def identity(p):
             return ([(r["path"],r["id"],r["sourceId"]) for r in p["records"]],
                     [w["path"] for w in p["wallets"]])
-        if identity(then)!=identity(project):
+        old_rows, old_wallets = identity(then)
+        now_rows, now_wallets = identity(project)
+        if (old_rows[:min(len(old_rows),len(now_rows))] != now_rows[:min(len(old_rows),len(now_rows))] or
+                old_wallets[:min(len(old_wallets),len(now_wallets))] !=
+                now_wallets[:min(len(old_wallets),len(now_wallets))]):
             raise ValueError("The saved file index belongs to a different review.")
         return aggregate(then)
 
@@ -1675,6 +1708,15 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
               and aggregate(p)[0]["coverage"]==100,"historical file metrics use the selected milestone")
         p["records"][0]["path"]="different"
         check(rejected(lambda:atlas_frame(p,p["snapshots"][0],set(),{})), "mismatched milestone index rejected")
+        p = sample_project()
+        earlier = p["snapshots"][0]
+        branch = copy.deepcopy(p["records"][0])
+        branch["id"] = f"DB-{len(p['records']) + 1:04d}"
+        branch["sourceId"] += "-fork"
+        branch["claims"] = []
+        p["records"].append(branch)
+        check(validate_project(copy.deepcopy(p)) and len(atlas_frame(p, earlier, set(), {})) == 42,
+              "fork preserves earlier milestone and project save")
         f = dict(first,reading=25,coverage=75,quality=60)
         f["pressure"] = 80
         dual = tile(f,"Combined",False,100,palette="Contrast",elevation="Reading")
@@ -3239,7 +3281,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
 
         def _poc_fleet_stop(self):
             try:
-                self._poc_fleet_store.request_stop("operator pressed STOP FLEET in Orchestra")
+                self._get_poc_fleet_store().request_stop("operator pressed STOP FLEET in Orchestra")
                 self.notify("POC Fleet stop requested; in-flight workers will wind down")
             except Exception as exc:
                 self.notify(f"POC Fleet stop failed: {str(exc)[:180]}")
@@ -3253,6 +3295,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self._label(head, "AWS POC VALIDATION · LIVE MONITOR", self.AMBER, 12, True).pack(side="left")
             self.aws_validation_state = self._label(head, "IDLE", self.MUTED, 10, True)
             self.aws_validation_state.pack(side="left", padx=10)
+            self.aws_validation_health = self._label(head, "🔴 SUPERVISOR STARTING", "#ff3b1f", 10, True)
+            self.aws_validation_health.pack(side="left", padx=8)
             self._button(head, "STOP ACTIVE AWS", self._aws_validation_stop).pack(side="right")
             self._button(head, "START QUEUE", self._aws_validation_start).pack(side="right", padx=5)
             self._label(
@@ -3289,15 +3333,22 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             ).pack(side="left", anchor="w", pady=(0, 4))
             controls = tk.Frame(worker_surface, bg=worker_surface["bg"])
             controls.pack(side="right")
+            from bounty_workspace import _data_dir
+            from validation_speed import PROFILES, load_profile
+            selected_speed = load_profile(_data_dir())
+            self.aws_speed_profile = tk.StringVar(value=selected_speed.name)
+            self._label(controls, "SPEED", self.MUTED, 9, True).pack(side="left", padx=(0, 4))
+            speed_menu = tk.OptionMenu(controls, self.aws_speed_profile, *PROFILES,
+                                       command=self._set_aws_speed_profile)
+            speed_menu.configure(bg=self.BG, fg=self.FG, activebackground=self.EDGE,
+                                 activeforeground=self.FG, relief="flat", bd=0,
+                                 font=(self.family, -10))
+            speed_menu["menu"].configure(bg=self.BG, fg=self.FG)
+            speed_menu.pack(side="left", padx=(0, 10))
             self._label(controls, "LANES", self.MUTED, 9, True).pack(side="left", padx=(0, 4))
-            self.aws_lane_count = tk.IntVar(value=2)
-            spin = tk.Spinbox(
-                controls, from_=1, to=8, width=3, textvariable=self.aws_lane_count,
-                command=self._set_aws_lane_count, bg=self.BG, fg=self.FG,
-                buttonbackground="#203149", relief="flat", font=(self.family, -10),
-            )
-            spin.pack(side="left")
-            spin.bind("<FocusOut>", lambda _event: self._set_aws_lane_count())
+            self.aws_lane_count = tk.IntVar(value=selected_speed.lanes)
+            self._label(controls, "", self.FG, 10, True,
+                        textvariable=self.aws_lane_count).pack(side="left")
             self.aws_validation_lane_labels = {}
             self.aws_validation_lane_rows = {}
             for lane in (f"lane-{chr(ord('a') + index)}" for index in range(8)):
@@ -3365,10 +3416,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             aws_logs = tk.Frame(frame, bg=frame["bg"])
             aws_logs.pack(fill="x")
             self.aws_validation_node_logs = {}
-            for node in ("A", "B"):
+            for index, node in enumerate("ABCDEFGH"):
                 card = tk.Frame(aws_logs, bg="#0d1623", highlightthickness=1,
                                 highlightbackground=self.EDGE, padx=5, pady=4)
-                card.pack(side="left", fill="both", expand=True, padx=(0, 5) if node == "A" else (5, 0))
+                card.grid(row=index // 2, column=index % 2, sticky="nsew", padx=4, pady=3)
                 self._label(card, f"AWS NODE {node} · IDLE", self.MUTED, 9, True).pack(anchor="w")
                 log_row = tk.Frame(card, bg=card["bg"])
                 log_row.pack(fill="both", expand=True, pady=(3, 0))
@@ -3381,6 +3432,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 node_scroll.pack(side="right", fill="y")
                 box.pack(side="left", fill="both", expand=True)
                 self.aws_validation_node_logs[node] = (card, box, node_scroll)
+            aws_logs.grid_columnconfigure(0, weight=1)
+            aws_logs.grid_columnconfigure(1, weight=1)
+            for index, node in enumerate("ABCDEFGH"):
+                if index >= self.aws_lane_count.get():
+                    self.aws_validation_node_logs[node][0].grid_remove()
             self._label(frame, "QUEUE / CONTROLLER EVENTS", self.MUTED, 10, True).pack(anchor="w", pady=(8, 3))
             self.aws_validation_log = tk.Text(
                 frame, height=7, bg=self.BG, fg=self.FG, wrap="none", state="disabled",
@@ -3388,6 +3444,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 highlightthickness=1, highlightbackground=self.EDGE,
             )
             self.aws_validation_log.pack(fill="x")
+            self._aws_validation_snapshot_future = None
             self.after(500, self._poll_aws_validation_live)
 
         def _aws_validation_mousewheel(self, event):
@@ -3510,10 +3567,22 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     row.pack(fill="x", pady=2)
                 else:
                     row.pack_forget()
-            if count != 2:
-                self.notify(
-                    f"Lane display set to {count}. Start matching bounded controllers explicitly; current AWS cap is unchanged."
-                )
+            if hasattr(self, "aws_validation_node_logs"):
+                for index, node in enumerate("ABCDEFGH"):
+                    card = self.aws_validation_node_logs[node][0]
+                    if index < count:
+                        card.grid()
+                    else:
+                        card.grid_remove()
+
+        def _set_aws_speed_profile(self, name):
+            from bounty_workspace import _data_dir
+            from validation_speed import effective_aws_nodes, save_profile
+            profile = save_profile(_data_dir(), name)
+            self.aws_lane_count.set(profile.lanes)
+            self._set_aws_lane_count()
+            self.notify(f"{profile.name} speed · {profile.lanes} lanes · "
+                        f"AWS cap {effective_aws_nodes(profile)}/{profile.desired_aws_nodes} nodes")
 
         def _open_validation_case(self, row):
             """Open source evidence rather than forcing reviewers to infer it from one-line rows."""
@@ -3558,47 +3627,21 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             """Start bounded queue controllers for the selected lanes."""
             try:
                 from bounty_workspace import BountyStore
-                receipt_dir = BountyStore().data_dir / "aws-kvm"
-                receipt_dir.mkdir(parents=True, exist_ok=True)
-                executable = Path(__file__).resolve().with_name(".venv") / "bin" / "python"
-                if not executable.is_file():
-                    executable = Path(sys.executable)
-                started = []
-                for index in range(max(1, min(8, self.aws_lane_count.get()))):
-                    lane = f"lane-{chr(ord('a') + index)}"
-                    status_path = receipt_dir / f"queue-controller-{lane}.json"
-                    try:
-                        status = json.loads(status_path.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        status = {}
-                    if time.time() - float(status.get("updated_at", 0) or 0) < 30:
-                        continue
-                    with (receipt_dir / f"queue-controller-{lane}.log").open("a", encoding="utf-8") as log:
-                        subprocess.Popen(
-                            [str(executable), str(Path(__file__).resolve().with_name("validation_dispatcher.py")),
-                             "--loop", "--lane", lane],
-                            cwd=Path(__file__).resolve().parent, stdout=log, stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                        )
-                    started.append(lane)
-                self.notify("Started queue controllers: " + ", ".join(started) if started else
-                            "Queue controllers already have a recent heartbeat")
+                from validation_ui_controller import ValidationUIController
+                data_dir = BountyStore().data_dir.resolve()
+                controller = ValidationUIController(data_dir)
+                started = controller.start(self.aws_lane_count.get())
+                self.notify(("Started queue controllers: " + ", ".join(started) if started else
+                            "Queue controllers already have a recent heartbeat") +
+                            f" · queue {controller.db_path} · receipts {controller.receipt_dir}")
             except Exception as exc:
                 self.notify(f"Queue start failed: {str(exc)[:180]}")
 
         def _aws_validation_stop(self):
             try:
                 from bounty_workspace import BountyStore
-                target = BountyStore().data_dir / "aws-kvm" / "control.json"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                temporary = target.with_suffix(".tmp")
-                temporary.write_text(json.dumps({
-                    "stop_requested": True,
-                    "reason": "operator pressed STOP ACTIVE AWS in Orchestra",
-                    "updated_at": time.time(),
-                }), encoding="utf-8")
-                os.chmod(temporary, 0o600)
-                os.replace(temporary, target)
+                from validation_ui_controller import ValidationUIController
+                ValidationUIController(BountyStore().data_dir).stop()
                 self.aws_validation_state.configure(text="STOP REQUESTED", fg=self.AMBER)
                 self.notify("AWS validator stop requested; controller will terminate the active node")
             except Exception as exc:
@@ -3606,41 +3649,35 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
 
         @staticmethod
         def _validation_verdict(row):
-            if row.get("state") == "runtime_confirmed" and row.get("disposition") == "reportable":
-                return "VALID"
-            if row.get("state") == "runtime_rejected" and row.get("disposition") in {
-                "suppressed", "not_applicable"
-            }:
-                return "INVALID"
-            if row.get("state") == "runtime_inconclusive":
-                return "BLOCKED"
-            if row.get("state") == "harness_required":
-                return "NEEDS RUNNER"
-            if row.get("state") == "deferred_missing_source_anchor":
-                return "SOURCE GAP"
-            return "IN PROGRESS"
+            from validation_state import verdict_label
+            return verdict_label(str(row.get("state") or ""), str(row.get("disposition") or ""))
 
         def _poll_aws_validation_live(self):
             try:
-                from bounty_workspace import BountyStore
-                from poc_fleet import FleetStore
-                from poc_validation import ValidationPlanner
-                from validation_dispatcher import TRUSTED_CANDIDATE_RUNNERS
-                data_dir = BountyStore().data_dir
-                planner = ValidationPlanner(FleetStore(data_dir / "poc-fleet.sqlite3"))
-                cases = planner.top_cases(50)
-                queue_state = planner.queue_snapshot(event_limit=30)
+                from validation_monitor import collect
+                future = self._aws_validation_snapshot_future
+                if future is None:
+                    # The collector never touches Tk; all SQLite and filesystem reads run off the UI thread.
+                    pool = getattr(self, "_aws_validation_snapshot_pool", None)
+                    if pool is None:
+                        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1,
+                                                                      thread_name_prefix="daybreak-validation-monitor")
+                        self._aws_validation_snapshot_pool = pool
+                    self._aws_validation_snapshot_future = pool.submit(collect, self.aws_lane_count.get())
+                    return
+                if not future.done():
+                    return
+                self._aws_validation_snapshot_future = None
+                snapshot = future.result()
+                supervisor = snapshot["supervisor"]
+                from validation_ui_controller import ValidationUIController
+                health_text, health_color = ValidationUIController.health_badge(supervisor)
+                self.aws_validation_health.configure(text=health_text, fg=health_color)
+                cases = snapshot["cases"]
+                queue_state = snapshot["queue_state"]
                 queue_leases = queue_state["active"]
-                receipt_dir = data_dir / "aws-kvm"
-                controllers = []
-                for lane in (f"lane-{chr(ord('a') + index)}" for index in range(self.aws_lane_count.get())):
-                    path = receipt_dir / f"queue-controller-{lane}.json"
-                    if path.is_file():
-                        controllers.append(json.loads(path.read_text(encoding="utf-8")))
-                if not controllers:
-                    path = receipt_dir / "queue-controller.json"
-                    if path.is_file():
-                        controllers.append(json.loads(path.read_text(encoding="utf-8")))
+                receipt_dir = snapshot["receipt_dir"]
+                controllers = snapshot["controllers"]
                 fresh_controllers = [item for item in controllers if
                                      time.time() - float(item.get("updated_at", 0) or 0) < 45]
                 controller = next((item for item in fresh_controllers if
@@ -3655,53 +3692,25 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"{len(fresh_controllers)}/{self.aws_lane_count.get()} lanes responding · "
                     f"last heartbeat {controller_age:.0f}s ago"
                     + (f" · {str(controller.get('blocker', ''))[:150]}" if controller.get("blocker") else "")
+                    + f" · queue {snapshot['data_dir'] / 'poc-fleet.sqlite3'} · receipts {receipt_dir}"
                 ), fg=controller_color)
-                live_states = []
-                live_paths = sorted(
-                    receipt_dir.glob("live-*.json"),
-                    key=lambda path: path.stat().st_mtime, reverse=True,
-                )[:20]
-                for live_path in live_paths:
-                    live_states.append(json.loads(live_path.read_text(encoding="utf-8")))
-                legacy_live = receipt_dir / "live.json"
-                if legacy_live.is_file() and not live_states:
-                    live_states.append(json.loads(legacy_live.read_text(encoding="utf-8")))
-                active_states = [item for item in live_states if item.get("state") in {
-                    "accepted", "pending", "running", "shutting-down", "stop-requested"
-                }]
+                live_states = snapshot["live_states"]
+                active_states = snapshot["active_states"]
                 live_state = active_states[0] if active_states else (live_states[0] if live_states else {})
-                receipts = sorted(receipt_dir.glob("aws-kvm-launch-*.json"), reverse=True)
-                latest = {}
-                if receipts:
-                    latest = json.loads(receipts[0].read_text(encoding="utf-8"))
-                result = latest.get("result") or {}
-                markers = result.get("markers") or {}
-                cleanup = result.get("cleanup") or {}
                 live = bool(active_states)
                 stage = str(live_state.get("workload") or "no active AWS node") if live else "no active AWS node"
                 status = f"RUNNING {len(active_states)}" if live else "IDLE"
                 if queue_leases and not live:
                     status = f"PREPARING {len(queue_leases)}"
-                if not live and not queue_leases and planner.metrics()["awaiting_harness_cases"]:
+                if not live and not queue_leases and snapshot["metrics"]["awaiting_harness_cases"]:
                     status = "NEEDS TRUSTED RUNNER"
                 self.aws_validation_state.configure(
                     text=f"{status} · {stage}",
                     fg=self.ACCENTS[0] if live else self.AMBER if status != "IDLE" else self.MUTED,
                 )
-                metrics = planner.metrics()
-                with planner.store.connect() as db:
-                    template_tasks = [dict(row) for row in db.execute(
-                        "SELECT family_key,label,state,owner,updated_at FROM harness_template_tasks "
-                        "ORDER BY updated_at DESC LIMIT 16"
-                    )]
-                    runner_ids = tuple(TRUSTED_CANDIDATE_RUNNERS)
-                    runnable_cases = 0
-                    if runner_ids:
-                        placeholders = ",".join("?" for _ in runner_ids)
-                        runnable_cases = db.execute(
-                            "SELECT COUNT(*) FROM validation_cases WHERE state='harness_required' "
-                            "AND representative_id IN (" + placeholders + ")", runner_ids,
-                        ).fetchone()[0]
+                metrics = snapshot["metrics"]
+                template_tasks = snapshot["template_tasks"]
+                runnable_cases = snapshot["runnable_cases"]
                 template_by_lane = {
                     str(item.get("owner", "")).removeprefix("template-"): item
                     for item in template_tasks if item.get("state") == "planning" and
@@ -3716,7 +3725,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"{template_counts.get('queued', 0)} queued · "
                     f"{template_counts.get('review_required', 0)} pending gate · "
                     f"{template_counts.get('auto_approved', 0)} specs ready · "
-                    f"{len(TRUSTED_CANDIDATE_RUNNERS)} runner(s) registered · "
+                    f"{snapshot['runner_count']} runner(s) registered · "
+                    f"{snapshot['approved_ready_candidates']} approved for execution · "
                     f"{runnable_cases} currently runnable"
                 ), fg=self.ACCENTS[1] if template_tasks else self.MUTED)
                 template_digest = hashlib.sha256(json.dumps(template_tasks, sort_keys=True).encode()).hexdigest()
@@ -3736,7 +3746,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                         self._label(row, str(task.get("label", ""))[:56], self.FG, 9).pack(side="left", padx=8)
                         owner = str(task.get("owner") or "queue")
                         self._label(row, owner, self.MUTED, 9).pack(side="right")
-                families = planner.family_backlog()
+                families = snapshot["families"]
                 family_text = " · ".join(
                     f"{item['label']}: {item['cases']} {'cached' if item['preflight_fresh'] else 'needs probe'}"
                     for item in families[:4]
@@ -3746,6 +3756,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     fg=self.ACCENTS[2] if families else self.MUTED,
                 )
                 lease_by_owner = {str(item.get("owner")): item for item in queue_leases}
+                active_live_by_lane = {
+                    str(item.get("dispatch_lane")): item for item in active_states
+                    if item.get("dispatch_lane")
+                }
                 recent_by_owner = {}
                 for event in queue_state["events"]:
                     recent_by_owner.setdefault(str(event.get("owner", "")), event)
@@ -3768,6 +3782,16 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                             f"{lease.get('representative_id', '')}"
                         )
                     else:
+                        aws_item = active_live_by_lane.get(lane)
+                        if aws_item:
+                            self.aws_validation_lane_labels[lane].configure(
+                                text=(f"AWS {str(aws_item.get('workload', 'workload')).upper()} · "
+                                      f"{str(aws_item.get('state', 'running')).upper()} · "
+                                      f"{float(aws_item.get('runtime_seconds', 0)):.0f}s"),
+                                fg=self.ACCENTS[0],
+                            )
+                            worker_parts.append(f"{lane.upper()} AWS {aws_item.get('state', 'running')}")
+                            continue
                         template = template_by_lane.get(lane)
                         if template:
                             self.aws_validation_lane_labels[lane].configure(
@@ -3800,15 +3824,21 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"runtime {max([float(item.get('runtime_seconds', 0)) for item in active_states] or [0]):.0f}s · "
                     f"active compute ≤ ${sum(float(item.get('compute_upper_estimate_usd', 0)) for item in active_states):.4f}"
                 ))
-                for index, node in enumerate(("A", "B")):
+                live_by_lane = {}
+                for live_item in live_states:
+                    if live_item.get("dispatch_lane"):
+                        live_by_lane.setdefault(str(live_item["dispatch_lane"]), live_item)
+                unassigned = [item for item in live_states if not item.get("dispatch_lane")]
+                for index, node in enumerate("ABCDEFGH"[:self.aws_lane_count.get()]):
                     _card, box, _scroll = self.aws_validation_node_logs[node]
-                    item = active_states[index] if index < len(active_states) else None
+                    lane = f"lane-{node.lower()}"
+                    item = live_by_lane.get(lane) or (unassigned.pop(0) if unassigned else None)
                     node_text = (
                         f"[{item.get('workload', 'unknown')}] {item.get('state', 'unknown')} · "
                         f"{float(item.get('runtime_seconds', 0)):.0f}s · "
                         f"≤ ${float(item.get('compute_upper_estimate_usd', 0)):.4f}\n"
                         f"{str(item.get('console_tail') or 'Waiting for console output…')[-6000:]}"
-                        if item else "No active AWS node. Historical receipts are shown only in the queue audit."
+                        if item else "No AWS run recorded for this lane."
                     )
                     title = f"AWS NODE {node} · {str(item.get('state', 'IDLE')).upper() if item else 'IDLE'}"
                     for child in _card.winfo_children()[:1]:
@@ -3865,40 +3895,56 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
 
         def _poc_fleet_resume(self):
             try:
-                state = self._poc_fleet_store.control_status()
+                state = self._get_poc_fleet_store().control_status()
                 remaining = state["cooldown_until"] - time.time()
                 if remaining > 0:
                     self.notify(f"Rate-limit cooldown still active for {math.ceil(remaining)} seconds")
                     return
-                self._poc_fleet_store.clear_stop()
+                self._get_poc_fleet_store().clear_stop()
                 self.notify("POC Fleet admission resumed; start a bounded campaign when ready")
             except Exception as exc:
                 self.notify(f"POC Fleet resume failed: {str(exc)[:180]}")
 
         def _poc_fleet_vote(self, candidate_id, rating):
             try:
-                self._poc_fleet_store.vote(candidate_id, rating)
+                self._get_poc_fleet_store().vote(candidate_id, rating)
                 self.notify("Recorded POC usefulness feedback")
             except Exception as exc:
                 self.notify(f"POC feedback failed: {str(exc)[:180]}")
 
         def _poc_fleet_approve(self, candidate_id, selected):
             try:
-                self._poc_fleet_store.review(candidate_id, bool(selected.get()))
+                self._get_poc_fleet_store().review(candidate_id, bool(selected.get()))
                 self.notify("Saved POC approval state; no validation was executed")
             except Exception as exc:
                 self.notify(f"POC approval failed: {str(exc)[:180]}")
 
-        def _poll_poc_fleet_live(self):
-            try:
+        def _get_poc_fleet_store(self):
+            if not hasattr(self, "_poc_fleet_store"):
                 from bounty_workspace import BountyStore
                 from poc_fleet import FleetStore
-                if not hasattr(self, "_poc_fleet_store"):
-                    self._poc_fleet_store = FleetStore(BountyStore().data_dir / "poc-fleet.sqlite3")
-                campaigns = self._poc_fleet_store.campaigns(1)
-                rows = self._poc_fleet_store.activity(campaigns[0]["id"], 12) if campaigns else []
-                summary = self._poc_fleet_store.summary()
-                control = self._poc_fleet_store.control_status()
+                self._poc_fleet_store = FleetStore(BountyStore().data_dir / "poc-fleet.sqlite3")
+            return self._poc_fleet_store
+
+        def _poll_poc_fleet_live(self):
+            try:
+                from validation_monitor import collect_fleet
+                future = getattr(self, "_poc_fleet_snapshot_future", None)
+                if future is None:
+                    pool = getattr(self, "_poc_fleet_snapshot_pool", None)
+                    if pool is None:
+                        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1,
+                                                                      thread_name_prefix="daybreak-fleet-monitor")
+                        self._poc_fleet_snapshot_pool = pool
+                    self._poc_fleet_snapshot_future = pool.submit(collect_fleet)
+                    return
+                if not future.done():
+                    return
+                self._poc_fleet_snapshot_future = None
+                snapshot = future.result()
+                self._poc_fleet_store = snapshot["store"]
+                campaigns, rows = snapshot["campaigns"], snapshot["rows"]
+                summary, control = snapshot["summary"], snapshot["control"]
                 render_digest = hashlib.sha256(json.dumps(
                     [{key: row.get(key) for key in (
                         "id", "state", "delta", "candidate_id", "title", "rating", "review_state"
@@ -3961,8 +4007,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             except Exception as exc:
                 if hasattr(self, "poc_fleet_live_state"):
                     self.poc_fleet_live_state.configure(text=f"UNAVAILABLE · {str(exc)[:100]}", fg=self.AMBER)
-            if self.winfo_exists():
-                self.after(750, self._poll_poc_fleet_live)
+            finally:
+                if self.winfo_exists():
+                    self.after(750, self._poll_poc_fleet_live)
 
         def _replace_model_stream(self, role, text):
             box = self.orchestra_streams.get(role)
@@ -8062,6 +8109,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self.paper = tk.Canvas(frame, bg=BG, highlightthickness=0)
             sy = ttk.Scrollbar(frame, orient="vertical", command=self.paper.yview)
             sx = ttk.Scrollbar(frame, orient="horizontal", command=self.paper.xview)
+            self.xscroll = sx
             self.paper.config(yscrollcommand=sy.set, xscrollcommand=sx.set)
             sy.pack(side="right", fill="y")
             sx.pack(side="bottom", fill="x")
@@ -8103,7 +8151,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.paper.yview_scroll(-2 if positive else 2, "units")
 
         def reflow(self, event=None):
-            if self.page in {"Operations", "BountySubmission"}:
+            if self.page in {"Operations", "BountySubmission", "Atlas"}:
                 # The embedded workbench is responsive; forcing its requested
                 # width created a second horizontal navigation plane.
                 width = max(760, self.paper.winfo_width() - 4)
@@ -8111,6 +8159,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 width = max(960, self.paper.winfo_width(), self.body.winfo_reqwidth())
             self.paper.itemconfigure(self.window, width=width)
             self.paper.configure(scrollregion=self.paper.bbox("all"))
+            if width <= self.paper.winfo_width() and self.xscroll.winfo_manager():
+                self.xscroll.pack_forget()
+            elif width > self.paper.winfo_width() and not self.xscroll.winfo_manager():
+                self.xscroll.pack(side="bottom", fill="x", before=self.paper)
 
         def load_session(self, p, changed=False):
             self.cancel_play()
@@ -8206,6 +8258,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.session.cancel()
                 self.session = None
                 self.autosave_password = ""
+                pool = getattr(self, "_aws_validation_snapshot_pool", None)
+                if pool is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                pool = getattr(self, "_poc_fleet_snapshot_pool", None)
+                if pool is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
                 self.destroy()
 
         def save_project(self):
@@ -8304,7 +8362,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     text = section_titles[page]
                     label(self.rail, text, 10, MUTED, True).pack(fill="x", padx=20, pady=(9, 5))
                 current = self.page == page
-                tk.Button(self.rail, text=f"{i+1:02}     {page}", anchor="w", padx=14, pady=6,
+                menu_title = {"BountySubmission": "Bounty", "Infinity Loop": "Infinity"}.get(page, page)
+                tk.Button(self.rail, text=f"{i+1:02}     {menu_title}", anchor="w", padx=14, pady=6,
                           bg="#12352f" if current else DEEP, fg=MINT if current else "#b2c1d7",
                           activebackground=EDGE, activeforeground=FG, font=(UI_FONT,-14,"bold" if current else "normal"),
                           relief="flat", bd=0, highlightthickness=0, cursor="hand2",
@@ -8313,7 +8372,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 _, connection_text = self.provider_connection_status(sidebar=True)
             else:
                 connection_text = "●   Local evidence   /   Tools in Operations"
-            label(self.rail, connection_text, 11, MINT, True).pack(side="bottom", pady=12)
+            label(self.rail, connection_text, 10, MINT, True, wraplength=158).pack(
+                side="bottom", padx=14, pady=12, fill="x")
             self.loop_status = button(self.rail,"",lambda:self.show("Infinity Loop"))
             self.loop_indicator()
             clear(self.top)
@@ -9424,8 +9484,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 text=f"{snap['name']}  ·  {snap['at'][:19]}  ·  SHA-256  {snap['digest'][:20]}…"
                 if "state" in snap:
                     try:
-                        previous=thaw(snap)["records"][self.index]
-                    except (ValueError, KeyError, TypeError, zlib.error, IndexError):
+                        previous=next((item for item in thaw(snap)["records"] if item["id"] == r["id"]), None)
+                        if previous is None:
+                            text="This record was added after the selected milestone."
+                    except (ValueError, KeyError, TypeError, zlib.error):
                         text="Milestone data could not be read"
             else:
                 text="Current state  /  Select an earlier milestone to compare review decisions."
@@ -9440,9 +9502,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     title=f"{rec['severity']}    /    {rec['status']}    /    {len(rec['claims'])} linked"
                     words="\n\n".join([rec["title"],"Owner   ·   "+(rec["owner"] or "Unassigned"),
                                  rec["summary"] or "No review summary",rec["notes"] or "No decision yet"])
-                elif snap:
+                elif snap and "state" not in snap and self.index < len(snap["status"]):
                     title=snap["status"][self.index]
                     words="Legacy count-only milestone. Linked items · "+str(snap["evidence"][self.index])
+                elif snap:
+                    title="Added later"
+                    words="This record did not exist at the selected milestone."
                 else:
                     title="No milestone selected"
                     words="Use the slider to choose an earlier state."
@@ -9801,8 +9866,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         script=Path(__file__).resolve()
         if target.exists():
             raise ValueError("Choose a new filename for the regression capsule.")
+        bootstrap=("import runpy,sys; "
+                   f"sys.path.insert(0,{str(script.parent)!r}); "
+                   f"sys.argv={[str(script), '--studio', '--self-test']!r}; "
+                   f"runpy.run_path({str(script)!r},run_name='__main__')")
         with tempfile.TemporaryDirectory(prefix="daybreak-check-") as scratch:
-            run=subprocess.run([sys.executable,"-I",str(script),"--studio","--self-test"],
+            run=subprocess.run([sys.executable,"-I","-c",bootstrap],
                                cwd=scratch, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, check=False, timeout=180)
         manifest=dict(format="daybreak.studio.test.v1", at=stamp(), exitCode=run.returncode,
@@ -9810,7 +9879,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                       sourceSHA256=hashlib.sha256(script.read_bytes()).hexdigest(),
                       stdoutSHA256=hashlib.sha256(run.stdout).hexdigest(),
                       stderrSHA256=hashlib.sha256(run.stderr).hexdigest(),
-                      reproduce="python3 -I main.py --studio --self-test")
+                      reproduce=[sys.executable,"-I","-c",bootstrap])
         with zipfile.ZipFile(target,"x",compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("manifest.json",_data_bytes(manifest))
             archive.writestr("stdout.log",run.stdout)
@@ -9914,6 +9983,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         mode.add_argument("--atlas-demo",action="store_true",help="Open the synthetic gradient demo")
         mode.add_argument("--atlas-svg",type=Path,metavar="NEW.svg",help="Export aggregate chart from a report, plaintext project or synthetic demo")
         mode.add_argument("--infinity",action="store_true",help="Open the local reading list and session controls")
+        mode.add_argument("--poc-fleet",action="store_true",help="Open all saved POC candidates in the unified Studio")
         mode.add_argument("--muse-manifest",action="store_true",help="Print the local Muse reference as JSON")
         mode.add_argument("--muse-compare",type=Path,metavar="FILE",help="Compare a manifest or Muse Python reference without executing it")
         mode.add_argument("--muse-check",metavar=("ROLE","FILE"),nargs=2,
@@ -9957,6 +10027,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 app.show("Operations")
             elif args.infinity:
                 app.show("Infinity Loop")
+            elif args.poc_fleet:
+                app.show("BountySubmission")
+                if getattr(app, "desk", None) is not None:
+                    app.desk.tabs.select(app.desk.pages["POC Fleet"])
             app.mainloop()
             return 0
         except (ValueError,OSError,tk.TclError) as exc:

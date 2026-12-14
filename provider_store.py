@@ -6,13 +6,14 @@ import os
 import re
 import socket
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from platformdirs import user_data_dir
 
-from secure_store import DEFAULT_VAULT_DB, SecureStoreError, decrypt_secret, encrypt_secret
+from secure_store import DEFAULT_VAULT_DB, PROFILE_AAD_PREFIX, SecureStoreError, decrypt_secret, encrypt_secret
 
 APP_NAME = "DaybreakSecurityScanner"
 APP_AUTHOR = "Local"
@@ -22,7 +23,6 @@ _DATA_DIR = Path(
 )
 LEGACY_DB = _DATA_DIR / "providers.sqlite3"
 DEFAULT_DB = DEFAULT_VAULT_DB
-PROFILE_AAD_PREFIX = b"DaybreakSecurityScanner|provider-profile|v1|"
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 
 PROVIDER_PRESETS = {
@@ -101,14 +101,17 @@ def validate_profile(profile: ProviderProfile, *, resolve_dns: bool = True) -> P
 
 
 class ProviderStore:
-    def __init__(self, path: Path = DEFAULT_DB):
-        self.path = Path(path)
+    def __init__(self, path: Path | None = None):
+        self.path = DEFAULT_DB if path is None else Path(path)
 
     def _connect(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=5)
         connection.execute("PRAGMA trusted_schema=OFF")
         connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("PRAGMA secure_delete=ON")
+        connection.execute("CREATE TABLE IF NOT EXISTS provider_migration ("
+                           "id INTEGER PRIMARY KEY CHECK(id=1), forgotten INTEGER NOT NULL)")
         connection.execute("CREATE TABLE IF NOT EXISTS profiles (id INTEGER PRIMARY KEY CHECK(id=1), nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
         try:
             os.chmod(self.path, 0o600)
@@ -122,24 +125,33 @@ class ProviderStore:
         nonce, ciphertext = encrypt_secret(payload, aad=PROFILE_AAD_PREFIX + b"1")
         with self._connect() as db:
             db.execute("INSERT INTO profiles(id,nonce,ciphertext) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce,ciphertext=excluded.ciphertext,updated_at=CURRENT_TIMESTAMP", (nonce, ciphertext))
+            db.execute("INSERT OR REPLACE INTO provider_migration VALUES(1,0)")
 
     def load(self, *, resolve_dns: bool = True) -> ProviderProfile | None:
-        if not self.path.exists():
-            if self.path == DEFAULT_DB and LEGACY_DB.exists():
-                legacy = ProviderStore(LEGACY_DB).load(resolve_dns=resolve_dns)
-                if legacy is not None:
-                    self.save(legacy, resolve_dns=resolve_dns)
-                return legacy
+        migrate = self.path == DEFAULT_DB and LEGACY_DB.is_file() and self.path != LEGACY_DB
+        if not self.path.exists() and not migrate:
             return None
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             row = db.execute("SELECT nonce,ciphertext FROM profiles WHERE id=1").fetchone()
+            if not row and migrate and not db.execute("SELECT 1 FROM provider_migration").fetchone():
+                # The original AAD and ciphertext are portable. Never modify the backup.
+                uri = LEGACY_DB.resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as old:
+                    old.execute("PRAGMA trusted_schema=OFF")
+                    legacy = old.execute("SELECT nonce,ciphertext FROM profiles WHERE id=1").fetchone()
+                if legacy:
+                    self._decode(legacy, resolve_dns=False)
+                    # A simultaneous forget or explicit save takes precedence over import.
+                    db.execute("INSERT OR IGNORE INTO profiles(id,nonce,ciphertext) "
+                               "SELECT 1,?,? WHERE NOT EXISTS (SELECT 1 FROM provider_migration)", legacy)
+                    db.execute("INSERT OR IGNORE INTO provider_migration VALUES(1,0)")
+                    row = db.execute("SELECT nonce,ciphertext FROM profiles WHERE id=1").fetchone()
         if not row:
-            if self.path == DEFAULT_DB and LEGACY_DB.exists():
-                legacy = ProviderStore(LEGACY_DB).load(resolve_dns=resolve_dns)
-                if legacy is not None:
-                    self.save(legacy, resolve_dns=resolve_dns)
-                return legacy
             return None
+        return self._decode(row, resolve_dns=resolve_dns)
+
+    @staticmethod
+    def _decode(row, *, resolve_dns: bool) -> ProviderProfile:
         try:
             data = json.loads(decrypt_secret(row[0], row[1], aad=PROFILE_AAD_PREFIX + b"1"))
             return validate_profile(ProviderProfile(**data), resolve_dns=resolve_dns)
@@ -147,10 +159,9 @@ class ProviderStore:
             raise SecureStoreError("Encrypted provider profile is corrupted.") from exc
 
     def forget(self) -> None:
-        if not self.path.exists():
-            return
         with self._connect() as db:
             db.execute("DELETE FROM profiles")
+            db.execute("INSERT OR REPLACE INTO provider_migration VALUES(1,1)")
 
     def exists(self) -> bool:
         if not self.path.exists():

@@ -7,9 +7,11 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import keyring
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from platformdirs import user_data_dir
 
@@ -20,6 +22,7 @@ KEYRING_ACCOUNT = "master-key"
 AAD = b"DaybreakSecurityScanner|openai-api-key|v1"
 DO_AAD = b"DaybreakSecurityScanner|digitalocean-pat|v1"
 AWS_AAD = b"DaybreakSecurityScanner|aws-credentials|v1"
+PROFILE_AAD_PREFIX = b"DaybreakSecurityScanner|provider-profile|v1|"
 
 _DATA_DIR = Path(
     os.getenv("DAYBREAK_DATA_DIR", "").strip()
@@ -48,8 +51,8 @@ class SecureVault:
     authenticated as AAD so ciphertext cannot be moved between records.
     """
 
-    def __init__(self, path: Path = _VAULT_DB):
-        self.path = Path(path)
+    def __init__(self, path: Path | None = None):
+        self.path = _VAULT_DB if path is None else Path(path)
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -62,6 +65,8 @@ class SecureVault:
         db.execute("PRAGMA journal_mode=DELETE")
         db.execute("PRAGMA secure_delete=ON")
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("CREATE TABLE IF NOT EXISTS vault_identity (id INTEGER PRIMARY KEY CHECK(id=1), "
+                   "verifier BLOB NOT NULL CHECK(length(verifier)=32))")
         db.execute(
             "CREATE TABLE IF NOT EXISTS vault_records ("
             "record_key TEXT PRIMARY KEY, nonce BLOB NOT NULL CHECK(length(nonce)=12), "
@@ -179,6 +184,11 @@ class SecureVault:
     def set_setting(self, setting_key: str, setting_value: str) -> None:
         key = self._setting_key(setting_key)
         value = str(setting_value)
+        if key == OS_KEYRING_SETTING:
+            if value not in {"0", "1"} or self.path != _VAULT_DB:
+                raise SecureStoreError("Keyring preferences require the application vault and a 0 or 1.")
+            set_os_keyring_enabled(value == "1")
+            return
         if len(value) > 4096 or "\x00" in value or any(ord(char) < 32 for char in value):
             raise SecureStoreError("Application setting value has an invalid format.")
         with self._connect() as db:
@@ -226,7 +236,7 @@ def os_keyring_enabled() -> bool:
 
 
 def set_os_keyring_enabled(enabled: bool) -> None:
-    set_app_setting(OS_KEYRING_SETTING, "1" if enabled else "0")
+    _get_or_create_master_key(switch_to=enabled)
 
 
 def _record_key(path: Path) -> str:
@@ -250,6 +260,8 @@ def _chmod_private(path: Path) -> None:
 
 
 def _load_file_vault_key() -> bytes | None:
+    if _MASTER_KEY_FILE.is_symlink():
+        raise SecureStoreError("The local vault key cannot be a symbolic link.")
     if not _MASTER_KEY_FILE.exists():
         return None
     try:
@@ -261,28 +273,26 @@ def _load_file_vault_key() -> bytes | None:
     return key
 
 
-def _create_file_vault_key() -> bytes:
+def _create_file_vault_key(key: bytes) -> None:
     """Create an owner-only local master key without a plaintext-key race."""
     _MASTER_KEY_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(_MASTER_KEY_FILE.parent, 0o700)
     except OSError:
         pass
-    key = AESGCM.generate_key(bit_length=256)
     try:
         fd = os.open(_MASTER_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         existing = _load_file_vault_key()
-        if existing is None:
-            raise SecureStoreError("Local credential vault could not be initialized.")
-        return existing
+        if existing != key:
+            raise SecureStoreError("Another local vault key already exists.")
+        return
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(key)
             handle.flush()
             os.fsync(handle.fileno())
         _chmod_private(_MASTER_KEY_FILE)
-        return key
     except Exception:
         try:
             _MASTER_KEY_FILE.unlink()
@@ -291,56 +301,111 @@ def _create_file_vault_key() -> bytes:
         raise
 
 
-def _get_or_create_master_key() -> bytes:
-    file_key = _load_file_vault_key()
-    if not os_keyring_enabled():
-        return file_key if file_key is not None else _create_file_vault_key()
-
-    # The owner-only file is authoritative once present so toggling this
-    # preference can never switch existing ciphertext to a different key.
-    if file_key is not None:
-        try:
-            keyring.set_password(
-                KEYRING_SERVICE,
-                KEYRING_ACCOUNT,
-                base64.urlsafe_b64encode(file_key).decode("ascii"),
-            )
-        except Exception:
-            pass
-        return file_key
-
-    keyring_available = True
+def _read_keyring_key() -> bytes | None:
     try:
         encoded = keyring.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
-    except Exception:
-        keyring_available = False
-        encoded = None
+    except Exception as exc:
+        raise SecureStoreError("Desktop keyring unavailable. Unlock it and retry.") from exc
+    if encoded is None:
+        return None
+    try:
+        key = base64.b64decode(encoded, altchars=b"-_", validate=True)
+    except (TypeError, ValueError) as exc:
+        raise SecureStoreError("Stored keyring key is corrupted.") from exc
+    if len(key) != 32:
+        raise SecureStoreError("Stored keyring key has an invalid length.")
+    return key
 
-    if encoded:
+
+def _install_keyring_key(key: bytes) -> None:
+    # Never overwrite a key left by another installation or an interrupted migration.
+    existing = _read_keyring_key()
+    if existing is None:
         try:
-            key = base64.urlsafe_b64decode(encoded.encode("ascii"))
+            keyring.set_password(KEYRING_SERVICE, KEYRING_ACCOUNT,
+                                 base64.urlsafe_b64encode(key).decode("ascii"))
         except Exception as exc:
-            raise SecureStoreError("Stored master key is corrupted.") from exc
-        if len(key) != 32:
-            raise SecureStoreError("Stored master key has an invalid length.")
-        return key
+            raise SecureStoreError("Could not save the master key to the desktop keyring.") from exc
+        existing = _read_keyring_key()
+    if existing is None or not hmac.compare_digest(existing, key):
+        raise SecureStoreError("The desktop keyring does not match this vault. No setting changed.")
 
-    key = AESGCM.generate_key(bit_length=256)
-    if keyring_available:
-        try:
-            keyring.set_password(
-                KEYRING_SERVICE,
-                KEYRING_ACCOUNT,
-                base64.urlsafe_b64encode(key).decode("ascii"),
-            )
+
+def _legacy_sample(db: sqlite3.Connection) -> tuple[bytes, bytes, bytes] | None:
+    """Check an existing envelope before pinning the identity of a pre-upgrade vault."""
+    row = db.execute("SELECT nonce,ciphertext,record_key FROM vault_records LIMIT 1").fetchone()
+    if row:
+        return row[0], row[1], SecureVault._aad(row[2])
+
+    def profile(connection):
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='profiles'").fetchone():
+            return connection.execute("SELECT nonce,ciphertext FROM profiles WHERE id=1").fetchone()
+
+    row = profile(db)
+    legacy = _VAULT_DB.with_name("providers.sqlite3")
+    if not row and legacy.is_file():
+        with closing(sqlite3.connect(legacy.resolve().as_uri() + "?mode=ro", uri=True)) as old:
+            old.execute("PRAGMA trusted_schema=OFF")
+            row = profile(old)
+    if row:
+        return row[0], row[1], PROFILE_AAD_PREFIX + b"1"
+    for path, aad in ((_SECRET_FILE, AAD), (_DO_SECRET_FILE, DO_AAD), (_AWS_SECRET_FILE, AWS_AAD)):
+        if path.parent == _VAULT_DB.parent and path.is_file():
+            try:
+                obj = json.loads(path.read_bytes())
+                return base64.urlsafe_b64decode(obj["nonce"]), base64.urlsafe_b64decode(obj["ciphertext"]), aad
+            except (TypeError, ValueError, KeyError) as exc:
+                raise SecureStoreError("Could not verify a legacy credential envelope.") from exc
+    return None
+
+
+def _get_or_create_master_key(*, allow_create: bool = True, switch_to: bool | None = None) -> bytes:
+    """Serialize first use and migration across processes. Reads never mint a key."""
+    try:
+        with closing(_vault()._connect()) as db, db:
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            mode = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?",
+                              (OS_KEYRING_SETTING,)).fetchone()
+            if not mode or mode[0] not in {"0", "1"}:
+                raise SecureStoreError("The vault storage preference is unreadable.")
+            enabled = mode[0] == "1"
+            target = enabled if switch_to is None else switch_to
+            local = _load_file_vault_key()
+            # A mirrored file can still be used offline. Only explicit opt-in
+            # or an existing keyring-only vault should contact the OS service.
+            remote = _read_keyring_key() if (enabled and local is None) or switch_to is True else None
+            if local and remote and not hmac.compare_digest(local, remote):
+                raise SecureStoreError("Local and desktop keys differ. Both keys have been preserved.")
+            key = local or remote
+            pinned = db.execute("SELECT verifier FROM vault_identity WHERE id=1").fetchone()
+            sample = None if pinned else _legacy_sample(db)
+            if key is None:
+                if pinned or sample or not allow_create:
+                    raise SecureStoreError("Vault key unavailable. Restore the original key or unlock the keyring.")
+                key = AESGCM.generate_key(bit_length=256)
+            verifier = hmac.digest(key, b"DaybreakSecurityScanner|vault-identity|v1", "sha256")
+            if pinned and not hmac.compare_digest(pinned[0], verifier):
+                raise SecureStoreError("The available key does not match this vault. Restore the original key.")
+            if sample:
+                try:
+                    AESGCM(key).decrypt(*sample)
+                except (InvalidTag, ValueError, TypeError) as exc:
+                    raise SecureStoreError("The original vault key could not be verified.") from exc
+            if target and remote is None and (switch_to is True or not local):
+                _install_keyring_key(key)
+            elif not target and local is None:
+                _create_file_vault_key(key)
+                if _load_file_vault_key() != key:
+                    raise SecureStoreError("Could not verify the local key. Storage mode unchanged.")
+            if not pinned:
+                db.execute("INSERT INTO vault_identity VALUES(1,?)", (verifier,))
+            if switch_to is not None:
+                db.execute("UPDATE app_settings SET setting_value=?,updated_at=CURRENT_TIMESTAMP "
+                           "WHERE setting_key=?", ("1" if target else "0", OS_KEYRING_SETTING))
             return key
-        except Exception:
-            pass
-
-    # Managed cloud desktops may intentionally omit Secret Service. The file
-    # vault is still private to the desktop account (0700 directory, 0600 key),
-    # while individual credentials remain authenticated AES-GCM ciphertexts.
-    return _create_file_vault_key()
+    except (OSError, sqlite3.Error) as exc:
+        raise SecureStoreError("Could not access the vault. Storage mode unchanged.") from exc
 
 
 def encrypt_secret(plaintext: bytes, *, aad: bytes) -> tuple[bytes, bytes]:
@@ -355,9 +420,10 @@ def decrypt_secret(nonce: bytes, ciphertext: bytes, *, aad: bytes) -> bytes:
     """Decrypt an application secret, rejecting tampering or context substitution."""
     if len(nonce) != 12 or not ciphertext or not aad:
         raise SecureStoreError("Encrypted secret has an invalid format.")
+    key = _get_or_create_master_key(allow_create=False)
     try:
-        return AESGCM(_get_or_create_master_key()).decrypt(nonce, ciphertext, aad)
-    except Exception as exc:
+        return AESGCM(key).decrypt(nonce, ciphertext, aad)
+    except (InvalidTag, ValueError, TypeError) as exc:
         raise SecureStoreError("Secret decryption or authentication failed.") from exc
 
 
@@ -399,12 +465,14 @@ def _load_secret(path: Path, aad: bytes, label: str) -> str | None:
     if len(nonce) != 12:
         raise SecureStoreError(f"Encrypted {label} nonce is invalid.")
     try:
-        plaintext = AESGCM(_get_or_create_master_key()).decrypt(nonce, ciphertext, aad)
+        plaintext = decrypt_secret(nonce, ciphertext, aad=aad)
         value = plaintext.decode("utf-8")
         # Non-destructive one-time migration. The legacy envelope remains in
         # place until the operator explicitly forgets the credential.
         _save_secret(value, path, aad, label)
         return value
+    except SecureStoreError:
+        raise
     except Exception as exc:
         raise SecureStoreError(
             f"{label} decryption failed. The ciphertext or vault key may have changed."

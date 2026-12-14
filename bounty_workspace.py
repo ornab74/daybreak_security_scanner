@@ -405,6 +405,62 @@ class BountyStore:
         self.remember("report", rid, title, f"{platform} {severity} {status}\n{body}", ["report", platform, severity, status])
         return rid
 
+    def save_report_draft(self, title: str, *, report_id: str | None = None,
+                          engagement_id: str = "", platform: str = "", severity: str = "Unknown",
+                          status: str = "draft", external_id: str = "", body: str = "") -> str:
+        """Save editable draft fields while preserving platform and attachment metadata."""
+        if report_id is None:
+            return self.add_report(title, engagement_id=engagement_id, platform=platform,
+                                   severity=severity, status=status, external_id=external_id, body=body)
+        at = _now()
+        with self._connect() as db:
+            updated = db.execute(
+                "UPDATE reports SET title=?,platform=?,severity=?,status=?,external_id=?,body=?,updated_at=? "
+                "WHERE id=?",
+                (_safe(title, 500), _safe(platform, 80), _safe(severity, 80), _safe(status, 80),
+                 _safe(external_id, 300), _safe(body, 200_000), at, report_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("The report no longer exists. Refresh the library before saving.")
+            self._touch(db, "report", report_id, title)
+        self.remember("report", report_id, title, f"{platform} {severity} {status}\n{body}",
+                      ["report", platform, severity, status])
+        return report_id
+
+    def sync_platform_report(self, title: str, *, report_id: str, platform: str,
+                             severity: str, status: str, external_id: str,
+                             lifecycle: str = "", opened_at: str = "", closed_at: str = "",
+                             last_activity_at: str = "", last_reporter_activity_at: str = "",
+                             last_program_activity_at: str = "", waiting_on: str = "unknown",
+                             response_state: str = "unknown") -> str:
+        """Refresh platform observations without replacing a human draft or local links."""
+        if not external_id:
+            raise ValueError("Platform report ID is required for a stable sync identity.")
+        at = _now()
+        with self._connect() as db:
+            db.execute("""INSERT INTO reports
+                (id,platform,title,severity,status,external_id,body,lifecycle,opened_at,closed_at,
+                 last_activity_at,last_reporter_activity_at,last_program_activity_at,waiting_on,
+                 response_state,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                severity=excluded.severity,status=excluded.status,lifecycle=excluded.lifecycle,
+                opened_at=excluded.opened_at,closed_at=excluded.closed_at,
+                last_activity_at=excluded.last_activity_at,
+                last_reporter_activity_at=excluded.last_reporter_activity_at,
+                last_program_activity_at=excluded.last_program_activity_at,
+                waiting_on=excluded.waiting_on,response_state=excluded.response_state,
+                updated_at=excluded.updated_at""",
+                (report_id, _safe(platform, 80), _safe(title, 500), _safe(severity, 80),
+                 _safe(status, 80), _safe(external_id, 300),
+                 "Imported from read-only platform sync. Raw API snapshot is AES-GCM sealed.",
+                 _safe(lifecycle, 20), _safe(opened_at, 80), _safe(closed_at, 80),
+                 _safe(last_activity_at, 80), _safe(last_reporter_activity_at, 80),
+                 _safe(last_program_activity_at, 80), _safe(waiting_on, 40) or "unknown",
+                 _safe(response_state, 40) or "unknown", at, at))
+            self._touch(db, "report", report_id, title)
+        return report_id
+
     def list(self, table: str, *, limit: int = 500) -> list[dict[str, Any]]:
         if table not in {"engagements", "scopes", "runs", "reports", "memories", "events"}:
             raise ValueError("Unsupported table.")
@@ -660,11 +716,12 @@ class BountyStore:
             counts["engagements"] += 1
         for report in h1.get("reports", []) if isinstance(h1, dict) else []:
             external_id = _safe(report.get("id"))
+            if not external_id:
+                continue
             report_id = "report-h1-" + hashlib.sha256(external_id.encode()).hexdigest()[:12]
-            self.add_report(_safe(report.get("title")) or "HackerOne report", platform="HackerOne",
+            self.sync_platform_report(_safe(report.get("title")) or "HackerOne report", platform="HackerOne",
                             severity=_safe(report.get("severity")) or "Unknown", status=_safe(report.get("state")) or "open",
                             external_id=external_id,
-                            body="Imported from read-only HackerOne sync. Raw API snapshot is AES-GCM sealed.",
                             lifecycle=_safe(report.get("lifecycle")), opened_at=_safe(report.get("opened_at")),
                             closed_at=_safe(report.get("closed_at")),
                             last_activity_at=_safe(report.get("last_activity_at")),
@@ -681,15 +738,14 @@ class BountyStore:
                           ["report", "HackerOne", _safe(report.get("state"), 80)])
             counts["reports"] += 1
         bc = platforms.get("bugcrowd", {}) if isinstance(platforms, dict) else {}
-        vault_ref = _safe(bc.get("vault_ref"), 200) if isinstance(bc, dict) else ""
         for report in bc.get("submissions", []) if isinstance(bc, dict) else []:
             external_id = _safe(report.get("id"))
+            if not external_id:
+                continue
             report_id = "report-bc-" + hashlib.sha256(external_id.encode()).hexdigest()[:12]
-            self.add_report(_safe(report.get("title")) or "Bugcrowd submission", platform="Bugcrowd",
+            self.sync_platform_report(_safe(report.get("title")) or "Bugcrowd submission", platform="Bugcrowd",
                             severity=_safe(report.get("severity")) or "Unknown",
                             status=_safe(report.get("state")) or "open", external_id=external_id,
-                            body=("Imported from read-only Bugcrowd sync. Raw API snapshot is AES-GCM sealed"
-                                  + (f" as {vault_ref}." if vault_ref else ".")),
                             lifecycle=_safe(report.get("lifecycle")), opened_at=_safe(report.get("opened_at")),
                             closed_at=_safe(report.get("closed_at")),
                             last_activity_at=_safe(report.get("last_activity_at")),

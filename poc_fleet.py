@@ -191,6 +191,12 @@ CREATE TABLE IF NOT EXISTS candidates (
  nearest_score REAL NOT NULL DEFAULT 0, review_state TEXT NOT NULL DEFAULT 'pending',
  rating INTEGER NOT NULL DEFAULT 0, execution_state TEXT NOT NULL DEFAULT 'blocked',
  created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS approval_receipts (
+ candidate_id TEXT PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
+ document_sha256 TEXT NOT NULL, approved_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS legacy_approval_history (
+ candidate_id TEXT PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
+ prior_state TEXT NOT NULL, migrated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS stream_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL,
  job_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -214,6 +220,14 @@ class FleetStore:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            # Older automatic reviews used the same state as an operator approval.
+            # Their origin cannot be proven, so require a fresh individual review.
+            db.execute("INSERT OR IGNORE INTO legacy_approval_history(candidate_id,prior_state,migrated_at) "
+                       "SELECT id,'approved',? FROM candidates WHERE review_state='approved' "
+                       "AND id NOT IN (SELECT candidate_id FROM approval_receipts)", (_now(),))
+            db.execute("UPDATE candidates SET review_state='needs_reapproval',execution_state='blocked' "
+                       "WHERE review_state='approved' AND id NOT IN "
+                       "(SELECT candidate_id FROM approval_receipts)")
 
     def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=20, isolation_level=None)
@@ -382,11 +396,35 @@ class FleetStore:
         state = "approved" if approved else "rejected"
         execution = "ready" if approved else "blocked"
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT document_json FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+            if row is None:
+                db.rollback()
+                raise KeyError(candidate_id)
             if db.execute(
                 "UPDATE candidates SET review_state=?,execution_state=?,updated_at=? WHERE id=?",
                 (state, execution, _now(), candidate_id),
             ).rowcount != 1:
                 raise KeyError(candidate_id)
+            if approved:
+                digest = hashlib.sha256(row["document_json"].encode("utf-8")).hexdigest()
+                db.execute("INSERT INTO approval_receipts(candidate_id,document_sha256,approved_at) "
+                           "VALUES(?,?,?) ON CONFLICT(candidate_id) DO UPDATE SET "
+                           "document_sha256=excluded.document_sha256,approved_at=excluded.approved_at",
+                           (candidate_id, digest, _now()))
+            else:
+                db.execute("DELETE FROM approval_receipts WHERE candidate_id=?", (candidate_id,))
+            db.commit()
+
+    def approved_candidates(self) -> list[dict[str, Any]]:
+        """Return only candidates with a current individual approval receipt."""
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                "SELECT c.* ,r.document_sha256 approval_sha256 FROM candidates c "
+                "JOIN approval_receipts r ON r.candidate_id=c.id "
+                "WHERE c.review_state='approved' ORDER BY c.created_at")]
+        return [row for row in rows if row["approval_sha256"] ==
+                hashlib.sha256(row["document_json"].encode("utf-8")).hexdigest()]
 
     def claim_for_validation(self, candidate_id: str) -> dict[str, Any]:
         """Atomically claim exactly one operator-approved candidate.
@@ -397,7 +435,10 @@ class FleetStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
-            if not row or row["review_state"] != "approved" or row["execution_state"] != "ready":
+            receipt = db.execute("SELECT document_sha256 FROM approval_receipts WHERE candidate_id=?",
+                                 (candidate_id,)).fetchone()
+            if (not row or row["review_state"] != "approved" or row["execution_state"] != "ready" or
+                    not receipt or receipt[0] != hashlib.sha256(row["document_json"].encode("utf-8")).hexdigest()):
                 db.rollback()
                 raise PermissionError("Candidate lacks individual operator approval or was already claimed.")
             db.execute("UPDATE candidates SET execution_state='claimed',updated_at=? WHERE id=?",
@@ -409,6 +450,20 @@ class FleetStore:
         with self.connect() as db:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM candidates WHERE campaign_id=? ORDER BY created_at", (campaign_id,)
+            )]
+
+    def candidate_count(self) -> int:
+        with self.connect() as db:
+            return int(db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0])
+
+    def recent_candidates(self, *, limit: int = 40, offset: int = 0) -> list[dict[str, Any]]:
+        """Page every persisted candidate, including earlier campaigns and held reviews."""
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT c.*,h.prior_state FROM candidates c "
+                "LEFT JOIN legacy_approval_history h ON h.candidate_id=c.id "
+                "ORDER BY c.created_at DESC,c.id DESC LIMIT ? OFFSET ?",
+                (max(1, min(int(limit), 200)), max(0, int(offset))),
             )]
 
     def campaigns(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -433,15 +488,17 @@ class FleetStore:
         with self.connect() as db:
             row = db.execute(
                 "SELECT COUNT(*) total,COUNT(DISTINCT fingerprint) unique_count,"
-                "SUM(review_state='approved') approved,SUM(review_state='pending') pending,"
+                "SUM(review_state='pending') pending,SUM(review_state='suggested') suggested,"
+                "SUM(review_state='filtered') filtered,"
                 "SUM(rating=1) thumbs_up,SUM(rating=-1) thumbs_down FROM candidates"
             ).fetchone()
             duplicates = db.execute("SELECT COUNT(*) FROM duplicates").fetchone()[0]
-        return {key: int(row[key] or 0) for key in row.keys()} | {"duplicates": int(duplicates)}
+        return {key: int(row[key] or 0) for key in row.keys()} | {
+            "approved": len(self.approved_candidates()), "duplicates": int(duplicates)}
 
     def auto_review_pending(self, limit: int = 500) -> dict[str, int]:
-        """Apply the deterministic fail-closed rubric to pending candidates."""
-        approved = rejected = 0
+        """Score structure only; this method never grants execution approval."""
+        suggested = filtered = 0
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
@@ -450,16 +507,15 @@ class FleetStore:
             ).fetchall()
             for row in rows:
                 review = candidate_review(json.loads(row["document_json"]))
-                state = "approved" if review["approved"] else "rejected"
-                execution = "ready" if review["approved"] else "blocked"
+                state = "suggested" if review["approved"] else "filtered"
                 db.execute(
                     "UPDATE candidates SET rating=?,review_state=?,execution_state=?,updated_at=? WHERE id=?",
-                    (review["rating"], state, execution, _now(), row["id"]),
+                    (review["rating"], state, "blocked", _now(), row["id"]),
                 )
-                approved += int(review["approved"])
-                rejected += int(not review["approved"])
+                suggested += int(review["approved"])
+                filtered += int(not review["approved"])
             db.commit()
-        return {"reviewed": approved + rejected, "approved": approved, "rejected": rejected}
+        return {"reviewed": suggested + filtered, "suggested": suggested, "filtered": filtered}
 
     def finish(self, campaign_id: str, reason: str) -> None:
         with self.connect() as db:

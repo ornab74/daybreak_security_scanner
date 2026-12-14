@@ -69,6 +69,48 @@ def quantum_state_for_surface(context: "MissionContext", surface_key: str) -> st
     return f"{derived}; supplied_base={context.quantum_state[:180]}"
 
 
+@lru_cache(maxsize=32)
+def advanced_pennylane_rgb_quantum_state(objective: str, scope: str, boundary: str,
+                                         surface_key: str) -> str:
+    """Six-wire, three-layer deterministic RGB scheduling descriptor.
+
+    This circuit never supplies evidence, approvals, risk scores, or verdicts.
+    Its hash fallback keeps prompts usable when PennyLane is unavailable.
+    """
+    material = (objective + "\n" + scope + "\n" + boundary + "\n" + surface_key).encode(
+        "utf-8", "replace")
+    digest = hashlib.shake_256(material).digest(108)
+    angles = [math.tau * int.from_bytes(digest[index:index + 2], "big") / 65536
+              for index in range(0, 108, 2)]
+    try:
+        import pennylane as qml
+        device = qml.device("default.qubit", wires=6, shots=None)
+
+        @qml.qnode(device)
+        def circuit():
+            for layer in range(3):
+                for wire in range(6):
+                    offset = (layer * 6 + wire) * 3
+                    qml.RY(angles[offset], wires=wire)
+                    qml.RZ(angles[offset + 1], wires=wire)
+                    qml.RX(angles[offset + 2], wires=wire)
+                for wire in range(0, 6, 2):
+                    qml.CNOT(wires=[wire, (wire + 1) % 6])
+                for wire in range(1, 6, 2):
+                    qml.CZ(wires=[wire, (wire + 1) % 6])
+            return tuple(qml.expval(qml.PauliZ(wire)) for wire in (0, 2, 4))
+
+        values = circuit()
+        rgb = tuple(max(0, min(255, round(127.5 * (1 - float(value)))))
+                    for value in values)
+        return (f"pennylane/default.qubit; wires=6; layers=3; surface={surface_key[:80]}; "
+                f"rgb=({rgb[0]},{rgb[1]},{rgb[2]}); deterministic-non-evidentiary")
+    except Exception:
+        rgb = tuple(digest[index] for index in (0, 2, 4))
+        return (f"fallback/hash; wires=0; layers=0; surface={surface_key[:80]}; "
+                f"rgb=({rgb[0]},{rgb[1]},{rgb[2]}); deterministic-non-evidentiary")
+
+
 @dataclass(frozen=True)
 class MissionContext:
     objective: str
