@@ -3251,8 +3251,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self._button(head, "STOP ACTIVE AWS", self._aws_validation_stop).pack(side="right")
             self._label(
                 frame,
-                "POSITIVE requires a reproduced security-boundary violation. NEGATIVE requires a matched control "
-                "that defeats the claim. Setup failures and missing evidence remain INCONCLUSIVE.",
+                "VALID requires a reproduced security-boundary violation. INVALID requires the complete trigger "
+                "and matched controls to defeat the claim. IN PROGRESS automatically advances; BLOCKED is reserved "
+                "for exhausted environment prerequisites.",
                 self.MUTED, 10, wraplength=820,
             ).pack(anchor="w", pady=(4, 7))
             self.aws_validation_summary = self._label(frame, "Loading validation queue…", self.FG, 10)
@@ -3292,6 +3293,13 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self.aws_validation_canvas.bind(
                 "<Leave>", lambda _event: self.aws_validation_canvas.unbind_all("<MouseWheel>")
             )
+            self._label(frame, "AWS RUN LOGS", self.MUTED, 10, True).pack(anchor="w", pady=(8, 3))
+            self.aws_validation_log = tk.Text(
+                frame, height=7, bg=self.BG, fg=self.FG, wrap="none", state="disabled",
+                bd=0, padx=7, pady=5, font=(self.family, -10),
+                highlightthickness=1, highlightbackground=self.EDGE,
+            )
+            self.aws_validation_log.pack(fill="x")
             self.after(500, self._poll_aws_validation_live)
 
         def _aws_validation_mousewheel(self, event):
@@ -3319,12 +3327,14 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         @staticmethod
         def _validation_verdict(row):
             if row.get("state") == "runtime_confirmed" and row.get("disposition") == "reportable":
-                return "POSITIVE"
+                return "VALID"
             if row.get("state") == "runtime_rejected" and row.get("disposition") in {
                 "suppressed", "not_applicable"
             }:
-                return "NEGATIVE"
-            return "INCONCLUSIVE"
+                return "INVALID"
+            if row.get("state") == "runtime_inconclusive":
+                return "BLOCKED"
+            return "IN PROGRESS"
 
         def _poll_aws_validation_live(self):
             try:
@@ -3335,10 +3345,20 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 planner = ValidationPlanner(FleetStore(data_dir / "poc-fleet.sqlite3"))
                 cases = planner.top_cases(50)
                 receipt_dir = data_dir / "aws-kvm"
-                live_state = {}
-                live_path = receipt_dir / "live.json"
-                if live_path.is_file():
-                    live_state = json.loads(live_path.read_text(encoding="utf-8"))
+                live_states = []
+                live_paths = sorted(
+                    receipt_dir.glob("live-*.json"),
+                    key=lambda path: path.stat().st_mtime, reverse=True,
+                )[:20]
+                for live_path in live_paths:
+                    live_states.append(json.loads(live_path.read_text(encoding="utf-8")))
+                legacy_live = receipt_dir / "live.json"
+                if legacy_live.is_file() and not live_states:
+                    live_states.append(json.loads(legacy_live.read_text(encoding="utf-8")))
+                active_states = [item for item in live_states if item.get("state") in {
+                    "accepted", "pending", "running", "shutting-down", "stop-requested"
+                }]
+                live_state = active_states[0] if active_states else (live_states[0] if live_states else {})
                 receipts = sorted(receipt_dir.glob("aws-kvm-launch-*.json"), reverse=True)
                 latest = {}
                 if receipts:
@@ -3346,11 +3366,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 result = latest.get("result") or {}
                 markers = result.get("markers") or {}
                 cleanup = result.get("cleanup") or {}
-                live = live_state.get("state") in {
-                    "accepted", "pending", "running", "shutting-down", "stop-requested"
-                }
+                live = bool(active_states)
                 stage = str(live_state.get("workload") or latest.get("workload") or markers.get("workload") or "no AWS run")
-                status = "RUNNING" if live else "IDLE"
+                status = f"RUNNING {len(active_states)}" if live else "IDLE"
                 if result and not live:
                     status = "INFRA PASS" if result.get("passed") else "INCONCLUSIVE"
                 self.aws_validation_state.configure(
@@ -3360,13 +3378,29 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 metrics = planner.metrics()
                 self.aws_validation_summary.configure(text=(
                     f"{metrics['root_cause_clusters']} root-cause clusters · "
-                    f"{metrics['executed_cases']} executed · "
-                    f"{metrics['confirmed_vulnerabilities']} confirmed · "
+                    f"{metrics['executed_cases']} exploratory/executed · "
+                    f"{metrics['decisive_cases']} decisive · "
+                    f"{metrics['confirmed_vulnerabilities']} valid · "
+                    f"{metrics['invalid_candidates']} invalid · "
+                    f"{metrics['blocked_candidates']} blocked · "
                     f"validation rate {metrics['validation_rate']:.1%} · "
                     f"AWS {live_state.get('state', cleanup.get('final_state', 'n/a'))} · "
-                    f"runtime {float(live_state.get('runtime_seconds', 0)):.0f}s · "
-                    f"compute ≤ ${float(live_state.get('compute_upper_estimate_usd', 0)):.4f}"
+                    f"runtime {max([float(item.get('runtime_seconds', 0)) for item in active_states] or [float(live_state.get('runtime_seconds', 0))]):.0f}s · "
+                    f"batch compute ≤ ${sum(float(item.get('compute_upper_estimate_usd', 0)) for item in (active_states or [live_state])):.4f}"
                 ))
+                log_states = active_states or live_states[:2]
+                log_text = "\n\n".join(
+                    f"[{item.get('workload', 'unknown')}] {item.get('state', 'unknown')} · "
+                    f"{float(item.get('runtime_seconds', 0)):.0f}s · "
+                    f"≤ ${float(item.get('compute_upper_estimate_usd', 0)):.4f}\n"
+                    f"{str(item.get('console_tail') or 'Waiting for console output…')[-6000:]}"
+                    for item in log_states
+                )
+                self.aws_validation_log.configure(state="normal")
+                self.aws_validation_log.delete("1.0", "end")
+                self.aws_validation_log.insert("1.0", log_text)
+                self.aws_validation_log.see("end")
+                self.aws_validation_log.configure(state="disabled")
                 digest = hashlib.sha256(json.dumps([
                     (row.get("id"), row.get("state"), row.get("disposition"), row.get("updated_at"))
                     for row in cases
@@ -3377,7 +3411,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                         child.destroy()
                     for row in cases:
                         verdict = self._validation_verdict(row)
-                        color = self.ACCENTS[0] if verdict == "POSITIVE" else "#ff6f91" if verdict == "NEGATIVE" else self.AMBER
+                        color = self.ACCENTS[0] if verdict == "VALID" else "#ff6f91" if verdict == "INVALID" else self.AMBER
                         line = tk.Frame(self.aws_validation_rows, bg=self.BG, padx=7, pady=5)
                         line.pack(fill="x", pady=2)
                         self._label(line, verdict, color, 10, True).pack(side="left")
