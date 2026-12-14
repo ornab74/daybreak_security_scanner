@@ -147,6 +147,9 @@ class ValidationPlanner:
             confirmed = db.execute(
                 "SELECT COUNT(*) FROM validation_cases WHERE disposition='reportable'"
             ).fetchone()[0]
+            executed = db.execute(
+                "SELECT COUNT(*) FROM validation_cases WHERE state LIKE 'runtime_%'"
+            ).fetchone()[0]
             token_cost = db.execute("SELECT COALESCE(SUM(token_cost_usd),0) FROM validation_cases").fetchone()[0]
             states = {row["state"]: row["count"] for row in db.execute(
                 "SELECT state,COUNT(*) count FROM validation_cases GROUP BY state"
@@ -155,11 +158,32 @@ class ValidationPlanner:
             "approved_candidates": int(candidates), "root_cause_clusters": int(cases),
             "hypothesis_overlap_rate": round(1 - cases / max(1, candidates), 4),
             "confirmed_vulnerabilities": int(confirmed),
+            "executed_cases": int(executed),
             "validation_rate": round(confirmed / max(1, cases), 4),
             "token_cost_usd": round(float(token_cost), 6),
             "token_cost_per_confirmed": None if not confirmed else round(float(token_cost) / confirmed, 6),
             "states": states,
         }
+
+    def record_runtime(
+        self, case_id: str, *, state: str, disposition: str,
+        method: str, evidence: dict[str, Any], token_cost_usd: float = 0,
+    ) -> None:
+        allowed_states = {
+            "runtime_exploratory", "runtime_confirmed", "runtime_rejected", "runtime_inconclusive",
+        }
+        allowed_dispositions = {"deferred", "reportable", "suppressed", "not_applicable"}
+        if state not in allowed_states or disposition not in allowed_dispositions:
+            raise ValueError("Unsupported runtime validation result.")
+        with self.store.connect() as db:
+            changed = db.execute(
+                "UPDATE validation_cases SET state=?,disposition=?,method=?,evidence_json=?,"
+                "token_cost_usd=token_cost_usd+?,updated_at=? WHERE id=?",
+                (state, disposition, method, json.dumps(evidence, sort_keys=True),
+                 max(0.0, float(token_cost_usd)), time.time(), case_id),
+            ).rowcount
+            if changed != 1:
+                raise KeyError(case_id)
 
     def top_cases(self, limit: int = 20) -> list[dict[str, Any]]:
         with self.store.connect() as db:

@@ -3360,6 +3360,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 metrics = planner.metrics()
                 self.aws_validation_summary.configure(text=(
                     f"{metrics['root_cause_clusters']} root-cause clusters · "
+                    f"{metrics['executed_cases']} executed · "
                     f"{metrics['confirmed_vulnerabilities']} confirmed · "
                     f"validation rate {metrics['validation_rate']:.1%} · "
                     f"AWS {live_state.get('state', cleanup.get('final_state', 'n/a'))} · "
