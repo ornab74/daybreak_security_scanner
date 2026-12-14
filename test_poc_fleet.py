@@ -1,11 +1,12 @@
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 
-from poc_fleet import FleetConfig, FleetRunner, FleetStore, fingerprint
+from poc_fleet import CodexCLIProvider, FleetConfig, FleetRunner, FleetStore, fingerprint
 
 
 def candidate(name="alpha", mechanism="nested VMX recovery path"):
@@ -64,6 +65,8 @@ class POCFleetTests(unittest.TestCase):
             self.config(workers=41).validate()
         with self.assertRaisesRegex(ValueError, "at most"):
             self.config(budget_usd=20.01).validate()
+        with self.assertRaisesRegex(ValueError, "Daybreak Blue"):
+            self.config(cyber_access_program="standard").validate()
 
     def test_leases_are_atomic_and_expired_lease_is_recoverable(self):
         campaign = self.store.create_campaign(self.config(workers=2), jobs=2)
@@ -132,6 +135,25 @@ class POCFleetTests(unittest.TestCase):
         left, right = candidate(), candidate()
         right["title"] = "Completely different prose"
         self.assertEqual(fingerprint(left), fingerprint(right))
+
+    def test_codex_cli_provider_uses_jsonl_without_shell_or_api_key(self):
+        executable = Path(self.temp.name) / "codex-fake"
+        document = json.dumps(candidate("cli"))
+        executable.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json,sys\n"
+            "prompt=sys.stdin.read()\n"
+            f"print(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':{document!r}}}}}))\n"
+            "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':12,'output_tokens':34}}))\n"
+        )
+        os.chmod(executable, 0o700)
+        provider = CodexCLIProvider(executable=str(executable), cwd=Path(self.temp.name))
+        deltas = []
+        result, input_tokens, output_tokens = provider.generate(
+            model="gpt-5.6-luna", prompt="bounded", max_output_tokens=128, emit=deltas.append)
+        self.assertEqual(result["novelty_key"], "cli")
+        self.assertEqual((input_tokens, output_tokens), (12, 34))
+        self.assertEqual(len(deltas), 1)
 
 
 if __name__ == "__main__":
