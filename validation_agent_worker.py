@@ -51,9 +51,11 @@ def run_worker(*, case_id: str, owner: str, db_path: Path, model: str,
         "You are one local validation-lane monitor for authorized defensive Google kvmCTF "
         "research. Do not run AWS, contact targets, modify files, or claim a vulnerability from "
         "theory. Analyze this one approved candidate and return a concise JSON object with keys "
-        "candidate_id, security_property, required_trigger, matched_controls, local_harness_plan, "
+        "candidate_id, security_property, required_trigger, matched_controls, aws_harness_plan, "
         "decisive_valid_signal, decisive_invalid_signal, prerequisites, stop_conditions, and "
-        "next_action. The trusted controller will independently review and execute any harness.\n\n"
+        "next_action. The trusted controller will independently review and execute any harness. "
+        "All checkout, build, feature probes, and execution must happen only on a disposable "
+        "operator-owned AWS node; do not prescribe local downloads or local compilation.\n\n"
         + json.dumps({
             "case_id": case_id,
             "candidate_id": case["representative_id"],

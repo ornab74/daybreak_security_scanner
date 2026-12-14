@@ -3470,7 +3470,22 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self.aws_validation_canvas.bind(
                 "<Leave>", lambda _event: self.aws_validation_canvas.unbind_all("<MouseWheel>")
             )
-            self._label(frame, "AWS RUN LOGS", self.MUTED, 10, True).pack(anchor="w", pady=(8, 3))
+            self._label(frame, "AWS NODE LOGS · LIVE ONLY", self.MUTED, 10, True).pack(anchor="w", pady=(8, 3))
+            aws_logs = tk.Frame(frame, bg=frame["bg"])
+            aws_logs.pack(fill="x")
+            self.aws_validation_node_logs = {}
+            for node in ("A", "B"):
+                card = tk.Frame(aws_logs, bg="#0d1623", highlightthickness=1,
+                                highlightbackground=self.EDGE, padx=5, pady=4)
+                card.pack(side="left", fill="both", expand=True, padx=(0, 5) if node == "A" else (5, 0))
+                self._label(card, f"AWS NODE {node} · IDLE", self.MUTED, 9, True).pack(anchor="w")
+                box = tk.Text(
+                    card, height=7, bg=self.BG, fg=self.FG, wrap="none", state="disabled",
+                    bd=0, padx=6, pady=4, font=(self.family, -10),
+                )
+                box.pack(fill="both", expand=True, pady=(3, 0))
+                self.aws_validation_node_logs[node] = (card, box)
+            self._label(frame, "QUEUE / CONTROLLER EVENTS", self.MUTED, 10, True).pack(anchor="w", pady=(8, 3))
             self.aws_validation_log = tk.Text(
                 frame, height=7, bg=self.BG, fg=self.FG, wrap="none", state="disabled",
                 bd=0, padx=7, pady=5, font=(self.family, -10),
@@ -3599,24 +3614,32 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"runtime {max([float(item.get('runtime_seconds', 0)) for item in active_states] or [float(live_state.get('runtime_seconds', 0))]):.0f}s · "
                     f"batch compute ≤ ${sum(float(item.get('compute_upper_estimate_usd', 0)) for item in (active_states or [live_state])):.4f}"
                 ))
-                log_states = active_states or live_states[:2]
-                log_text = "\n\n".join(
-                    f"[{item.get('workload', 'unknown')}] {item.get('state', 'unknown')} · "
-                    f"{float(item.get('runtime_seconds', 0)):.0f}s · "
-                    f"≤ ${float(item.get('compute_upper_estimate_usd', 0)):.4f}\n"
-                    f"{str(item.get('console_tail') or 'Waiting for console output…')[-6000:]}"
-                    for item in log_states
-                )
+                for index, node in enumerate(("A", "B")):
+                    _card, box = self.aws_validation_node_logs[node]
+                    item = active_states[index] if index < len(active_states) else None
+                    node_text = (
+                        f"[{item.get('workload', 'unknown')}] {item.get('state', 'unknown')} · "
+                        f"{float(item.get('runtime_seconds', 0)):.0f}s · "
+                        f"≤ ${float(item.get('compute_upper_estimate_usd', 0)):.4f}\n"
+                        f"{str(item.get('console_tail') or 'Waiting for console output…')[-6000:]}"
+                        if item else "No active AWS node. Historical receipts are shown only in the queue audit."
+                    )
+                    title = f"AWS NODE {node} · {str(item.get('state', 'IDLE')).upper() if item else 'IDLE'}"
+                    for child in _card.winfo_children()[:1]:
+                        child.configure(text=title, fg=self.ACCENTS[0] if item else self.MUTED)
+                    box.configure(state="normal")
+                    box.delete("1.0", "end")
+                    box.insert("1.0", node_text)
+                    box.see("end")
+                    box.configure(state="disabled")
                 queue_text = "\n".join(
                     f"[QUEUE {event.get('phase', 'unknown')}] {event.get('kind', 'event')} · "
                     f"{event.get('case_id', '')} · {str(event.get('detail') or '')[:500]}"
                     for event in queue_state["events"][:12]
                 )
-                if queue_text:
-                    log_text = (queue_text + "\n\n" + log_text).strip()
                 self.aws_validation_log.configure(state="normal")
                 self.aws_validation_log.delete("1.0", "end")
-                self.aws_validation_log.insert("1.0", log_text)
+                self.aws_validation_log.insert("1.0", queue_text or "No queue events yet.")
                 self.aws_validation_log.see("end")
                 self.aws_validation_log.configure(state="disabled")
                 digest = hashlib.sha256(json.dumps([
