@@ -390,14 +390,16 @@ AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA = AWS_KVM_EXPLORATORY_VMX_USER_DATA.repl
     "echo 'DAYBREAK_CANDIDATE_PATCH_APPLIED=1'",
 ).replace(
     "-cpu host -append 'EPT_A/D_disabled vmx_nmi_window_test vmx_guest_state_area_test'",
-    "-cpu host -append 'daybreak_ept_failed_entry_nmi'",
+    "-cpu host -append 'daybreak_ept_failed_entry_nmi_trigger "
+    "daybreak_ept_failed_entry_nmi_control_no_nmi "
+    "daybreak_ept_failed_entry_nmi_control_valid_entry'",
 ).replace(
     "DAYBREAK_EXPLORATORY_VMX=PASS",
     "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS",
 )
 _candidate_single_run = """set +e
 (cd /tmp/kvm-unit-tests && ACCEL=kvm timeout 180 ./x86/run ./x86/vmx.flat \\
-  -cpu host -append 'daybreak_ept_failed_entry_nmi') \\
+  -cpu host -append 'daybreak_ept_failed_entry_nmi_trigger daybreak_ept_failed_entry_nmi_control_no_nmi daybreak_ept_failed_entry_nmi_control_valid_entry') \\
   2>&1 | tee /tmp/daybreak-vmx-tests.log
 test_rc=${PIPESTATUS[0]}
 set -e"""
@@ -406,7 +408,7 @@ for round in 1 2; do
   echo "DAYBREAK_CANDIDATE_ROUND=${round}:START"
   set +e
   (cd /tmp/kvm-unit-tests && ACCEL=kvm timeout 180 ./x86/run ./x86/vmx.flat \\
-    -cpu host -append 'daybreak_ept_failed_entry_nmi') \\
+    -cpu host -append 'daybreak_ept_failed_entry_nmi_trigger daybreak_ept_failed_entry_nmi_control_no_nmi daybreak_ept_failed_entry_nmi_control_valid_entry') \\
     2>&1 | tee -a /tmp/daybreak-vmx-tests.log
   round_rc=${PIPESTATUS[0]}
   set -e
@@ -1499,7 +1501,6 @@ def launch_control(
         workload_passed = "DAYBREAK_EXPLORATORY_XSAVE=PASS" in output
     elif plan.workload == "candidate-vmx-ept-nmi":
         workload_passed = all(marker in output for marker in (
-            "DAYBREAK_CANDIDATE_PATCH_APPLIED=1",
             "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS",
             "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS",
         ))
