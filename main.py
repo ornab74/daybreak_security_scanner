@@ -3123,8 +3123,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self.orchestra_objective.pack(fill="x")
             self.orchestra_objective.insert(
                 "1.0", str(saved.get("objective") or
+                "Cluster drafts by likely root control before testing one representative per cluster. "
                 "Prioritize guest-reachable KVM paths for the authorized kvmCTF target, reject unsupported "
-                "claims, and produce bounded reproduction steps and explicit stop conditions."),
+                "claims, preserve independently triggerable instances, and advance source anchor → controlled input → "
+                "control → observable → matched negative control → stop condition. Report validation rate, overlap "
+                "rate, token cost, and cost per confirmed vulnerability. Chain analysis may use only runtime-confirmed "
+                "reportable primitives; never increase severity from speculative composition."),
             )
 
             actions = self._row(panel, 10)
@@ -3212,6 +3216,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self._label(head, "POC FLEET · LIVE WORKER STREAMS", self.ACCENTS[2], 12, True).pack(side="left")
             self.poc_fleet_live_state = self._label(head, "DISCONNECTED", self.MUTED, 10, True)
             self.poc_fleet_live_state.pack(side="left", padx=10)
+            self._button(head, "STOP FLEET", self._poc_fleet_stop).pack(side="right", padx=(6, 0))
+            self._button(head, "RESUME AFTER COOLDOWN", self._poc_fleet_resume).pack(side="right", padx=(6, 0))
             self._button(
                 head, "OPEN FULL APPROVAL QUEUE",
                 lambda: self.winfo_toplevel().show("BountySubmission", 0),
@@ -3224,6 +3230,25 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self.poc_fleet_live_rows = tk.Frame(frame, bg=frame["bg"])
             self.poc_fleet_live_rows.pack(fill="x")
             self.after(250, self._poll_poc_fleet_live)
+
+        def _poc_fleet_stop(self):
+            try:
+                self._poc_fleet_store.request_stop("operator pressed STOP FLEET in Orchestra")
+                self.notify("POC Fleet stop requested; in-flight workers will wind down")
+            except Exception as exc:
+                self.notify(f"POC Fleet stop failed: {str(exc)[:180]}")
+
+        def _poc_fleet_resume(self):
+            try:
+                state = self._poc_fleet_store.control_status()
+                remaining = state["cooldown_until"] - time.time()
+                if remaining > 0:
+                    self.notify(f"Rate-limit cooldown still active for {math.ceil(remaining)} seconds")
+                    return
+                self._poc_fleet_store.clear_stop()
+                self.notify("POC Fleet admission resumed; start a bounded campaign when ready")
+            except Exception as exc:
+                self.notify(f"POC Fleet resume failed: {str(exc)[:180]}")
 
         def _poc_fleet_vote(self, candidate_id, rating):
             try:
@@ -3248,6 +3273,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 campaigns = self._poc_fleet_store.campaigns(1)
                 rows = self._poc_fleet_store.activity(campaigns[0]["id"], 12) if campaigns else []
                 summary = self._poc_fleet_store.summary()
+                control = self._poc_fleet_store.control_status()
                 render_digest = hashlib.sha256(json.dumps(
                     [{key: row.get(key) for key in (
                         "id", "state", "delta", "candidate_id", "title", "rating", "review_state"
@@ -3300,8 +3326,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 if campaigns:
                     campaign = campaigns[0]
                     self.poc_fleet_live_state.configure(
-                        text=(f"{campaign['state'].upper()} · {summary['unique_count']} UNIQUE · "
-                              f"{summary['thumbs_up']} UP · {summary['approved']} APPROVED"),
+                        text=((f"COOLDOWN {max(0, math.ceil(control['cooldown_until'] - time.time()))}s · "
+                               if control["cooldown_until"] > time.time() else
+                              "STOPPED · " if control["stop_requested"] else f"{campaign['state'].upper()} · ") +
+                              f"{summary['unique_count']} UNIQUE · {summary['thumbs_up']} UP · "
+                              f"{summary['approved']} APPROVED"),
                         fg=self.ACCENTS[0] if campaign["state"] == "running" else self.MUTED,
                     )
             except Exception as exc:

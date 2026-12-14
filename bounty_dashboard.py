@@ -6,6 +6,7 @@ import hashlib
 import os
 import queue
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -332,6 +333,12 @@ class BountyDashboard(tk.Frame):
             return
         try:
             config = self._fleet_config()
+            control = self.fleet_store.control_status()
+            remaining = control["cooldown_until"] - time.time()
+            if remaining > 0:
+                raise ValueError(f"Provider cooldown is active for {int(remaining) + 1} more seconds.")
+            if control["stop_requested"]:
+                self.fleet_store.clear_stop()
             transport = self.fleet_transport.get()
             api_key = ""
             if transport == "OpenAI API":

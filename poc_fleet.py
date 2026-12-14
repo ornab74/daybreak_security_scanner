@@ -39,6 +39,10 @@ REQUIRED_FIELDS = (
 )
 
 
+class ProviderRateLimited(RuntimeError):
+    """Provider asked the fleet to stop admitting work."""
+
+
 def _now() -> float:
     return time.time()
 
@@ -128,6 +132,7 @@ class FleetConfig:
     similarity_threshold: float = 0.88
     cyber_access_program: str = "daybreak_blue"
     input_reserve_tokens: int = 16_000
+    request_interval_seconds: float = 5.0
 
     def validate(self) -> "FleetConfig":
         models = tuple(dict.fromkeys(item.strip() for item in self.models if item.strip()))
@@ -149,12 +154,15 @@ class FleetConfig:
             raise ValueError("The Luna POC fleet requires explicit Daybreak Blue selection.")
         if not 512 <= self.input_reserve_tokens <= 100_000:
             raise ValueError("Input reservation must be between 512 and 100,000 tokens per request.")
+        if not 0.01 <= self.request_interval_seconds <= 60:
+            raise ValueError("Request interval must be between 0.01 and 60 seconds.")
         return FleetConfig(
             models, self.workers, self.duration_seconds, self.budget_usd,
             self.max_output_tokens, self.input_usd_per_million,
             self.output_usd_per_million, self.similarity_threshold,
             self.cyber_access_program,
             self.input_reserve_tokens,
+            self.request_interval_seconds,
         )
 
 
@@ -191,6 +199,8 @@ CREATE TABLE IF NOT EXISTS duplicates (
  job_id TEXT NOT NULL, matched_candidate_id TEXT NOT NULL DEFAULT '',
  fingerprint TEXT NOT NULL, similarity REAL NOT NULL, document_json TEXT NOT NULL,
  created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS fleet_control (
+ key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(campaign_id,state,lease_until);
 CREATE INDEX IF NOT EXISTS idx_candidates_review ON candidates(review_state,created_at);
 """
@@ -235,12 +245,63 @@ class FleetStore:
         if changed != 1:
             raise ValueError("Campaign is unavailable or already started.")
 
+    def control_status(self) -> dict[str, Any]:
+        with self.connect() as db:
+            rows = {row["key"]: row["value"] for row in db.execute("SELECT key,value FROM fleet_control")}
+        return {
+            "stop_requested": rows.get("stop_requested", "0") == "1",
+            "stop_reason": rows.get("stop_reason", ""),
+            "cooldown_until": float(rows.get("cooldown_until", "0") or 0),
+            "rate_limit_strikes": int(rows.get("rate_limit_strikes", "0") or 0),
+        }
+
+    def request_stop(self, reason: str) -> None:
+        now = _now()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for key, value in (("stop_requested", "1"), ("stop_reason", reason[:300])):
+                db.execute(
+                    "INSERT INTO fleet_control(key,value,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (key, value, now),
+                )
+            db.commit()
+
+    def clear_stop(self) -> None:
+        now = _now()
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO fleet_control(key,value,updated_at) VALUES('stop_requested','0',?) "
+                "ON CONFLICT(key) DO UPDATE SET value='0',updated_at=excluded.updated_at", (now,)
+            )
+
+    def record_rate_limit(self, reason: str) -> dict[str, Any]:
+        state = self.control_status()
+        strikes = min(8, state["rate_limit_strikes"] + 1)
+        cooldown = min(3600, 300 * (2 ** (strikes - 1)))
+        until, now = _now() + cooldown, _now()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for key, value in (
+                ("stop_requested", "1"), ("stop_reason", reason[:300]),
+                ("rate_limit_strikes", str(strikes)), ("cooldown_until", str(until)),
+            ):
+                db.execute(
+                    "INSERT INTO fleet_control(key,value,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (key, value, now),
+                )
+            db.commit()
+        return {"strikes": strikes, "cooldown_seconds": cooldown, "cooldown_until": until}
+
     def claim_job(self, campaign_id: str, owner: str, lease_seconds: int = 30) -> dict | None:
         now = _now()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             campaign = db.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
-            if not campaign or campaign["state"] != "running" or now >= campaign["deadline"]:
+            control = self.control_status()
+            if (not campaign or campaign["state"] != "running" or now >= campaign["deadline"] or
+                    control["stop_requested"] or now < control["cooldown_until"]):
                 db.rollback()
                 return None
             row = db.execute(
@@ -568,6 +629,9 @@ class CodexCLIProvider:
         if timed_out.is_set():
             raise TimeoutError(f"Codex CLI worker exceeded {self.timeout_seconds} seconds.")
         if code != 0:
+            lowered = stderr.casefold()
+            if any(term in lowered for term in ("429", "rate limit", "usage limit", "too many requests")):
+                raise ProviderRateLimited(stderr.strip()[:1000] or "Codex usage limit reached")
             raise RuntimeError(f"Codex CLI generation failed (exit {code}): {stderr.strip()[:1000]}")
         raw = text.strip()
         if raw.startswith("```"):
@@ -592,6 +656,8 @@ class FleetRunner:
         self.parallelism = parallelism
         self._stop = threading.Event()
         self._cost_lock = threading.Lock()
+        self._pace_lock = threading.Lock()
+        self._next_request_at = 0.0
         self._reserved_usd = 0.0
 
     @staticmethod
@@ -619,6 +685,11 @@ class FleetRunner:
         def worker(index: int) -> None:
             owner = f"worker-{index}-{uuid.uuid4().hex[:8]}"
             while not self._stop.is_set() and time.monotonic() < deadline:
+                with self._pace_lock:
+                    delay = max(0.0, self._next_request_at - time.monotonic())
+                    self._next_request_at = max(self._next_request_at, time.monotonic()) + config.request_interval_seconds
+                if delay and self._stop.wait(delay):
+                    return
                 job = self.store.claim_job(campaign_id, owner)
                 if job is None:
                     return
@@ -647,6 +718,12 @@ class FleetRunner:
                         campaign_id, job["id"], document, config.similarity_threshold)
                     self.emit(job["id"], "accepted" if accepted else "duplicate",
                               json.dumps({"ref": ref, "score": round(score, 4)}))
+                except ProviderRateLimited as exc:
+                    self.store.fail_job(job["id"], str(exc))
+                    self.store.record_rate_limit("provider 429/usage limit; waiting for reset")
+                    self._stop.set()
+                    self.emit(job["id"], "rate_limit", str(exc)[:1000])
+                    return
                 except Exception as exc:
                     self.store.fail_job(job["id"], str(exc))
                     self.emit(job["id"], "error", str(exc)[:1000])
