@@ -100,8 +100,9 @@ and runtime proof are not interchangeable.
 
 Orchestra runs a bounded Scout/Challenger exchange. Exact model IDs and thinking
 levels must remain visible. Stream deltas into separate panes. Preserve failures
-and disagreements. Feedback may adjust a prompt-level exploration profile, but
-must never be represented as quantum intelligence or proof quality.
+and disagreements. Feedback appears in a descriptive NumPy entropy panel and
+must not adjust prompt-level exploration, task ordering, temperature, or approval.
+Circuit metrics must never be represented as quantum intelligence or proof quality.
 
 The continuation anchor decides whether to stop, continue, or send an unverified
 surface to Atlas. It must prefer falsification and bounded next experiments over

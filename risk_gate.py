@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Real
 from typing import Iterable
 
 from entropy_surface import DOMAINS, analyze_surface
@@ -45,7 +46,13 @@ def _value(signal) -> tuple[str, float]:
 def tune_future_risk(requested: str, current: str, horizon_months: int,
                      signals: Iterable, future_confidence: float) -> GateDecision:
     """Calibrate a model rating with bounded, locality-diverse evidence charge."""
-    signals = list(signals)
+    if requested not in {"low", "medium", "high"} or current not in {"low", "medium", "high"}:
+        raise ValueError("Risk ratings must be low, medium, or high.")
+    if type(horizon_months) is not int or horizon_months not in MEDIUM_GATE:
+        raise ValueError("Risk horizon must be 1, 6, 12, or 36 months.")
+    if (isinstance(future_confidence, bool) or not isinstance(future_confidence, Real)
+            or not 0 <= future_confidence <= 1 or not math.isfinite(future_confidence)):
+        raise ValueError("Future confidence must be a finite number between zero and one.")
     surface = analyze_surface(signals, DOMAIN_WEIGHT)
     domain_charge = dict(zip(DOMAINS, surface.domain_charge.tolist()))
     active = [value for value in domain_charge.values() if value >= .18]

@@ -9,3 +9,13 @@ The design intentionally avoids a single all-powerful prompt.
 - **Local validators** sit between model stages, so model-to-model agreement is not sufficient on its own.
 
 This makes the pipeline closer to a sequence of independently constrained security principals than a chain of free-form agents.
+
+## Descriptive entropy boundary
+
+`daybreak_core/entropy_circuits.py` contains a bounded, deterministic NumPy
+statevector simulation. `review_telemetry.py` adapts recorded feedback for the
+existing Orchestra display; `communication_surface.py` summarizes supplied
+message-envelope metadata without routing messages. Neither produces approvals,
+security scores, execution instructions, or evidence. Synthetic circuit metrics
+are excluded from model tuning and from the dependency-risk calibration layer.
+The [entropy-surface guide](docs/entropy-surfaces.md) defines their units and limits.

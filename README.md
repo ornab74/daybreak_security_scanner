@@ -102,11 +102,14 @@ feedback chosen during a run is attached to the final stage receipt.
 Choose a 3, 5, 7 or 9 turn budget. Longer runs pause at odd-turn checkpoints
 for an explicit continuation decision. **Stop · Send to Atlas** creates an
 unverified scan-surface record with evidence hashes and a next check rather
-than promoting a model claim. A three-wire PennyLane RGB controller maps recent
-feedback into a visible prompt-level exploration profile. It never represents
-quantum intelligence and never sends an unsupported API `temperature` to a
-reasoning model. Metadata-only stream events are logged privately under the
-Daybreak data directory.
+than promoting a model claim. A bounded NumPy statevector simulator maps recent
+feedback into a descriptive entropy panel. Shannon measurement entropy,
+reduced-state entanglement, and pairwise measurement information have separate
+labels and units. These values do not tune model instructions, temperature,
+review order, or approvals. Empty feedback remains unknown. See
+[NumPy entropy surfaces](docs/entropy-surfaces.md) for the API, communications
+summary, limits, and mathematical interpretation. Metadata-only stream events
+are logged privately under the Daybreak data directory.
 
 The gradient surface measures structural use of evidence, uncertainty, next
 checks, and challenge language; it is explicitly not a truth or severity

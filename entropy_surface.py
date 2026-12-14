@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from numbers import Real
 from typing import Iterable
 
 import numpy as np
 
 DOMAINS = ("capability", "exposure", "resilience", "trajectory")
 DOMAIN_INDEX = {name: index for index, name in enumerate(DOMAINS)}
+MAX_SURFACE_SIGNALS = 256
+MAX_EVIDENCE_CHARS = 8_192
+POLARITIES = frozenset({"support", "oppose", "mitigate", "contradict"})
 # Directed propagation: rows are sources and columns are destinations. Diagonal
 # values are zero so a locality cannot amplify itself.
 COUPLING = np.array([
@@ -18,6 +24,7 @@ COUPLING = np.array([
     [0.06, 0.08, 0.00, 0.14],
     [0.05, 0.06, 0.16, 0.00],
 ], dtype=np.float64)
+COUPLING.setflags(write=False)
 
 
 @dataclass(frozen=True)
@@ -45,22 +52,53 @@ def _semantic_vector(text: str, dimensions: int = 64) -> np.ndarray:
     return vector / norm if norm else vector
 
 
+def _finite_scalar(value: object, name: str, *, positive: bool = False) -> float:
+    """Reject malformed inputs before a NaN can propagate into a risk surface."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a real number.")
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite and between zero and one.") from exc
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        raise ValueError(f"{name} must be finite and between zero and one.")
+    if positive and number == 0.0:
+        raise ValueError(f"{name} must be greater than zero.")
+    return number
+
+
 def analyze_surface(signals: Iterable, domain_weights: dict[str, float]) -> SurfaceState:
     """Aggregate evidence through three bounded NumPy mechanics.
 
     1. Evidence charge lattice couples only different localities.
     2. Locality repulsion discounts semantically redundant evidence.
     3. Contradiction capacitors retain opposing charge as uncertainty.
+
+    This evidence calibration is independent of the descriptive circuit module.
+    Invalid numerical inputs fail closed; at most 256 records and 8,192 evidence
+    characters per record are accepted. Unknown domains retain their legacy
+    ignored behavior and cannot contribute charge.
     """
+    if not isinstance(domain_weights, Mapping) or not all(d in domain_weights for d in DOMAINS):
+        raise ValueError("A positive weight is required for each evidence domain.")
+    weights = np.array([
+        _finite_scalar(domain_weights[d], f"Weight for {d}", positive=True) for d in DOMAINS
+    ], dtype=np.float64)
     records = []
-    for signal in signals:
+    for index, signal in enumerate(signals):
+        if index >= MAX_SURFACE_SIGNALS:
+            raise ValueError(f"An evidence surface accepts at most {MAX_SURFACE_SIGNALS} signals.")
         domain = str(_field(signal, "domain", ""))
         if domain not in DOMAIN_INDEX:
             continue
-        strength = np.clip(float(_field(signal, "strength", 0.0)), 0.0, 1.0)
-        confidence = np.clip(float(_field(signal, "confidence", 0.0)), 0.0, 1.0)
+        strength = _finite_scalar(_field(signal, "strength", 0.0), "Signal strength")
+        confidence = _finite_scalar(_field(signal, "confidence", 0.0), "Signal confidence")
         polarity = str(_field(signal, "polarity", "support"))
-        evidence = str(_field(signal, "evidence", ""))
+        if polarity not in POLARITIES:
+            raise ValueError("Signal polarity is unsupported.")
+        evidence = _field(signal, "evidence", "")
+        if not isinstance(evidence, str) or len(evidence) > MAX_EVIDENCE_CHARS:
+            raise ValueError(f"Signal evidence must be text of at most {MAX_EVIDENCE_CHARS} characters.")
         records.append((DOMAIN_INDEX[domain], strength * confidence, polarity, _semantic_vector(evidence)))
 
     charges = np.zeros(len(DOMAINS), dtype=np.float64)
@@ -88,11 +126,12 @@ def analyze_surface(signals: Iterable, domain_weights: dict[str, float]) -> Surf
         stored = min(supporting, opposing)
         contradiction += stored
         net = max(0.0, supporting - opposing)
-        charges[domain_index] = min(1.0, net) * domain_weights[DOMAINS[domain_index]]
+        charges[domain_index] = min(1.0, net) * weights[domain_index]
 
-    normalized = charges / np.array([domain_weights[d] for d in DOMAINS], dtype=np.float64)
+    normalized = charges / weights
     propagation = normalized @ COUPLING
     # Coupling contributes only where the destination already has evidence, making
     # it a corroboration mechanic rather than charge creation.
     lattice = float(np.sum(propagation * np.minimum(normalized, 1.0)) / len(DOMAINS))
+    charges.setflags(write=False)
     return SurfaceState(charges, lattice, repulsion_loss, contradiction)
