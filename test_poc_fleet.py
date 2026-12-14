@@ -55,6 +55,7 @@ class POCFleetTests(unittest.TestCase):
             models=("gpt-5.6-luna",), workers=4, duration_seconds=5,
             budget_usd=1.0, max_output_tokens=128,
             input_usd_per_million=1.0, output_usd_per_million=1.0,
+            request_interval_seconds=.01,
         )
         base.update(values)
         return FleetConfig(**base)
@@ -126,6 +127,18 @@ class POCFleetTests(unittest.TestCase):
         self.assertEqual(rows[0]["delta"], "live tail")
         self.assertEqual(rows[0]["state"], "leased")
         self.assertEqual(self.store.summary()["total"], 0)
+
+    def test_stop_and_rate_limit_cooldown_block_new_leases(self):
+        config = self.config(workers=1)
+        campaign = self.store.create_campaign(config, jobs=2)
+        self.store.start(campaign)
+        self.store.request_stop("operator")
+        self.assertIsNone(self.store.claim_job(campaign, "blocked"))
+        self.store.clear_stop()
+        self.assertIsNotNone(self.store.claim_job(campaign, "allowed"))
+        cooldown = self.store.record_rate_limit("429")
+        self.assertEqual(cooldown["cooldown_seconds"], 300)
+        self.assertIsNone(self.store.claim_job(campaign, "cooldown"))
 
     def test_budget_reservation_stops_before_overspend(self):
         config = self.config(
