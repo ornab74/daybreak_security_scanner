@@ -18,7 +18,7 @@ import secrets
 import sys
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -38,6 +38,8 @@ DEFAULT_MAX_HOURLY_USD = 0.30
 DEFAULT_MAX_RUNTIME_MINUTES = 15
 TAG_MANAGED_BY = "Daybreak"
 TAG_PURPOSE = "Authorized-KVM-Research"
+KVMCTF_ARCHIVE_URL = "https://storage.googleapis.com/kvmctf/latest.tar.gz"
+KVMCTF_ARCHIVE_BYTES = 3_475_727_211
 NO_SECURITY_GROUP_BLOCKER = (
     "No security group with zero ingress and bounded outbound access was found."
 )
@@ -160,6 +162,56 @@ dmesg --level=err,warn 2>/dev/null | tail -n 80 || true
 result=PASS
 '''
 
+AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA = rf'''#!/bin/bash
+set -Eeuo pipefail
+exec > >(tee -a /var/log/daybreak-kvmctf-archive.log /dev/console) 2>&1
+
+result=FAIL
+archive=/var/tmp/kvmctf-latest.tar.gz
+finish() {{
+  rc=$?
+  echo "DAYBREAK_SCRIPT_RC=${{rc}}"
+  echo "DAYBREAK_RESULT=${{result}}"
+  echo "DAYBREAK_COMPLETE=1"
+  sync
+  # EC2 serial console collection is asynchronous. Give the final bounded
+  # receipt time to flush before instance-initiated termination.
+  sleep 20
+  shutdown -h now || poweroff -f || true
+}}
+trap finish EXIT
+
+shutdown -h +12
+echo 'DAYBREAK_STAGE=archive-preflight'
+echo 'DAYBREAK_ARCHIVE_HOST=storage.googleapis.com'
+echo 'DAYBREAK_ARCHIVE_EXPECTED_BYTES={KVMCTF_ARCHIVE_BYTES}'
+available=$(df --output=avail -B1 /var/tmp | tail -n 1 | tr -d ' ')
+echo "DAYBREAK_DISK_AVAILABLE_BYTES=${{available}}"
+test "${{available}}" -ge 8000000000
+
+export DEBIAN_FRONTEND=noninteractive
+timeout 300 apt-get -o Acquire::Retries=2 update -qq
+timeout 300 apt-get -o Acquire::Retries=2 install -y -qq ca-certificates curl gzip
+timeout 720 curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+  --retry 3 --retry-all-errors --connect-timeout 20 \
+  --max-time 700 --max-filesize 3600000000 \
+  --output "${{archive}}" '{KVMCTF_ARCHIVE_URL}'
+actual=$(stat -c %s "${{archive}}")
+echo "DAYBREAK_ARCHIVE_ACTUAL_BYTES=${{actual}}"
+test "${{actual}}" -eq {KVMCTF_ARCHIVE_BYTES}
+sha256sum "${{archive}}" | sed 's/^/DAYBREAK_ARCHIVE_SHA256=/'
+timeout 600 gzip -t "${{archive}}"
+echo 'DAYBREAK_ARCHIVE_GZIP=PASS'
+rm -f "${{archive}}"
+echo 'DAYBREAK_ARCHIVE_REMOVED=1'
+result=PASS
+'''
+
+WORKLOAD_USER_DATA = {
+    "control": AWS_KVM_USER_DATA,
+    "archive-preflight": AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
+}
+
 
 class WorkflowBlocked(RuntimeError):
     """A safety or readiness gate prevented launch."""
@@ -222,6 +274,7 @@ class AWSKVMPlan:
     client_token: str
     name: str
     nested_virtualization: bool = True
+    workload: str = "control"
 
     def validate(self) -> "AWSKVMPlan":
         if self.region != REGION:
@@ -244,7 +297,9 @@ class AWSKVMPlan:
             raise WorkflowBlocked("The instance name is invalid.")
         if not (0 < self.hourly_usd <= 100 and 1 <= self.vcpus <= 512):
             raise WorkflowBlocked("The selected price or vCPU count is invalid.")
-        if len(AWS_KVM_USER_DATA.encode("utf-8")) > MAX_USER_DATA_BYTES:
+        if self.workload not in WORKLOAD_USER_DATA:
+            raise WorkflowBlocked("The selected AWS KVM workload is not approved.")
+        if len(WORKLOAD_USER_DATA[self.workload].encode("utf-8")) > MAX_USER_DATA_BYTES:
             raise WorkflowBlocked("AWS KVM user data exceeds 16 KiB.")
         return self
 
@@ -256,7 +311,9 @@ class AWSKVMPlan:
             "MinCount": "1",
             "MaxCount": "1",
             "ClientToken": self.client_token,
-            "UserData": base64.b64encode(AWS_KVM_USER_DATA.encode("utf-8")).decode("ascii"),
+            "UserData": base64.b64encode(
+                WORKLOAD_USER_DATA[self.workload].encode("utf-8")
+            ).decode("ascii"),
             "InstanceInitiatedShutdownBehavior": "terminate",
             "DisableApiTermination": "false",
             "MetadataOptions.HttpEndpoint": "enabled",
@@ -304,12 +361,15 @@ class AWSKVMPlan:
             "hourly_usd": self.hourly_usd,
             "vcpus": self.vcpus,
             "nested_virtualization": "enabled",
+            "workload": self.workload,
             "volume": {"type": "gp3", "gib": 24, "encrypted": True},
             "inbound_rules": 0,
             "public_ip_for_outbound_only": True,
             "shutdown_behavior": "terminate",
             "imds_v2_required": True,
-            "user_data_sha256": hashlib.sha256(AWS_KVM_USER_DATA.encode()).hexdigest(),
+            "user_data_sha256": hashlib.sha256(
+                WORKLOAD_USER_DATA[self.workload].encode()
+            ).hexdigest(),
             "request_sha256": _request_hash(params),
             "client_token_sha256": hashlib.sha256(self.client_token.encode()).hexdigest(),
         }
@@ -1092,7 +1152,10 @@ def launch_control(
     cleanup: dict[str, Any] = {"requested": False, "error": ""}
     started = time.monotonic()
     deadline = started + max_runtime_minutes * 60
-    progress("AWS exact DryRun passed; launching one tagged nested-KVM control node.")
+    shutdown_seen_at: float | None = None
+    progress(
+        f"AWS exact DryRun passed; launching one tagged nested-KVM {plan.workload} node."
+    )
     try:
         try:
             root = client.ec2_query("RunInstances", plan.query_params())
@@ -1104,7 +1167,9 @@ def launch_control(
                 instance_id = _validate_id("instance", matches[0]["instance_id"])
             else:
                 raise
-        progress("AWS instance accepted; waiting for bounded console-only KVM control.")
+        progress(
+            f"AWS instance accepted; waiting for bounded console-only {plan.workload} receipt."
+        )
         last_state = ""
         while time.monotonic() < deadline:
             state = _instance_state(client, instance_id)
@@ -1129,10 +1194,19 @@ def launch_control(
                 if "DAYBREAK_COMPLETE=1" in output:
                     break
             if state in {"shutting-down", "terminated"}:
+                if shutdown_seen_at is None:
+                    shutdown_seen_at = time.monotonic()
                 candidate = _console_output(client, instance_id)
                 if candidate:
                     output = candidate
-                break
+                if "DAYBREAK_COMPLETE=1" in output:
+                    break
+                # EC2 console output commonly lags shutdown. Preserve the
+                # evidence boundary by waiting briefly for the final cloud-init
+                # lines instead of converting a successful workload into an
+                # unprovable result.
+                if time.monotonic() - shutdown_seen_at >= 120:
+                    break
             time.sleep(10)
         if "DAYBREAK_COMPLETE=1" not in output:
             launch_error = "The bounded console deadline elapsed before completion."
@@ -1153,8 +1227,17 @@ def launch_control(
     leftovers = _leftovers(client, instance_id) if instance_id else {
         "clean": False, "reason": "Instance identity was not established after launch attempt."
     }
-    passed = (
+    workload_passed = (
         "DAYBREAK_KVM_CONTROL=PASS" in output
+        if plan.workload == "control"
+        else all(marker in output for marker in (
+            f"DAYBREAK_ARCHIVE_ACTUAL_BYTES={KVMCTF_ARCHIVE_BYTES}",
+            "DAYBREAK_ARCHIVE_GZIP=PASS",
+            "DAYBREAK_ARCHIVE_REMOVED=1",
+        ))
+    )
+    passed = (
+        workload_passed
         and "DAYBREAK_RESULT=PASS" in output
         and cleanup.get("final_state") in {"terminated", "not-found"}
         and leftovers.get("clean") is True
@@ -1167,9 +1250,15 @@ def launch_control(
         "console_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
         "console_output": output,
         "markers": {
+            "workload": plan.workload,
             "vmx_present": "DAYBREAK_VMX=present" in output,
             "kvm_api": "DAYBREAK_KVM_API_VERSION=12" in output,
             "kvm_control_pass": "DAYBREAK_KVM_CONTROL=PASS" in output,
+            "archive_size_match": (
+                f"DAYBREAK_ARCHIVE_ACTUAL_BYTES={KVMCTF_ARCHIVE_BYTES}" in output
+            ),
+            "archive_gzip_pass": "DAYBREAK_ARCHIVE_GZIP=PASS" in output,
+            "archive_removed": "DAYBREAK_ARCHIVE_REMOVED=1" in output,
             "script_pass": "DAYBREAK_RESULT=PASS" in output,
             "complete": "DAYBREAK_COMPLETE=1" in output,
         },
@@ -1240,6 +1329,12 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("stage", choices=("discover", "dry-run", "launch"))
     parser.add_argument("--max-hourly-usd", type=float, default=DEFAULT_MAX_HOURLY_USD)
     parser.add_argument("--max-runtime-minutes", type=int, default=DEFAULT_MAX_RUNTIME_MINUTES)
+    parser.add_argument(
+        "--workload",
+        choices=tuple(WORKLOAD_USER_DATA),
+        default="control",
+        help="Bounded workload embedded in EC2 user data",
+    )
     parser.add_argument("--receipt-dir", type=Path, default=DEFAULT_RECEIPT_DIR)
     parser.add_argument(
         "--execute",
@@ -1251,6 +1346,10 @@ def run_cli(argv: list[str] | None = None) -> int:
     client = AWSClient()
     receipt, plan = discover(client, max_hourly_usd=args.max_hourly_usd)
     receipt["stage"] = args.stage
+    receipt["workload"] = args.workload
+    if plan is not None:
+        plan = replace(plan, workload=args.workload).validate()
+        receipt["selected_plan"] = plan.safe_summary()
     exit_code = 0
     temporary_group: dict[str, Any] | None = None
     if args.stage == "launch" and not args.execute:
@@ -1280,6 +1379,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                         preferred_security_group_id=temporary_group["group_id"],
                     )
                     receipt["stage"] = args.stage
+                    receipt["workload"] = args.workload
+                    if plan is not None:
+                        plan = replace(plan, workload=args.workload).validate()
+                        receipt["selected_plan"] = plan.safe_summary()
                     receipt["network_preparation"] = temporary_group
                     receipt["preparation_resolved_blockers"] = prior_blockers
 

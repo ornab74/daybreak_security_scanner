@@ -4,7 +4,10 @@ import unittest
 
 from aws_kvm_workflow import (
     AWSKVMPlan,
+    AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
     AWS_KVM_USER_DATA,
+    KVMCTF_ARCHIVE_BYTES,
+    KVMCTF_ARCHIVE_URL,
     MAX_USER_DATA_BYTES,
     _hourly_linux_price,
     _request_hash,
@@ -53,6 +56,40 @@ class AWSKVMWorkflowTests(unittest.TestCase):
         self.assertNotIn("AWS_ACCESS_KEY", AWS_KVM_USER_DATA)
         self.assertNotIn("AWS_SECRET", AWS_KVM_USER_DATA)
         self.assertNotIn("BEGIN PRIVATE KEY", AWS_KVM_USER_DATA)
+
+    def test_archive_preflight_is_aws_only_bounded_and_integrity_checked(self):
+        script = AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA
+        self.assertLess(len(script.encode("utf-8")), MAX_USER_DATA_BYTES)
+        self.assertIn(KVMCTF_ARCHIVE_URL, script)
+        self.assertIn(str(KVMCTF_ARCHIVE_BYTES), script)
+        self.assertIn("--max-filesize 3600000000", script)
+        self.assertIn("timeout 720 curl", script)
+        self.assertIn("--silent --show-error", script)
+        self.assertIn("timeout 600 gzip -t", script)
+        self.assertIn("sha256sum", script)
+        self.assertIn("rm -f", script)
+        self.assertIn("shutdown -h +12", script)
+        self.assertIn("sleep 20", script)
+        self.assertNotIn("AWS_ACCESS_KEY", script)
+        self.assertNotIn("AWS_SECRET", script)
+
+    def test_archive_workload_changes_only_user_data_and_receipt_metadata(self):
+        control = _plan()
+        archive = AWSKVMPlan(**{
+            **control.__dict__, "workload": "archive-preflight",
+        })
+        control_params = control.query_params()
+        archive_params = archive.query_params()
+        self.assertEqual(
+            base64.b64decode(archive_params["UserData"]).decode("utf-8"),
+            AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
+        )
+        self.assertEqual(archive.safe_summary()["workload"], "archive-preflight")
+        differing = {
+            key for key in control_params
+            if control_params[key] != archive_params[key]
+        }
+        self.assertEqual(differing, {"UserData"})
 
     def test_plan_is_exactly_one_zero_ingress_console_only_node(self):
         plan = _plan()
