@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import tkinter as tk
 
 from bounty_workspace import BountyStore, INTEGRATIONS
-from poc_fleet import FleetConfig, FleetRunner, FleetStore, OpenAIStreamProvider
+from poc_fleet import CodexCLIProvider, FleetConfig, FleetRunner, FleetStore, OpenAIStreamProvider
 
 
 DEFAULT_COLORS = {
@@ -276,6 +276,7 @@ class BountyDashboard(tk.Frame):
         self.fleet_budget = tk.StringVar(value="15")
         self.fleet_input_price = tk.StringVar(value="")
         self.fleet_output_price = tk.StringVar(value="")
+        self.fleet_transport = tk.StringVar(value="Codex CLI")
         for title, variable, width in (
             ("Exact model", self.fleet_model, 22), ("Workers", self.fleet_workers, 6),
             ("Seconds", self.fleet_seconds, 6), ("Budget $", self.fleet_budget, 7),
@@ -289,8 +290,15 @@ class BountyDashboard(tk.Frame):
                      bd=5).pack()
         self.fleet_run = self._button(controls, "Generate ideas", self._start_fleet, True)
         self.fleet_run.pack(side="left", padx=(4, 0), pady=(12, 0))
+        transport = tk.OptionMenu(controls, self.fleet_transport, "Codex CLI", "OpenAI API")
+        transport.configure(bg=self.colors["deep"], fg=self.colors["fg"], relief="flat", bd=0,
+                            activebackground=self.colors["edge"], activeforeground=self.colors["fg"])
+        transport["menu"].configure(bg=self.colors["panel"], fg=self.colors["fg"])
+        transport.pack(side="left", padx=7, pady=(12, 0))
         self.fleet_status = self._label(setup, "IDLE · no paid request prepared", 10, self.colors["cyan"], True)
         self.fleet_status.pack(anchor="w", pady=(8, 0))
+        self._label(setup, "AUTH · choose signed-in Codex CLI or API-project Daybreak Blue",
+                    10, self.colors["purple"], True).pack(anchor="w", pady=(3, 0))
 
         actions = tk.Frame(page, bg=page["bg"]); actions.pack(fill="x", pady=(0, 7))
         self._button(actions, "Refresh", self._refresh_fleet).pack(side="left")
@@ -324,9 +332,14 @@ class BountyDashboard(tk.Frame):
             return
         try:
             config = self._fleet_config()
-            api_key = os.getenv("OPENAI_API_KEY", "").strip() or load_api_key()
-            if not api_key:
-                raise ValueError("Save an OpenAI key in Settings first.")
+            transport = self.fleet_transport.get()
+            api_key = ""
+            if transport == "OpenAI API":
+                api_key = os.getenv("OPENAI_API_KEY", "").strip() or load_api_key()
+                if not api_key:
+                    raise ValueError("Save an OpenAI API key in Settings first.")
+            else:
+                CodexCLIProvider(cwd=Path(__file__).resolve().parent).close()
             campaign = self.fleet_store.create_campaign(config, jobs=400)
         except Exception as exc:
             messagebox.showerror("POC Fleet setup", str(exc), parent=self)
@@ -338,7 +351,12 @@ class BountyDashboard(tk.Frame):
         def worker():
             provider = None
             try:
-                provider = OpenAIStreamProvider(api_key)
+                if transport == "OpenAI API":
+                    provider = OpenAIStreamProvider(
+                        api_key, cyber_access_program=config.cyber_access_program
+                    )
+                else:
+                    provider = CodexCLIProvider(cwd=Path(__file__).resolve().parent)
                 result = FleetRunner(
                     self.fleet_store, provider,
                     emit=lambda job, kind, delta: self._fleet_queue.put((kind, job, delta)),

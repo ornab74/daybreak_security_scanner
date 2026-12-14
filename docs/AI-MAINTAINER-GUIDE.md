@@ -225,6 +225,19 @@ $20. Each request reserves its worst-case cost before it starts. A campaign can
 generate hundreds of queued jobs, but it stops admitting requests at its time
 or cost ceiling.
 
+For `gpt-5.6-luna`, every request explicitly selects
+`access_programs.cyber=daybreak_blue`. The streaming adapter discards the result
+unless the completed API response confirms the same program. Model visibility
+alone does not prove Daybreak access; the key must belong to an approved named
+project with Daybreak Blue enabled.
+
+The GUI also supports **Codex CLI** transport for individual Daybreak approval.
+That path shells directly to the authenticated `codex` executable without a
+shell, never reads its credentials, selects the exact model, requests JSONL,
+uses an ephemeral session, and sets the sandbox read-only. Launch the Studio
+from the signed-in VS Code terminal or set `DAYBREAK_CODEX_CLI` to the same
+executable. The two transports never silently fall back to one another.
+
 The APPROVE checkbox is per candidate. Saving it changes only local state. A
 validator may atomically claim one approved candidate once, then must still use
 the independent AWS discovery, exact DryRun, price/runtime, scope, receipt, and

@@ -12,8 +12,11 @@ import concurrent.futures
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -84,6 +87,7 @@ class FleetConfig:
     input_usd_per_million: float = 0.0
     output_usd_per_million: float = 0.0
     similarity_threshold: float = 0.88
+    cyber_access_program: str = "daybreak_blue"
 
     def validate(self) -> "FleetConfig":
         models = tuple(dict.fromkeys(item.strip() for item in self.models if item.strip()))
@@ -101,10 +105,13 @@ class FleetConfig:
             raise ValueError("Verified input and output prices are required before a paid fleet run.")
         if not 0.70 <= self.similarity_threshold <= 0.99:
             raise ValueError("Similarity threshold must be between 0.70 and 0.99.")
+        if self.cyber_access_program != "daybreak_blue":
+            raise ValueError("The Luna POC fleet requires explicit Daybreak Blue selection.")
         return FleetConfig(
             models, self.workers, self.duration_seconds, self.budget_usd,
             self.max_output_tokens, self.input_usd_per_million,
             self.output_usd_per_million, self.similarity_threshold,
+            self.cyber_access_program,
         )
 
 
@@ -318,12 +325,15 @@ class StreamProvider(Protocol):
 class OpenAIStreamProvider:
     """Exact-model Responses adapter with streamed deltas and strict JSON parsing."""
 
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, *, cyber_access_program: str = "daybreak_blue"):
         from openai import OpenAI
         from http_transport import build_httpx_client
 
         if not api_key or len(api_key) > 4096:
             raise ValueError("OpenAI credential is unavailable or invalid.")
+        if cyber_access_program != "daybreak_blue":
+            raise ValueError("This provider requires explicit Daybreak Blue selection.")
+        self.cyber_access_program = cyber_access_program
         self.http = build_httpx_client()
         self.client = OpenAI(
             api_key=api_key, base_url="https://api.openai.com/v1",
@@ -345,6 +355,7 @@ class OpenAIStreamProvider:
             input=prompt[:24_000],
             reasoning={"effort": "low"},
             max_output_tokens=max_output_tokens,
+            access_programs={"cyber": self.cyber_access_program},
             stream=True,
         )
         chunks: list[str] = []
@@ -361,6 +372,15 @@ class OpenAIStreamProvider:
                 elif kind == "response.completed":
                     completed = True
                     response = getattr(event, "response", None)
+                    selected = getattr(response, "access_programs", None)
+                    selected_cyber = (
+                        selected.get("cyber") if isinstance(selected, dict)
+                        else getattr(selected, "cyber", None)
+                    )
+                    if selected_cyber != self.cyber_access_program:
+                        raise PermissionError(
+                            "API response did not confirm the requested Daybreak Blue program."
+                        )
                     usage = getattr(response, "usage", None)
                     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
                     output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
@@ -381,6 +401,77 @@ class OpenAIStreamProvider:
             raise ValueError("Model returned malformed candidate JSON.") from exc
         if not isinstance(document, dict):
             raise ValueError("Model candidate must be one JSON object.")
+        return document, input_tokens, output_tokens
+
+
+class CodexCLIProvider:
+    """Use a signed-in Codex CLI without reading or copying its credentials."""
+
+    def __init__(self, *, executable: str | None = None, cwd: Path | None = None):
+        requested = executable or os.getenv("DAYBREAK_CODEX_CLI", "").strip() or "codex"
+        resolved = requested if Path(requested).is_absolute() else shutil.which(requested)
+        if not resolved or not Path(resolved).is_file():
+            raise ValueError(
+                "Authenticated Codex CLI was not found. Launch Daybreak from the signed-in VS Code "
+                "terminal or set DAYBREAK_CODEX_CLI to that executable."
+            )
+        self.executable = str(Path(resolved).resolve())
+        self.cwd = Path(cwd or Path(__file__).resolve().parent)
+
+    def close(self) -> None:
+        return None
+
+    def generate(self, *, model: str, prompt: str, max_output_tokens: int,
+                 emit: Callable[[str], None]) -> tuple[dict[str, Any], int, int]:
+        del max_output_tokens  # Fleet admission still reserves the configured token ceiling.
+        process = subprocess.Popen(
+            [self.executable, "exec", "--json", "--ephemeral", "--model", model,
+             "--sandbox", "read-only", "--skip-git-repo-check", "-"],
+            cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            shell=False, start_new_session=True,
+        )
+        full_prompt = (
+            "Return only one JSON object. Do not run commands, inspect files, use tools, or modify "
+            "the workspace. This turn is generation-only.\n\n" + prompt[:24_000]
+        )
+        assert process.stdin is not None and process.stdout is not None
+        process.stdin.write(full_prompt)
+        process.stdin.close()
+        text = ""
+        input_tokens = output_tokens = 0
+        for line in process.stdout:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = str(event.get("type", ""))
+            item = event.get("item") if isinstance(event.get("item"), dict) else {}
+            if kind in {"item.completed", "item.updated"} and item.get("type") == "agent_message":
+                candidate_text = str(item.get("text", "") or "")
+                if candidate_text:
+                    text = candidate_text
+                    emit(candidate_text)
+            elif kind == "turn.completed":
+                usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+                input_tokens = int(usage.get("input_tokens", 0) or 0)
+                output_tokens = int(usage.get("output_tokens", 0) or 0)
+        stderr = process.stderr.read(4000) if process.stderr is not None else ""
+        code = process.wait(timeout=10)
+        process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+        if code != 0:
+            raise RuntimeError(f"Codex CLI generation failed (exit {code}): {stderr.strip()[:1000]}")
+        raw = text.strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I)
+        try:
+            document = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Codex CLI returned malformed candidate JSON.") from exc
+        if not isinstance(document, dict):
+            raise ValueError("Codex CLI candidate must be one JSON object.")
         return document, input_tokens, output_tokens
 
 
