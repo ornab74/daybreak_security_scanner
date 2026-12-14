@@ -3184,6 +3184,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.orchestra_feedback_buttons[role] = {"up": up, "down": down}
 
             self._poc_fleet_live_panel(panel)
+            self._aws_validation_live_panel(panel)
 
             result = self._row(panel, 10)
             result.columnconfigure(0, weight=1)
@@ -3237,6 +3238,120 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.notify("POC Fleet stop requested; in-flight workers will wind down")
             except Exception as exc:
                 self.notify(f"POC Fleet stop failed: {str(exc)[:180]}")
+
+        def _aws_validation_live_panel(self, parent):
+            """Evidence-first AWS validator queue and emergency stop surface."""
+            frame = tk.Frame(parent, bg="#101a28", highlightthickness=1,
+                             highlightbackground=self.EDGE, padx=10, pady=9)
+            frame.pack(fill="x", pady=(10, 0))
+            head = self._row(frame)
+            self._label(head, "AWS POC VALIDATION · LIVE MONITOR", self.AMBER, 12, True).pack(side="left")
+            self.aws_validation_state = self._label(head, "IDLE", self.MUTED, 10, True)
+            self.aws_validation_state.pack(side="left", padx=10)
+            self._button(head, "STOP ACTIVE AWS", self._aws_validation_stop).pack(side="right")
+            self._label(
+                frame,
+                "POSITIVE requires a reproduced security-boundary violation. NEGATIVE requires a matched control "
+                "that defeats the claim. Setup failures and missing evidence remain INCONCLUSIVE.",
+                self.MUTED, 10, wraplength=820,
+            ).pack(anchor="w", pady=(4, 7))
+            self.aws_validation_summary = self._label(frame, "Loading validation queue…", self.FG, 10)
+            self.aws_validation_summary.pack(anchor="w")
+            self.aws_validation_rows = tk.Frame(frame, bg=frame["bg"])
+            self.aws_validation_rows.pack(fill="x", pady=(5, 0))
+            self.after(500, self._poll_aws_validation_live)
+
+        def _aws_validation_stop(self):
+            try:
+                from bounty_workspace import BountyStore
+                target = BountyStore().data_dir / "aws-kvm" / "control.json"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_suffix(".tmp")
+                temporary.write_text(json.dumps({
+                    "stop_requested": True,
+                    "reason": "operator pressed STOP ACTIVE AWS in Orchestra",
+                    "updated_at": time.time(),
+                }), encoding="utf-8")
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, target)
+                self.aws_validation_state.configure(text="STOP REQUESTED", fg=self.AMBER)
+                self.notify("AWS validator stop requested; controller will terminate the active node")
+            except Exception as exc:
+                self.notify(f"AWS validator stop failed: {str(exc)[:180]}")
+
+        @staticmethod
+        def _validation_verdict(row):
+            if row.get("state") == "runtime_confirmed" and row.get("disposition") == "reportable":
+                return "POSITIVE"
+            if row.get("state") == "runtime_rejected" and row.get("disposition") in {
+                "suppressed", "not_applicable"
+            }:
+                return "NEGATIVE"
+            return "INCONCLUSIVE"
+
+        def _poll_aws_validation_live(self):
+            try:
+                from bounty_workspace import BountyStore
+                from poc_fleet import FleetStore
+                from poc_validation import ValidationPlanner
+                data_dir = BountyStore().data_dir
+                planner = ValidationPlanner(FleetStore(data_dir / "poc-fleet.sqlite3"))
+                cases = planner.top_cases(5)
+                receipt_dir = data_dir / "aws-kvm"
+                live_state = {}
+                live_path = receipt_dir / "live.json"
+                if live_path.is_file():
+                    live_state = json.loads(live_path.read_text(encoding="utf-8"))
+                receipts = sorted(receipt_dir.glob("aws-kvm-launch-*.json"), reverse=True)
+                latest = {}
+                if receipts:
+                    latest = json.loads(receipts[0].read_text(encoding="utf-8"))
+                result = latest.get("result") or {}
+                markers = result.get("markers") or {}
+                cleanup = result.get("cleanup") or {}
+                live = live_state.get("state") in {
+                    "accepted", "pending", "running", "shutting-down", "stop-requested"
+                }
+                stage = str(live_state.get("workload") or latest.get("workload") or markers.get("workload") or "no AWS run")
+                status = "RUNNING" if live else "IDLE"
+                if result and not live:
+                    status = "INFRA PASS" if result.get("passed") else "INCONCLUSIVE"
+                self.aws_validation_state.configure(
+                    text=f"{status} · {stage}",
+                    fg=self.ACCENTS[0] if status == "INFRA PASS" else self.AMBER if status != "IDLE" else self.MUTED,
+                )
+                metrics = planner.metrics()
+                self.aws_validation_summary.configure(text=(
+                    f"{metrics['root_cause_clusters']} root-cause clusters · "
+                    f"{metrics['confirmed_vulnerabilities']} confirmed · "
+                    f"validation rate {metrics['validation_rate']:.1%} · "
+                    f"AWS {live_state.get('state', cleanup.get('final_state', 'n/a'))} · "
+                    f"runtime {float(live_state.get('runtime_seconds', 0)):.0f}s · "
+                    f"compute ≤ ${float(live_state.get('compute_upper_estimate_usd', 0)):.4f}"
+                ))
+                digest = hashlib.sha256(json.dumps([
+                    (row.get("id"), row.get("state"), row.get("disposition"), row.get("updated_at"))
+                    for row in cases
+                ], default=str).encode()).hexdigest()
+                if digest != getattr(self, "_aws_validation_render_digest", ""):
+                    self._aws_validation_render_digest = digest
+                    for child in self.aws_validation_rows.winfo_children():
+                        child.destroy()
+                    for row in cases:
+                        verdict = self._validation_verdict(row)
+                        color = self.ACCENTS[0] if verdict == "POSITIVE" else "#ff6f91" if verdict == "NEGATIVE" else self.AMBER
+                        line = tk.Frame(self.aws_validation_rows, bg=self.BG, padx=7, pady=5)
+                        line.pack(fill="x", pady=2)
+                        self._label(line, verdict, color, 10, True).pack(side="left")
+                        self._label(line, str(row.get("representative_id")), self.ACCENTS[2], 10, True).pack(side="left", padx=8)
+                        self._label(line, str(row.get("title"))[:100], self.FG, 10, wraplength=570).pack(side="left")
+            except Exception as exc:
+                if hasattr(self, "aws_validation_state"):
+                    self.aws_validation_state.configure(text="MONITOR ERROR", fg=self.AMBER)
+                    self.aws_validation_summary.configure(text=str(exc)[:180])
+            finally:
+                if self.winfo_exists():
+                    self.after(1000, self._poll_aws_validation_live)
 
         def _poc_fleet_resume(self):
             try:
