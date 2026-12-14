@@ -11,4 +11,5 @@ platformdirs>=4.3.0
 pydantic>=2.11.0
 packaging>=24.0
 numpy>=2.1.0,<3.0
+lancedb>=0.42,<0.43
 pennylane>=0.43,<0.44

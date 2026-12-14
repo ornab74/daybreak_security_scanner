@@ -111,6 +111,13 @@ repository, screenshots, reports, or model context. Deleting a vault record from
 the GUI removes Daybreak's copy; it does not revoke the provider credential.
 Revoke or rotate at the provider as well.
 
+Daybreak defaults to an owner-only local master-key file so a CLI-based Debian or
+Chromebook container does not repeatedly ask to unlock a desktop keyring. The
+non-secret `security.os_keyring_enabled` preference is stored in the SQLite
+`app_settings` table. Change it with **Settings → Credential vault behavior**;
+leave it disabled when no usable desktop keyring is configured. Credential values
+remain AES-GCM encrypted either way.
+
 ## Troubleshooting
 
 - **Offline/local only:** use the live connection check. The footer distinguishes
@@ -122,3 +129,5 @@ Revoke or rotate at the provider as well.
 - **Model not found:** use an exact model ID provisioned to the API project.
 - **Credential saved but unavailable:** inspect vault/key permissions and avoid
   changing `HOME` or `DAYBREAK_DATA_DIR` between launch methods.
+- **Desktop keyring popup:** cancel any dialog left by an older process, then keep
+  **Use the desktop OS keyring** disabled under **Credential vault behavior**.

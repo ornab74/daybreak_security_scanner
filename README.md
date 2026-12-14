@@ -8,6 +8,7 @@
 - [Native UI installation and rendering recovery](docs/ui-installation.md)
 - [Security and encrypted storage](docs/security-and-storage.md)
 - [Provider and program integrations](docs/integrations.md)
+- [BountySubmission workspace and shared CLI](docs/bounty-submission.md)
 
 ## Native Review Studio
 
@@ -1082,9 +1083,12 @@ selected file, while project review ranks production implementation ahead of tes
 configuration, and GitHub workflows.
 
 On first launch, a two-step startup flow explains local-only and AI-assisted modes,
-then optionally stores the API key with AES-GCM while the master key remains in the
-OS credential vault. Operators may continue without a key and use the deterministic
-scanner. The wizard can be reopened from the main toolbar.
+then optionally stores the API key with AES-GCM. By default, the master key remains
+in an owner-only local file so headless Linux and Chromebook containers do not open
+a desktop-keyring unlock dialog. OS-keyring integration is an explicit opt-in stored
+in SQLite and can be changed under **Settings → Credential vault behavior**. Operators
+may continue without a key and use the deterministic scanner. The wizard can be
+reopened from the main toolbar.
 
 Six live GUI themes are included: Daybreak Midnight, Cyber Neon, Violet Horizon,
 Solar Flare, Arctic Light, and High Contrast. Theme changes restyle the workbench
@@ -1258,13 +1262,15 @@ The GUI also supports encrypted provider profiles through **Provider settings**.
 contains the provider label, HTTPS base endpoint, exact model identifier, protocol dialect,
 and API key. The complete JSON profile is encrypted as a single AES-256-GCM authenticated
 blob before SQLite receives it; SQLite stores only an integer ID, random nonce, ciphertext,
-and timestamp. The encryption key remains in the operating-system credential vault when one
-is available. On minimal Linux desktops without a credential service, Daybreak uses an
-owner-only local master-key file (0700 parent directory, 0600 key) and still stores each
-profile as an AES-256-GCM authenticated ciphertext. It migrates that key into the OS vault if
-one later becomes available. This means even endpoint and model metadata are not exposed as
-plaintext database columns, though the fallback inherits the security of the local user
-account and disk.
+and timestamp. Daybreak uses an owner-only local master-key file (0700 parent directory,
+0600 key) by default and still stores each profile as an AES-256-GCM authenticated
+ciphertext. OS-keyring integration is opt-in because Secret Service backends can display an
+unlock prompt in Chromebook and headless Linux containers. The non-secret preference is the
+`security.os_keyring_enabled` row in the vault's `app_settings` table and is exposed under
+**Settings → Credential vault behavior**. Enabling it mirrors the existing file key instead
+of silently replacing it, so existing ciphertext remains decryptable. This means even
+endpoint and model metadata are not exposed as plaintext database columns, though local-key
+mode inherits the security of the local user account and disk.
 
 Built-in starting points are:
 
@@ -1310,6 +1316,16 @@ handles `model_not_found` once and uses `gpt-4.1-mini` for the remainder of that
 session. Override this compatibility fallback with
 `DAYBREAK_FALLBACK_MODEL="your-model"`. Only model-availability errors trigger it;
 authentication, billing, permission, and invalid-request failures remain visible.
+
+## BountySubmission workspace
+
+The unified `main.py --gui` application includes a **BountySubmission** page for
+HackerOne/Bugcrowd read-only synchronization, engagement and scope ledgers, run
+surfaces, report drafts, a report library, bounded context retrieval, and a
+chromographic memory view. CLI and GUI use the same revisioned SQLite store, so
+CLI changes appear in the open dashboard automatically. LanceDB provides the
+rebuildable vector index and falls back safely to lexical retrieval when its
+native backend is unavailable. See [the BountySubmission guide](docs/bounty-submission.md).
 
 ## KVMCTF Lab
 

@@ -23,6 +23,14 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--bounty"]:
+    # The GUI and CLI intentionally share bounty-workspace.sqlite3. Dispatch
+    # before the large Review Studio module initializes so automation stays
+    # fast and display-independent.
+    from bounty_workspace import cli as bounty_cli
+    raise SystemExit(bounty_cli(sys.argv[2:]))
+
+
 def _use_xft_gui_runtime() -> None:
     """Re-exec desktop modes with the workspace's Xft-enabled Tk runtime.
 
@@ -1083,7 +1091,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
     LAYERS = ("Severity", "Pressure", "Paths", "Coverage", "Evidence", "Usage", "Ownership", "Decisions", "Repetition", "Reading", "Combined")
     LAYOUTS = ("Comfortable", "Compact")
     BG, PANEL, DEEP, EDGE, FG, MUTED = "#090f18", "#101a28", "#0c1420", "#263444", "#e5edf8", "#94a8c1"
-    PAGES = ("Operations", "Atlas", "Budget", "Context", "Capture", "Orchestra", "Muse", "Infinity Loop", "Chronicle", "Reports", "Settings")
+    PAGES = ("Operations", "BountySubmission", "Atlas", "Budget", "Context", "Capture", "Orchestra", "Muse", "Infinity Loop", "Chronicle", "Reports", "Settings")
 
 
     def new_project(name, rows, demo=False):
@@ -7332,7 +7340,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.paper.yview_scroll(-2 if positive else 2, "units")
 
         def reflow(self, event=None):
-            if self.page == "Operations":
+            if self.page in {"Operations", "BountySubmission"}:
                 # The embedded workbench is responsive; forcing its requested
                 # width created a second horizontal navigation plane.
                 width = max(760, self.paper.winfo_width() - 4)
@@ -7408,6 +7416,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         def set_title(self):
             if self.page == "Operations":
                 self.title("Daybreak Unified Security Operations")
+            elif self.page == "BountySubmission":
+                self.title("Daybreak BountySubmission Workspace")
             else:
                 self.title(f"{'* ' if self.dirty else ''}{short(self.p['name'])}  ·  Daybreak Review Studio")
 
@@ -7521,6 +7531,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             logo.create_text(56, 48, anchor="w", text="REVIEW STUDIO", fill=MUTED, font=(UI_FONT,-10,"bold"))
             section_titles = {
                 "Operations": "UNIFIED APP",
+                "BountySubmission": "DISCLOSURE",
                 "Atlas": "WORKSPACE",
                 "Orchestra": "REVIEW",
                 "Reports": "PROJECT",
@@ -7535,7 +7546,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                           activebackground=EDGE, activeforeground=FG, font=(UI_FONT,-14,"bold" if current else "normal"),
                           relief="flat", bd=0, highlightthickness=0, cursor="hand2",
                           command=lambda name=page:self.show(name)).pack(fill="x", padx=9, pady=1)
-            if self.page == "Operations":
+            if self.page in {"Operations", "BountySubmission"}:
                 _, connection_text = self.provider_connection_status(sidebar=True)
             else:
                 connection_text = "●   Local evidence   /   Tools in Operations"
@@ -7616,12 +7627,15 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     "KVMCTF mission workspace  /  OpenAI + DigitalOcean setup  /  "
                     "Candidate remains unvalidated until runtime proof."
                 )
+            elif page == "BountySubmission":
+                self.notify("Shared bounty workspace  /  Platform sync is read-only  /  Submission remains human-controlled.")
             else:
                 self.notify("Local evidence mode  /  Online tools remain configured in Operations.")
             self.paper.yview_moveto(0)
             self.paper.xview_moveto(0)
             row = strip(self.body, (0,15))
             title = {"Operations":"Unified security operations",
+                     "BountySubmission":"Bounty submission workspace",
                      "Atlas":"Review atlas","Budget":"Token budget","Context":"Review context",
                      "Capture":"Evidence capture","Orchestra":"Model orchestra","Muse":"Muse Glimmer",
                      "Infinity Loop":"Infinity Loop","Chronicle":"Review chronicle",
@@ -7637,6 +7651,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             common = (self.body, self.p, self.r, self.commit, self.notify)
             if page == "Operations":
                 self.operations()
+            elif page == "BountySubmission":
+                self.bounty_submission()
             elif page == "Atlas":
                 self.atlas()
             elif page == "Budget":
@@ -7661,8 +7677,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             elif page == "Settings":
                 self.settings()
             if self.desk is not None:
-                self.desk.pack(fill="both" if page == "Operations" else "x",
-                               expand=page == "Operations")
+                self.desk.pack(fill="both" if page in {"Operations", "BountySubmission"} else "x",
+                               expand=page in {"Operations", "BountySubmission"})
 
         def operations(self):
             """Embed the former blue launcher as a page in the green Studio."""
@@ -7689,6 +7705,24 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 error = panel(self.body, 18)
                 error.pack(fill="x")
                 label(error, "Operations workspace could not start", 17, RED, True).pack(anchor="w")
+                label(error, str(exc), 12, MUTED, wraplength=900).pack(anchor="w", pady=(8, 0))
+
+        def bounty_submission(self):
+            """Open the shared bounty store; CLI writes appear through revision polling."""
+            try:
+                from bounty_dashboard import BountyDashboard
+                self.desk = BountyDashboard(
+                    self.body,
+                    notify=self.notify,
+                    report_open=self.open_operations_report,
+                    colors={"bg": BG, "panel": PANEL, "deep": DEEP, "edge": EDGE,
+                            "fg": FG, "muted": MUTED, "mint": MINT, "cyan": CYAN,
+                            "orange": ORANGE, "red": RED, "purple": PURPLE},
+                )
+            except Exception as exc:
+                error = panel(self.body, 18)
+                error.pack(fill="x")
+                label(error, "BountySubmission workspace could not start", 17, RED, True).pack(anchor="w")
                 label(error, str(exc), 12, MUTED, wraplength=900).pack(anchor="w", pady=(8, 0))
 
         def open_operations_report(self, path, page="Atlas"):
@@ -8897,6 +8931,30 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             status += "     HackerOne  ●" if bound.get("hackerone") else "     HackerOne  ○"
             status += "     Bugcrowd  ●" if bound.get("bugcrowd") else "     Bugcrowd  ○"
             label(actions,status,12,CYAN,True).pack(side="right")
+            from secure_store import os_keyring_enabled, set_os_keyring_enabled
+            vault_box=panel(self.body,18)
+            vault_box.pack(fill="x",pady=(0,14))
+            label(vault_box,"Credential vault behavior",17,FG,True).pack(fill="x")
+            keyring_value=tk.BooleanVar(master=self,value=os_keyring_enabled())
+            tk.Checkbutton(
+                vault_box,
+                text="Use the desktop OS keyring (may show an unlock prompt)",
+                variable=keyring_value,
+                font=(UI_FONT,-13),bg=PANEL,fg=FG,activebackground=PANEL,
+                activeforeground=MINT,selectcolor=DEEP,
+            ).pack(anchor="w",pady=(8,4))
+            label(
+                vault_box,
+                "Disabled by default on Chromebook/CLI environments. Credentials remain AES-GCM "
+                "encrypted using the owner-only local master key. This non-secret preference is "
+                "stored in daybreak-vault.sqlite3 for GUI and CLI use.",
+                12,MUTED,wraplength=900,
+            ).pack(anchor="w",pady=(0,8))
+            def apply_vault_behavior():
+                set_os_keyring_enabled(bool(keyring_value.get()))
+                state="enabled" if keyring_value.get() else "disabled"
+                self.notify(f"Desktop OS keyring {state}")
+            button(vault_box,"Apply vault setting",apply_vault_behavior,True).pack(anchor="w")
             box=panel(self.body,18)
             box.pack(fill="x")
             label(box,"Terrain and workspace",17,FG,True).pack(fill="x")

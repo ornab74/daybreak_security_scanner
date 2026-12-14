@@ -15,9 +15,14 @@ encrypted before insertion with AES-GCM using:
 The default database is `daybreak-vault.sqlite3`. On the managed workspace the
 application uses `/workspace/.daybreak-runtime/daybreak-vault.sqlite3`.
 
-The operating-system keyring is preferred. The managed Linux desktop may use an
-owner-only local master-key fallback. This protects data at rest but does not
-protect against full compromise of the same OS account while both the database
+An owner-only local master-key file is the default (0700 parent directory, 0600
+key). This avoids Secret Service unlock dialogs in Chromebook and headless Linux
+containers. Operating-system keyring integration is an explicit opt-in under
+**Settings → Credential vault behavior**. The non-secret preference is stored as
+`security.os_keyring_enabled` in SQLite's `app_settings` table and defaults to
+`0`. Enabling it mirrors the existing file key rather than replacing it, so
+existing ciphertext remains decryptable. Both modes protect data at rest but do
+not protect against full compromise of the same OS account while the database
 and key are available.
 
 ## Records and migration
