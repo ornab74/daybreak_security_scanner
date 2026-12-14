@@ -3247,30 +3247,46 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     self._poc_fleet_store = FleetStore(BountyStore().data_dir / "poc-fleet.sqlite3")
                 campaigns = self._poc_fleet_store.campaigns(1)
                 rows = self._poc_fleet_store.activity(campaigns[0]["id"], 12) if campaigns else []
-                for child in self.poc_fleet_live_rows.winfo_children():
-                    child.destroy()
-                if not rows:
-                    self._label(self.poc_fleet_live_rows, "No persisted worker events yet.", self.MUTED, 10).pack(anchor="w")
-                for row in rows[:8]:
-                    line = tk.Frame(self.poc_fleet_live_rows, bg=self.BG, padx=7, pady=5)
-                    line.pack(fill="x", pady=2)
-                    self._label(line, f"L{row['ordinal']:03d} · {row['state']}", self.ACCENTS[2], 10, True).pack(side="left")
-                    tail = str(row.get("delta") or row.get("title") or "awaiting output").replace("\n", " ")[:180]
-                    self._label(line, tail, self.FG, 10, wraplength=500).pack(side="left", padx=8)
-                    candidate_id = row.get("candidate_id")
-                    if candidate_id:
-                        selected = tk.BooleanVar(value=row.get("review_state") == "approved")
-                        tk.Checkbutton(
-                            line, text="APPROVE", variable=selected, bg=line["bg"], fg=self.ACCENTS[0],
-                            selectcolor=self.PANEL, activebackground=line["bg"], activeforeground=self.ACCENTS[0],
-                            command=lambda cid=candidate_id, value=selected: self._poc_fleet_approve(cid, value),
-                        ).pack(side="right")
-                        self._button(line, "DOWN", lambda cid=candidate_id: self._poc_fleet_vote(cid, -1)).pack(side="right", padx=3)
-                        self._button(line, "UP", lambda cid=candidate_id: self._poc_fleet_vote(cid, 1), True).pack(side="right")
+                summary = self._poc_fleet_store.summary()
+                render_digest = hashlib.sha256(json.dumps(
+                    [{key: row.get(key) for key in (
+                        "id", "state", "delta", "candidate_id", "title", "rating", "review_state"
+                    )} for row in rows[:8]], sort_keys=True, default=str,
+                ).encode()).hexdigest()
+                if render_digest != getattr(self, "_poc_fleet_render_digest", ""):
+                    self._poc_fleet_render_digest = render_digest
+                    for child in self.poc_fleet_live_rows.winfo_children():
+                        child.destroy()
+                    if not rows:
+                        self._label(self.poc_fleet_live_rows, "No persisted worker events yet.", self.MUTED, 10).pack(anchor="w")
+                    for row in rows[:8]:
+                        line = tk.Frame(self.poc_fleet_live_rows, bg=self.BG, padx=7, pady=5)
+                        line.pack(fill="x", pady=2)
+                        self._label(line, f"L{row['ordinal']:03d} · {row['state']}", self.ACCENTS[2], 10, True).pack(side="left")
+                        candidate_id = row.get("candidate_id")
+                        if candidate_id:
+                            selected = tk.BooleanVar(value=row.get("review_state") == "approved")
+                            tk.Checkbutton(
+                                line, text="APPROVE", variable=selected, bg=line["bg"], fg=self.ACCENTS[0],
+                                selectcolor=self.PANEL, activebackground=line["bg"], activeforeground=self.ACCENTS[0],
+                                command=lambda cid=candidate_id, value=selected: self._poc_fleet_approve(cid, value),
+                            ).pack(side="left", padx=(7, 3))
+                        raw_tail = str(row.get("delta") or row.get("title") or "awaiting output")
+                        try:
+                            decoded = json.loads(raw_tail)
+                            tail = str(decoded.get("title") or decoded.get("mechanism") or raw_tail)
+                        except (json.JSONDecodeError, AttributeError):
+                            tail = raw_tail
+                        self._label(line, tail.replace("\n", " ")[:120], self.FG, 10,
+                                    wraplength=390).pack(side="left", padx=5)
+                        if candidate_id:
+                            self._button(line, "DOWN", lambda cid=candidate_id: self._poc_fleet_vote(cid, -1)).pack(side="right", padx=3)
+                            self._button(line, "UP", lambda cid=candidate_id: self._poc_fleet_vote(cid, 1), True).pack(side="right")
                 if campaigns:
                     campaign = campaigns[0]
                     self.poc_fleet_live_state.configure(
-                        text=f"{campaign['state'].upper()} · {campaign['id']}",
+                        text=(f"{campaign['state'].upper()} · {summary['unique_count']} UNIQUE · "
+                              f"{summary['thumbs_up']} UP · {summary['approved']} APPROVED"),
                         fg=self.ACCENTS[0] if campaign["state"] == "running" else self.MUTED,
                     )
             except Exception as exc:

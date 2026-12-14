@@ -9,6 +9,7 @@ another component may claim it for a bounded validation run.
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import hashlib
 import json
 import math
@@ -89,6 +90,7 @@ class FleetConfig:
     output_usd_per_million: float = 0.0
     similarity_threshold: float = 0.88
     cyber_access_program: str = "daybreak_blue"
+    input_reserve_tokens: int = 16_000
 
     def validate(self) -> "FleetConfig":
         models = tuple(dict.fromkeys(item.strip() for item in self.models if item.strip()))
@@ -108,11 +110,14 @@ class FleetConfig:
             raise ValueError("Similarity threshold must be between 0.70 and 0.99.")
         if self.cyber_access_program != "daybreak_blue":
             raise ValueError("The Luna POC fleet requires explicit Daybreak Blue selection.")
+        if not 512 <= self.input_reserve_tokens <= 100_000:
+            raise ValueError("Input reservation must be between 512 and 100,000 tokens per request.")
         return FleetConfig(
             models, self.workers, self.duration_seconds, self.budget_usd,
             self.max_output_tokens, self.input_usd_per_million,
             self.output_usd_per_million, self.similarity_threshold,
             self.cyber_access_program,
+            self.input_reserve_tokens,
         )
 
 
@@ -324,6 +329,16 @@ class FleetStore:
                 (campaign_id, max(1, min(limit, 200))),
             )]
 
+    def summary(self) -> dict[str, int]:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT COUNT(*) total,COUNT(DISTINCT fingerprint) unique_count,"
+                "SUM(review_state='approved') approved,SUM(review_state='pending') pending,"
+                "SUM(rating=1) thumbs_up,SUM(rating=-1) thumbs_down FROM candidates"
+            ).fetchone()
+            duplicates = db.execute("SELECT COUNT(*) FROM duplicates").fetchone()[0]
+        return {key: int(row[key] or 0) for key in row.keys()} | {"duplicates": int(duplicates)}
+
     def finish(self, campaign_id: str, reason: str) -> None:
         with self.connect() as db:
             db.execute("UPDATE campaigns SET state='stopped',stop_reason=?,stopped_at=? "
@@ -533,7 +548,7 @@ class FleetRunner:
 
     @staticmethod
     def worst_case_cost(config: FleetConfig, prompt: str) -> float:
-        estimated_input = max(1, len(prompt) // 4)
+        estimated_input = max(config.input_reserve_tokens, len(prompt) // 4)
         return (estimated_input * config.input_usd_per_million +
                 config.max_output_tokens * config.output_usd_per_million) / 1_000_000
 
@@ -594,5 +609,61 @@ class FleetRunner:
             "reserved_usd_upper_bound": round(self._reserved_usd, 6),
             "candidate_count": len(self.store.candidates(campaign_id)),
             "stop_reason": reason,
+            "generation_only": True,
+        }
+
+
+class FleetSupervisor:
+    """Resume bounded campaigns until a global uniqueness or budget gate stops."""
+
+    def __init__(self, store: FleetStore, provider: StreamProvider, *, parallelism: int = 8,
+                 emit: Callable[[str, str, str], None] | None = None):
+        self.store, self.provider = store, provider
+        self.parallelism, self.emit = parallelism, emit
+
+    def run(self, config: FleetConfig, *, target_unique: int = 2_000,
+            batch_jobs: int = 400, max_campaigns: int = 60,
+            total_budget_usd: float = 20.0) -> dict[str, Any]:
+        config = config.validate()
+        if not 100 <= target_unique <= 5_000:
+            raise ValueError("Unique target must be between 100 and 5,000.")
+        if not 1 <= max_campaigns <= 100:
+            raise ValueError("Campaign limit must be between 1 and 100.")
+        started = self.store.summary()["unique_count"]
+        receipts, reserved = [], 0.0
+        low_yield = 0
+        while len(receipts) < max_campaigns:
+            before = self.store.summary()["unique_count"]
+            if before >= target_unique:
+                break
+            remaining = total_budget_usd - reserved
+            if remaining <= 0:
+                break
+            batch_config = dataclasses.replace(config, budget_usd=min(config.budget_usd, remaining))
+            campaign_id = self.store.create_campaign(batch_config, jobs=batch_jobs)
+            receipt = FleetRunner(
+                self.store, self.provider, emit=self.emit, parallelism=self.parallelism
+            ).run(campaign_id, batch_config)
+            after = self.store.summary()["unique_count"]
+            receipt["new_unique"] = after - before
+            receipts.append(receipt)
+            reserved += float(receipt["reserved_usd_upper_bound"])
+            low_yield = low_yield + 1 if receipt["new_unique"] < 3 else 0
+            if low_yield >= 3:
+                break
+        final = self.store.summary()
+        return {
+            "schema": "daybreak.poc-fleet-supervisor.v1",
+            "target_unique": target_unique,
+            "started_unique": started,
+            "final_unique": final["unique_count"],
+            "new_unique": final["unique_count"] - started,
+            "campaigns": receipts,
+            "reserved_usd_upper_bound": round(reserved, 6),
+            "stopped_for": (
+                "target" if final["unique_count"] >= target_unique else
+                "low novelty yield" if low_yield >= 3 else
+                "budget or campaign ceiling"
+            ),
             "generation_only": True,
         }
