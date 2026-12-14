@@ -360,6 +360,7 @@ class BountyDashboard(tk.Frame):
                 result = FleetRunner(
                     self.fleet_store, provider,
                     emit=lambda job, kind, delta: self._fleet_queue.put((kind, job, delta)),
+                    parallelism=(8 if transport == "Codex CLI" else config.workers),
                 ).run(campaign, config)
                 self._fleet_queue.put(("done", campaign, result))
             except Exception as exc:

@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -311,6 +312,18 @@ class FleetStore:
                 "SELECT * FROM campaigns ORDER BY created_at DESC LIMIT ?", (max(1, min(limit, 100)),)
             )]
 
+    def activity(self, campaign_id: str, limit: int = 40) -> list[dict[str, Any]]:
+        """Latest persisted event and review state for reconnectable live views."""
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT j.id,j.ordinal,j.model,j.state,j.updated_at,e.kind,e.delta,e.created_at event_at,"
+                "c.id candidate_id,c.title,c.rating,c.review_state FROM jobs j "
+                "LEFT JOIN stream_events e ON e.id=(SELECT MAX(se.id) FROM stream_events se WHERE se.job_id=j.id) "
+                "LEFT JOIN candidates c ON c.job_id=j.id WHERE j.campaign_id=? "
+                "AND (j.state!='queued' OR e.id IS NOT NULL) ORDER BY j.updated_at DESC LIMIT ?",
+                (campaign_id, max(1, min(limit, 200))),
+            )]
+
     def finish(self, campaign_id: str, reason: str) -> None:
         with self.connect() as db:
             db.execute("UPDATE campaigns SET state='stopped',stop_reason=?,stopped_at=? "
@@ -407,7 +420,8 @@ class OpenAIStreamProvider:
 class CodexCLIProvider:
     """Use a signed-in Codex CLI without reading or copying its credentials."""
 
-    def __init__(self, *, executable: str | None = None, cwd: Path | None = None):
+    def __init__(self, *, executable: str | None = None, cwd: Path | None = None,
+                 timeout_seconds: int = 45):
         requested = executable or os.getenv("DAYBREAK_CODEX_CLI", "").strip() or "codex"
         resolved = requested if Path(requested).is_absolute() else shutil.which(requested)
         if not resolved or not Path(resolved).is_file():
@@ -417,6 +431,7 @@ class CodexCLIProvider:
             )
         self.executable = str(Path(resolved).resolve())
         self.cwd = Path(cwd or Path(__file__).resolve().parent)
+        self.timeout_seconds = max(10, min(int(timeout_seconds), 90))
 
     def close(self) -> None:
         return None
@@ -426,7 +441,8 @@ class CodexCLIProvider:
         del max_output_tokens  # Fleet admission still reserves the configured token ceiling.
         process = subprocess.Popen(
             [self.executable, "exec", "--json", "--ephemeral", "--model", model,
-             "--sandbox", "read-only", "--skip-git-repo-check", "-"],
+             "--cyber-access-program", "daybreak_blue", "--sandbox", "read-only",
+             "--skip-git-repo-check", "-"],
             cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             shell=False, start_new_session=True,
@@ -438,6 +454,19 @@ class CodexCLIProvider:
         assert process.stdin is not None and process.stdout is not None
         process.stdin.write(full_prompt)
         process.stdin.close()
+        timed_out = threading.Event()
+
+        def terminate_group() -> None:
+            if process.poll() is None:
+                timed_out.set()
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+        watchdog = threading.Timer(self.timeout_seconds, terminate_group)
+        watchdog.daemon = True
+        watchdog.start()
         text = ""
         input_tokens = output_tokens = 0
         for line in process.stdout:
@@ -458,9 +487,12 @@ class CodexCLIProvider:
                 output_tokens = int(usage.get("output_tokens", 0) or 0)
         stderr = process.stderr.read(4000) if process.stderr is not None else ""
         code = process.wait(timeout=10)
+        watchdog.cancel()
         process.stdout.close()
         if process.stderr is not None:
             process.stderr.close()
+        if timed_out.is_set():
+            raise TimeoutError(f"Codex CLI worker exceeded {self.timeout_seconds} seconds.")
         if code != 0:
             raise RuntimeError(f"Codex CLI generation failed (exit {code}): {stderr.strip()[:1000]}")
         raw = text.strip()
@@ -477,9 +509,13 @@ class CodexCLIProvider:
 
 class FleetRunner:
     def __init__(self, store: FleetStore, provider: StreamProvider,
-                 emit: Callable[[str, str, str], None] | None = None):
+                 emit: Callable[[str, str, str], None] | None = None,
+                 parallelism: int | None = None):
         self.store, self.provider = store, provider
         self.emit = emit or (lambda _job, _kind, _delta: None)
+        if parallelism is not None and not 1 <= parallelism <= MAX_WORKERS:
+            raise ValueError(f"Parallelism must be between 1 and {MAX_WORKERS}.")
+        self.parallelism = parallelism
         self._stop = threading.Event()
         self._cost_lock = threading.Lock()
         self._reserved_usd = 0.0
@@ -541,10 +577,11 @@ class FleetRunner:
                     self.store.fail_job(job["id"], str(exc))
                     self.emit(job["id"], "error", str(exc)[:1000])
 
+        active_workers = min(config.workers, self.parallelism or config.workers)
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=config.workers, thread_name_prefix="daybreak-poc"
+            max_workers=active_workers, thread_name_prefix="daybreak-poc"
         ) as pool:
-            futures = [pool.submit(worker, index) for index in range(config.workers)]
+            futures = [pool.submit(worker, index) for index in range(active_workers)]
             concurrent.futures.wait(futures, timeout=config.duration_seconds + 10)
             self._stop.set()
         reason = "budget ceiling" if self._reserved_usd >= config.budget_usd else "time ceiling"
@@ -553,6 +590,7 @@ class FleetRunner:
             "campaign_id": campaign_id,
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "workers": config.workers,
+            "parallelism": active_workers,
             "reserved_usd_upper_bound": round(self._reserved_usd, 6),
             "candidate_count": len(self.store.candidates(campaign_id)),
             "stop_reason": reason,

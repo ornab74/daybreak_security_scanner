@@ -234,9 +234,21 @@ project with Daybreak Blue enabled.
 The GUI also supports **Codex CLI** transport for individual Daybreak approval.
 That path shells directly to the authenticated `codex` executable without a
 shell, never reads its credentials, selects the exact model, requests JSONL,
-uses an ephemeral session, and sets the sandbox read-only. Launch the Studio
+uses an ephemeral session, explicitly passes
+`--cyber-access-program daybreak_blue`, and sets the sandbox read-only. Launch the Studio
 from the signed-in VS Code terminal or set `DAYBREAK_CODEX_CLI` to the same
 executable. The two transports never silently fall back to one another.
+Forty workers are logical research lanes; the GUI caps Codex CLI subprocesses at
+eight concurrently because each process carries a full agent runtime. This cap
+prevents a burst from exhausting the VS Code extension host while the leases
+continue feeding all 40 lanes. API transport may use the configured concurrency
+directly, subject to its own rate and spend limits.
+
+Each Codex CLI child has a 45-second process-group watchdog. Orchestra polls the
+SQLite stream ledger rather than relying only on in-process queues, so it can
+reconnect after a controller or GUI restart. Its POC Fleet panel shows recent
+lane tails and provides per-candidate thumbs plus a distinct APPROVE checkbox.
+Thumbs never authorize validation, and approval never launches AWS.
 
 The APPROVE checkbox is per candidate. Saving it changes only local state. A
 validator may atomically claim one approved candidate once, then must still use
