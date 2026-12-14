@@ -56,6 +56,7 @@ DATA_ROOT = Path(
     or user_data_dir("DaybreakSecurityScanner", "Local")
 )
 DEFAULT_RECEIPT_DIR = DATA_ROOT / "aws-kvm"
+DEFAULT_CONTROL_FILE = DEFAULT_RECEIPT_DIR / "control.json"
 
 
 AWS_KVM_USER_DATA = r'''#!/bin/bash
@@ -69,6 +70,7 @@ finish() {
   echo "DAYBREAK_RESULT=${result}"
   echo "DAYBREAK_COMPLETE=1"
   sync
+  sleep 180
   shutdown -h now || poweroff -f || true
 }
 trap finish EXIT
@@ -88,10 +90,12 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 timeout 300 apt-get -o Acquire::Retries=2 update -qq
 timeout 300 apt-get -o Acquire::Retries=2 install -y -qq build-essential
+echo 'DAYBREAK_BUILD_DEPS=PASS'
 modprobe kvm
-modprobe kvm_intel nested=1
+modprobe kvm_intel || true
 test -c /dev/kvm
 printf 'DAYBREAK_NESTED='; cat /sys/module/kvm_intel/parameters/nested
+grep -Eq '^(Y|1)$' /sys/module/kvm_intel/parameters/nested
 ls -l /dev/kvm | sed 's/[[:space:]][[:space:]]*/ /g'
 
 cat >/tmp/daybreak_kvm_control.c <<'DAYBREAK_C'
@@ -176,7 +180,7 @@ finish() {{
   sync
   # EC2 serial console collection is asynchronous. Give the final bounded
   # receipt time to flush before instance-initiated termination.
-  sleep 20
+  sleep 180
   shutdown -h now || poweroff -f || true
 }}
 trap finish EXIT
@@ -1138,6 +1142,7 @@ def launch_control(
     max_runtime_minutes: int = DEFAULT_MAX_RUNTIME_MINUTES,
     progress: Callable[[str], None] = print,
     dry_run: dict[str, Any] | None = None,
+    control_file: Path | None = None,
 ) -> dict[str, Any]:
     if not (8 <= max_runtime_minutes <= 20):
         raise WorkflowBlocked("Runtime must remain between 8 and 20 minutes.")
@@ -1153,6 +1158,21 @@ def launch_control(
     started = time.monotonic()
     deadline = started + max_runtime_minutes * 60
     shutdown_seen_at: float | None = None
+    operator_stopped = False
+    live_file = control_file.with_name("live.json") if control_file is not None else None
+
+    def publish_live(state: str, **extra: Any) -> None:
+        if live_file is None:
+            return
+        elapsed = time.monotonic() - started
+        _atomic_private_json(live_file, {
+            "schema": "daybreak.aws-kvm-live.v1",
+            "state": state, "workload": plan.workload,
+            "instance_id": instance_id,
+            "runtime_seconds": round(elapsed, 3),
+            "compute_upper_estimate_usd": round(elapsed * plan.hourly_usd / 3600, 6),
+            "updated_at": _utc_now(), **extra,
+        })
     progress(
         f"AWS exact DryRun passed; launching one tagged nested-KVM {plan.workload} node."
     )
@@ -1170,9 +1190,22 @@ def launch_control(
         progress(
             f"AWS instance accepted; waiting for bounded console-only {plan.workload} receipt."
         )
+        publish_live("accepted")
         last_state = ""
         while time.monotonic() < deadline:
+            if control_file is not None and control_file.exists():
+                try:
+                    control = json.loads(control_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    control = {}
+                if bool(control.get("stop_requested")):
+                    operator_stopped = True
+                    launch_error = "Operator stop requested from Orchestra."
+                    progress("AWS validator stop requested; terminating the active node.")
+                    publish_live("stop-requested", operator_stopped=True)
+                    break
             state = _instance_state(client, instance_id)
+            publish_live(state)
             if state == "not-found" and time.monotonic() - started < 120:
                 if state != last_state:
                     progress("AWS instance ID is awaiting control-plane propagation.")
@@ -1223,6 +1256,7 @@ def launch_control(
             cleanup["final_state"] = _wait_terminated(
                 client, instance_id, deadline=time.monotonic() + 300,
             )
+            publish_live(cleanup["final_state"], operator_stopped=operator_stopped)
 
     leftovers = _leftovers(client, instance_id) if instance_id else {
         "clean": False, "reason": "Instance identity was not established after launch attempt."
@@ -1261,6 +1295,7 @@ def launch_control(
             "archive_removed": "DAYBREAK_ARCHIVE_REMOVED=1" in output,
             "script_pass": "DAYBREAK_RESULT=PASS" in output,
             "complete": "DAYBREAK_COMPLETE=1" in output,
+            "operator_stopped": operator_stopped,
         },
         "launch_error": launch_error,
         "cleanup": cleanup,
@@ -1336,6 +1371,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         help="Bounded workload embedded in EC2 user data",
     )
     parser.add_argument("--receipt-dir", type=Path, default=DEFAULT_RECEIPT_DIR)
+    parser.add_argument("--control-file", type=Path, default=DEFAULT_CONTROL_FILE)
     parser.add_argument(
         "--execute",
         action="store_true",
@@ -1396,12 +1432,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                     exit_code = 2
 
         if args.stage == "launch" and exit_code == 0 and plan is not None:
+            _atomic_private_json(args.control_file, {
+                "stop_requested": False, "updated_at": _utc_now(),
+            })
             receipt["result"] = launch_control(
                 client,
                 plan,
                 max_runtime_minutes=args.max_runtime_minutes,
                 progress=lambda value: print(value, flush=True),
                 dry_run=receipt.get("dry_run"),
+                control_file=args.control_file,
             )
             receipt["completed_at"] = _utc_now()
             exit_code = 0 if receipt["result"]["passed"] else 3

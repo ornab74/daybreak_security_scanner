@@ -49,6 +49,9 @@ class AWSKVMWorkflowTests(unittest.TestCase):
         self.assertLess(len(encoded), MAX_USER_DATA_BYTES)
         self.assertIn("shutdown -h +12", AWS_KVM_USER_DATA)
         self.assertIn("trap finish EXIT", AWS_KVM_USER_DATA)
+        self.assertIn("sleep 180", AWS_KVM_USER_DATA)
+        self.assertIn("modprobe kvm_intel || true", AWS_KVM_USER_DATA)
+        self.assertNotIn("modprobe kvm_intel nested=1", AWS_KVM_USER_DATA)
         self.assertIn("KVM_CREATE_VM", AWS_KVM_USER_DATA)
         self.assertIn("KVM_CREATE_VCPU", AWS_KVM_USER_DATA)
         self.assertIn("KVM_EXIT_HLT", AWS_KVM_USER_DATA)
@@ -69,7 +72,7 @@ class AWSKVMWorkflowTests(unittest.TestCase):
         self.assertIn("sha256sum", script)
         self.assertIn("rm -f", script)
         self.assertIn("shutdown -h +12", script)
-        self.assertIn("sleep 20", script)
+        self.assertIn("sleep 180", script)
         self.assertNotIn("AWS_ACCESS_KEY", script)
         self.assertNotIn("AWS_SECRET", script)
 
