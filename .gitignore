@@ -76,4 +76,6 @@ daybreak-report.*
 Thumbs.db
 Desktop.ini
 daybreak.studio3.json
+
+# Generated POC harnesses
 poc_harnesses/
