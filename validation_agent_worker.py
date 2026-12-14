@@ -13,6 +13,7 @@ from platformdirs import user_data_dir
 
 from poc_fleet import FleetStore
 from poc_validation import ValidationPlanner
+from prompt_surfaces import MissionContext, render_validation_lane_prompt
 
 
 DEFAULT_DB = Path(user_data_dir("DaybreakSecurityScanner", "Local")) / "poc-fleet.sqlite3"
@@ -47,16 +48,7 @@ def run_worker(*, case_id: str, owner: str, db_path: Path, model: str,
         case_id, owner, phase="codex_analysis", kind="agent_started",
         detail=f"model={model}; reasoning={reasoning_effort}; program=daybreak_blue",
     )
-    prompt = (
-        "You are one local validation-lane monitor for authorized defensive Google kvmCTF "
-        "research. Do not run AWS, contact targets, modify files, or claim a vulnerability from "
-        "theory. Analyze this one approved candidate and return a concise JSON object with keys "
-        "candidate_id, security_property, required_trigger, matched_controls, aws_harness_plan, "
-        "decisive_valid_signal, decisive_invalid_signal, prerequisites, stop_conditions, and "
-        "next_action. The trusted controller will independently review and execute any harness. "
-        "All checkout, build, feature probes, and execution must happen only on a disposable "
-        "operator-owned AWS node; do not prescribe local downloads or local compilation.\n\n"
-        + json.dumps({
+    prompt = render_validation_lane_prompt(context=MissionContext.active(), candidate_packet={
             "case_id": case_id,
             "candidate_id": case["representative_id"],
             "title": case["title"],
@@ -64,8 +56,7 @@ def run_worker(*, case_id: str, owner: str, db_path: Path, model: str,
             "existing_state": case["state"],
             "existing_method": case["method"],
             "existing_evidence": json.loads(case["evidence_json"] or "{}"),
-        }, sort_keys=True)[:24_000]
-    )
+        })
     process = subprocess.Popen(
         [resolve_codex(), "exec", "--json", "--ephemeral", "--model", model,
          "--config", f'model_reasoning_effort="{reasoning_effort}"',

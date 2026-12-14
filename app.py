@@ -67,6 +67,7 @@ if DrawEngine.preferred_drawing_method == "circle_shapes":
     DrawEngine.preferred_drawing_method = "polygon_shapes"
 
 from manifest import build_manifest, infer_project_types, manifest_as_json
+from prompt_surfaces import MissionContext, render_mission_overlay
 from models import (
     AdvancedDependencyFutureReview,
     DependencyDeepReview,
@@ -277,6 +278,10 @@ class DaybreakClient:
         return model.startswith(("gpt-5", "o1", "o3", "o4", "daybreak-"))
 
     def _parse(self, *, model: str, instructions: str, prompt: str, schema, web: bool = False, effort: str = "low"):
+        instructions = render_mission_overlay(
+            role=schema.__name__, context=MissionContext.active(),
+            output_contract=f"Return only the strict {schema.__name__} schema requested by the application.",
+        ) + "\n\n" + instructions
         kwargs = {}
         if web and self.live_web:
             kwargs["tools"] = [{"type": "web_search"}]

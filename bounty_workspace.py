@@ -300,6 +300,38 @@ class BountyStore:
         self.remember("engagement", eid, program, f"{platform} {handle} {status}\n{summary}", ["program", platform])
         return eid
 
+    def add_repository_engagement(self, *, platform: str, program: str, repository_url: str,
+                                  rules_url: str, handle: str = "", summary: str = "") -> str:
+        """Link a repository to a bounty engagement without treating either URL as authorization.
+
+        The repository is stored as an in-scope *research artifact*. External
+        targets remain unavailable until verified scope entries are imported or
+        explicitly added through ``add_scope``.
+        """
+        from urllib.parse import urlparse
+        platform = _safe(platform, 80)
+        repo, rules = _safe(repository_url, 2000), _safe(rules_url, 2000)
+        parsed_repo, parsed_rules = urlparse(repo), urlparse(rules)
+        allowed_program_hosts = {"hackerone.com", "www.hackerone.com", "bugcrowd.com", "www.bugcrowd.com"}
+        if parsed_repo.scheme != "https" or parsed_repo.netloc not in {"github.com", "www.github.com"}:
+            raise ValueError("Repository URL must be an HTTPS GitHub repository URL.")
+        if parsed_rules.scheme != "https" or parsed_rules.netloc not in allowed_program_hosts:
+            raise ValueError("Rules URL must be an HTTPS HackerOne or Bugcrowd engagement URL.")
+        if platform.casefold() not in {"hackerone", "bugcrowd"}:
+            raise ValueError("Platform must be HackerOne or Bugcrowd.")
+        eid = self.add_engagement(platform, program, handle=handle, status="scope_verification_pending",
+                                  rules_url=rules, summary=_safe(summary, 4000) or
+                                  "Repository linked; platform scope must be verified before target testing.")
+        self.add_scope(eid, "repository", repo, in_scope=True, bounty_eligible=None,
+                       notes="Research artifact only; does not authorize testing external assets.",
+                       source="repository-engagement-intake")
+        self._touch_engagement_intake(eid, repo, rules)
+        return eid
+
+    def _touch_engagement_intake(self, engagement_id: str, repository_url: str, rules_url: str) -> None:
+        with self._connect() as db:
+            self._touch(db, "repository_engagement", engagement_id, f"repo={repository_url}; rules={rules_url}")
+
     def add_scope(self, engagement_id: str, asset_type: str, asset: str, *, in_scope: bool = True,
                   bounty_eligible: bool | None = None, max_severity: str = "", notes: str = "",
                   source: str = "manual", scope_id: str | None = None) -> str:
