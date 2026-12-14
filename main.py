@@ -3434,8 +3434,23 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                         self._label(line, tail.replace("\n", " ")[:120], self.FG, 10,
                                     wraplength=390).pack(side="left", padx=5)
                         if candidate_id:
-                            self._button(line, "DOWN", lambda cid=candidate_id: self._poc_fleet_vote(cid, -1)).pack(side="right", padx=3)
-                            self._button(line, "UP", lambda cid=candidate_id: self._poc_fleet_vote(cid, 1), True).pack(side="right")
+                            rating = int(row.get("rating") or 0)
+                            state = str(row.get("review_state") or "pending").upper()
+                            self._label(
+                                line, state,
+                                self.ACCENTS[0] if state == "APPROVED" else self.AMBER,
+                                9, True,
+                            ).pack(side="right", padx=5)
+                            self._button(
+                                line, "DOWN ✓" if rating == -1 else "DOWN",
+                                lambda cid=candidate_id: self._poc_fleet_vote(cid, -1),
+                                rating == -1,
+                            ).pack(side="right", padx=3)
+                            self._button(
+                                line, "UP ✓" if rating == 1 else "UP",
+                                lambda cid=candidate_id: self._poc_fleet_vote(cid, 1),
+                                rating == 1,
+                            ).pack(side="right")
                 if campaigns:
                     campaign = campaigns[0]
                     self.poc_fleet_live_state.configure(

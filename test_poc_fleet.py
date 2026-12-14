@@ -6,7 +6,8 @@ import time
 import unittest
 from pathlib import Path
 
-from poc_fleet import CodexCLIProvider, FleetConfig, FleetRunner, FleetStore, FleetSupervisor, fingerprint
+from poc_fleet import (CodexCLIProvider, FleetConfig, FleetRunner, FleetStore,
+                       FleetSupervisor, candidate_review, fingerprint)
 
 
 def candidate(name="alpha", mechanism="nested VMX recovery path"):
@@ -140,10 +141,12 @@ class POCFleetTests(unittest.TestCase):
     def test_supervisor_is_resumable_and_globally_budgeted(self):
         config = self.config(workers=8, budget_usd=.2, input_reserve_tokens=512)
         result = FleetSupervisor(self.store, FakeProvider(), parallelism=4).run(
-            config, target_unique=100, batch_jobs=100, max_campaigns=2, total_budget_usd=.3)
+            config, target_unique=100, batch_jobs=100, max_campaigns=2,
+            total_budget_usd=.3, auto_review=True)
         self.assertGreater(result["new_unique"], 0)
         self.assertLessEqual(result["reserved_usd_upper_bound"], .3)
         self.assertTrue(result["generation_only"])
+        self.assertEqual(self.store.summary()["pending"], 0)
 
     def test_validation_claim_requires_individual_approval_and_is_single_use(self):
         campaign = self.store.create_campaign(self.config(workers=1), jobs=1)
@@ -163,6 +166,23 @@ class POCFleetTests(unittest.TestCase):
         left, right = candidate(), candidate()
         right["title"] = "Completely different prose"
         self.assertEqual(fingerprint(left), fingerprint(right))
+
+    def test_fail_closed_auto_review_separates_rating_from_execution(self):
+        good = candidate(mechanism="nested VMX recovery path with bounded state transition accounting")
+        self.assertTrue(candidate_review(good)["approved"])
+        bad = candidate()
+        bad["stop_condition"] = "keep running"
+        bad["mechanism"] = "guaranteed escape"
+        review = candidate_review(bad)
+        self.assertFalse(review["approved"])
+        self.assertEqual(review["rating"], -1)
+
+        campaign = self.store.create_campaign(self.config(workers=1), jobs=1)
+        self.store.start(campaign)
+        job = self.store.claim_job(campaign, "one")
+        self.store.accept_candidate(campaign, job["id"], good, .88)
+        result = self.store.auto_review_pending()
+        self.assertEqual(result, {"reviewed": 1, "approved": 1, "rejected": 0})
 
     def test_codex_cli_provider_uses_jsonl_without_shell_or_api_key(self):
         executable = Path(self.temp.name) / "codex-fake"

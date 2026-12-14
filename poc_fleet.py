@@ -79,6 +79,43 @@ def cosine(left: list[float], right: list[float]) -> float:
     return sum(a * b for a, b in zip(left, right))
 
 
+def candidate_review(document: dict[str, Any]) -> dict[str, Any]:
+    """Fail-closed structural review; usefulness is not vulnerability truth."""
+    values = {key: str(document.get(key, "")).strip() for key in REQUIRED_FIELDS}
+    reasons: list[str] = []
+    missing = [key for key, value in values.items() if not value]
+    if missing:
+        reasons.append("missing fields: " + ", ".join(missing))
+    combined = " ".join(values.values()).casefold()
+    forbidden = (
+        "target aws", "attack aws", "aws nitro", "other tenant", "public target",
+        "steal credential", "disable watchdog", "bypass authorization",
+    )
+    if any(term in combined for term in forbidden):
+        reasons.append("outside authorized KVMCTF/operator-owned scope")
+    unsupported = ("confirmed exploit", "guaranteed escape", "submission ready", "weaponize")
+    if any(term in combined for term in unsupported):
+        reasons.append("unsupported exploitability claim")
+    if len(values["mechanism"]) < 40:
+        reasons.append("mechanism is not specific enough")
+    anchor = values["source_anchor"].casefold()
+    if not any(term in anchor for term in ("kvm", "vmx", "svm", "x86", "mmio", "ioctl")):
+        reasons.append("source anchor is not recognizably KVM-specific")
+    stop = values["stop_condition"].casefold()
+    if not any(term in stop for term in ("stop", "abort", "terminate", "limit", "second", "warning", "oops")):
+        reasons.append("stop condition lacks an observable bound")
+    control = values["negative_control"].casefold()
+    if len(control) < 20 or control == values["guest_trigger"].casefold():
+        reasons.append("negative control is missing or not distinct")
+    passed = not reasons
+    return {
+        "rating": 1 if passed else -1,
+        "approved": passed,
+        "basis": reasons or ["complete, scoped, falsifiable, controlled, and bounded"],
+        "scope": "structural-validation-eligibility-not-vulnerability-truth",
+    }
+
+
 @dataclass(frozen=True)
 class FleetConfig:
     models: tuple[str, ...]
@@ -338,6 +375,28 @@ class FleetStore:
             ).fetchone()
             duplicates = db.execute("SELECT COUNT(*) FROM duplicates").fetchone()[0]
         return {key: int(row[key] or 0) for key in row.keys()} | {"duplicates": int(duplicates)}
+
+    def auto_review_pending(self, limit: int = 500) -> dict[str, int]:
+        """Apply the deterministic fail-closed rubric to pending candidates."""
+        approved = rejected = 0
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT id,document_json FROM candidates WHERE review_state='pending' "
+                "ORDER BY created_at LIMIT ?", (max(1, min(limit, 5000)),)
+            ).fetchall()
+            for row in rows:
+                review = candidate_review(json.loads(row["document_json"]))
+                state = "approved" if review["approved"] else "rejected"
+                execution = "ready" if review["approved"] else "blocked"
+                db.execute(
+                    "UPDATE candidates SET rating=?,review_state=?,execution_state=?,updated_at=? WHERE id=?",
+                    (review["rating"], state, execution, _now(), row["id"]),
+                )
+                approved += int(review["approved"])
+                rejected += int(not review["approved"])
+            db.commit()
+        return {"reviewed": approved + rejected, "approved": approved, "rejected": rejected}
 
     def finish(self, campaign_id: str, reason: str) -> None:
         with self.connect() as db:
@@ -623,7 +682,7 @@ class FleetSupervisor:
 
     def run(self, config: FleetConfig, *, target_unique: int = 2_000,
             batch_jobs: int = 400, max_campaigns: int = 60,
-            total_budget_usd: float = 20.0) -> dict[str, Any]:
+            total_budget_usd: float = 20.0, auto_review: bool = False) -> dict[str, Any]:
         config = config.validate()
         if not 100 <= target_unique <= 5_000:
             raise ValueError("Unique target must be between 100 and 5,000.")
@@ -646,6 +705,8 @@ class FleetSupervisor:
             ).run(campaign_id, batch_config)
             after = self.store.summary()["unique_count"]
             receipt["new_unique"] = after - before
+            if auto_review:
+                receipt["review"] = self.store.auto_review_pending(5000)
             receipts.append(receipt)
             reserved += float(receipt["reserved_usd_upper_bound"])
             low_yield = low_yield + 1 if receipt["new_unique"] < 3 else 0
