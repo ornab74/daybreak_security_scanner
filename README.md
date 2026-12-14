@@ -1440,6 +1440,10 @@ python workflow_catalog.py import aws_kvm_workflow.py --mission kvmctf \
 python workflow_catalog.py search "nested VMX event state" --mission kvmctf
 ```
 
+Orchestra also has **Workflow Catalog** beside reusable harness specs. It can
+import a `.py` reference, search one mission, inspect metadata, and display
+source explicitly by ID.
+
 Use another mission slug and `--runtime docker` for Docker-based workflows.
 The exact SQLite vector index contains only opaque IDs and keyed vectors;
 source, titles, tags, and review status stay AES-GCM encrypted in the vault.
