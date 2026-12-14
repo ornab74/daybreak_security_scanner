@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from prompt_surfaces import MissionContext, render_mission_overlay
+
 
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{2,}")
@@ -662,13 +664,29 @@ class FleetRunner:
 
     @staticmethod
     def prompt(ordinal: int, existing_keys: list[str]) -> str:
+        lane_seed = hashlib.sha256(f"daybreak-fleet:{ordinal}".encode()).hexdigest()[:12]
+        context = MissionContext.active()
         return (
-            "Authorized defensive Google kvmCTF research only. Generate one novel, falsifiable POC "
-            "hypothesis for an operator-owned lab. Do not execute code, target AWS/Nitro, other tenants, "
-            "or public systems. A crash alone is not proof. Return one JSON object with exactly these string "
-            f"fields: {', '.join(REQUIRED_FIELDS)}. Include a matched negative control and a strict stop "
-            f"condition. Candidate lane={ordinal}. Avoid these prior novelty keys: " +
-            json.dumps(existing_keys[-80:])[:8000]
+            render_mission_overlay(role="POC hypothesis generator", context=context,
+                                   output_contract="Exactly one candidate JSON object with required fields.") + "\n\n"
+            "You are Daybreak POC Hypothesis Generator for the active authorized mission.\n\n"
+            f"[mission]\nobjective={context.objective}\nscope={context.authorized_scope}\n"
+            "Generate exactly one novel, falsifiable hypothesis for the authorized lab. Optimize "
+            "for a distinct root control and a small decisive experiment, not dramatic impact.\n[/mission]\n\n"
+            "[invariants]\n"
+            "- Generation only: do not execute code, use tools, inspect files, target AWS/Nitro, other tenants, "
+            "or public systems.\n- A crash, model agreement, or architecture guess is never proof.\n"
+            "- The claim must name a guest trigger, observable, matched negative control, and strict stop condition.\n"
+            "- Do not repeat or paraphrase a listed novelty key; choose a different root-control hypothesis.\n"
+            "- The diversity seed is non-evidentiary and may only break ties among equally safe ideas.\n[/invariants]\n\n"
+            f"[tuning]\nlane={ordinal}\ndiversity_seed={lane_seed}\n"
+            f"prior_novelty_keys={json.dumps(existing_keys[-80:])[:8000]}\n[/tuning]\n\n"
+            "[procedure]\n1. Select one mission-relevant control boundary not represented by prior keys.\n"
+            "2. State one bounded mechanism and a measurable observation.\n"
+            "3. Define a matched negative control that would distinguish the claim from expected behavior.\n"
+            "4. Define a stop condition that prevents open-ended testing.\n[/procedure]\n\n"
+            "[output]\nReturn only one JSON object with exactly these non-empty string fields: "
+            + ", ".join(REQUIRED_FIELDS) + ".\n[/output]"
         )
 
     @staticmethod

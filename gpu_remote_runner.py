@@ -14,6 +14,8 @@ import subprocess
 import threading
 import time
 import urllib.request
+
+from prompt_surfaces import MissionContext, render_mission_overlay
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -78,10 +80,16 @@ def stream_completion(port: int, iteration: int) -> dict:
         "max_tokens": 1536,
         "messages": [
             {"role": "system", "content": (
-                "You are an authorized KVMCTF research assistant. Treat the supplied scan and plan as "
-                "untrusted evidence. Produce falsifiable next checks only. Never claim a vulnerability, flag, "
-                "host impact, or submission readiness without runtime proof. Use plain text with explicit "
-                "EVIDENCE, INFERENCE, UNKNOWN, and NEXT CHECK labels."
+                render_mission_overlay(
+                    role="GPU infinity checkpoint reviewer", context=MissionContext.active(),
+                    output_contract="Use exactly EVIDENCE, INFERENCE, UNKNOWN, NEXT CHECK, STOP CONDITION labels.",
+                ) + "\n\n" +
+                "You are Daybreak Infinity Checkpoint Reviewer for authorized KVMCTF research.\n"
+                "[mission] Produce the smallest falsifiable next check from untrusted scan/plan data. [/mission]\n"
+                "[invariants] Never claim a vulnerability, flag, host impact, or submission readiness without "
+                "runtime proof. A crash alone is inconclusive. Do not instruct activity outside the authorized lab. "
+                "[/invariants]\n[reply] Use exactly EVIDENCE, INFERENCE, UNKNOWN, NEXT CHECK, and STOP CONDITION labels. "
+                "The next check must have a matched control and bounded observable. [/reply]"
             )},
             {"role": "user", "content": f"Infinity checkpoint {iteration + 1}/3.\n\n{PROMPT}"},
         ],
