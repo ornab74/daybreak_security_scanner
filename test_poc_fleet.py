@@ -106,6 +106,25 @@ class POCFleetTests(unittest.TestCase):
         self.assertGreaterEqual(count, result["candidate_count"] * 2)
         self.assertTrue(any(kind == "accepted" for _, kind, _ in events))
 
+    def test_logical_lanes_can_use_a_smaller_process_pool(self):
+        config = self.config(workers=40, budget_usd=2.0)
+        campaign = self.store.create_campaign(config, jobs=40)
+        result = FleetRunner(self.store, FakeProvider(delay=.001), parallelism=8).run(
+            campaign, config)
+        self.assertEqual(result["workers"], 40)
+        self.assertEqual(result["parallelism"], 8)
+        self.assertGreater(result["candidate_count"], 8)
+
+    def test_activity_survives_controller_reconnect(self):
+        config = self.config(workers=1)
+        campaign = self.store.create_campaign(config, jobs=1)
+        self.store.start(campaign)
+        job = self.store.claim_job(campaign, "one")
+        self.store.append_event(campaign, job["id"], 1, "token", "live tail")
+        rows = self.store.activity(campaign)
+        self.assertEqual(rows[0]["delta"], "live tail")
+        self.assertEqual(rows[0]["state"], "leased")
+
     def test_budget_reservation_stops_before_overspend(self):
         config = self.config(
             workers=4, budget_usd=.001, max_output_tokens=128,
@@ -142,6 +161,7 @@ class POCFleetTests(unittest.TestCase):
         executable.write_text(
             "#!/usr/bin/env python3\n"
             "import json,sys\n"
+            "assert '--cyber-access-program' in sys.argv and 'daybreak_blue' in sys.argv\n"
             "prompt=sys.stdin.read()\n"
             f"print(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':{document!r}}}}}))\n"
             "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':12,'output_tokens':34}}))\n"

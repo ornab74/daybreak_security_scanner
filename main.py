@@ -3333,6 +3333,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 up.pack(side="right", padx=(0, 5))
                 self.orchestra_feedback_buttons[role] = {"up": up, "down": down}
 
+            self._poc_fleet_live_panel(panel)
+
             result = self._row(panel, 10)
             result.columnconfigure(0, weight=1)
             result.columnconfigure(1, weight=0)
@@ -3354,6 +3356,82 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.orchestra_output.insert("1.0", "Run the exchange to populate the model transcript and gradient surface.")
                 self._draw_orchestra_surface({})
             self.orchestra_output.configure(state="disabled")
+
+        def _poc_fleet_live_panel(self, parent):
+            """Reconnectable SQLite view over concurrent POC worker streams."""
+            frame = tk.Frame(parent, bg="#101a28", highlightthickness=1,
+                             highlightbackground=self.EDGE, padx=10, pady=9)
+            frame.pack(fill="x", pady=(10, 0))
+            head = self._row(frame)
+            self._label(head, "POC FLEET · LIVE WORKER STREAMS", self.ACCENTS[2], 12, True).pack(side="left")
+            self.poc_fleet_live_state = self._label(head, "DISCONNECTED", self.MUTED, 10, True)
+            self.poc_fleet_live_state.pack(side="left", padx=10)
+            self._button(
+                head, "OPEN FULL APPROVAL QUEUE",
+                lambda: self.winfo_toplevel().show("BountySubmission", 0),
+            ).pack(side="right")
+            self._label(
+                frame,
+                "Thumbs measure usefulness. APPROVE is a separate per-candidate validation gate; neither control runs AWS.",
+                self.MUTED, 10, wraplength=820,
+            ).pack(anchor="w", pady=(4, 7))
+            self.poc_fleet_live_rows = tk.Frame(frame, bg=frame["bg"])
+            self.poc_fleet_live_rows.pack(fill="x")
+            self.after(250, self._poll_poc_fleet_live)
+
+        def _poc_fleet_vote(self, candidate_id, rating):
+            try:
+                self._poc_fleet_store.vote(candidate_id, rating)
+                self.notify("Recorded POC usefulness feedback")
+            except Exception as exc:
+                self.notify(f"POC feedback failed: {str(exc)[:180]}")
+
+        def _poc_fleet_approve(self, candidate_id, selected):
+            try:
+                self._poc_fleet_store.review(candidate_id, bool(selected.get()))
+                self.notify("Saved POC approval state; no validation was executed")
+            except Exception as exc:
+                self.notify(f"POC approval failed: {str(exc)[:180]}")
+
+        def _poll_poc_fleet_live(self):
+            try:
+                from bounty_workspace import BountyStore
+                from poc_fleet import FleetStore
+                if not hasattr(self, "_poc_fleet_store"):
+                    self._poc_fleet_store = FleetStore(BountyStore().data_dir / "poc-fleet.sqlite3")
+                campaigns = self._poc_fleet_store.campaigns(1)
+                rows = self._poc_fleet_store.activity(campaigns[0]["id"], 12) if campaigns else []
+                for child in self.poc_fleet_live_rows.winfo_children():
+                    child.destroy()
+                if not rows:
+                    self._label(self.poc_fleet_live_rows, "No persisted worker events yet.", self.MUTED, 10).pack(anchor="w")
+                for row in rows[:8]:
+                    line = tk.Frame(self.poc_fleet_live_rows, bg=self.BG, padx=7, pady=5)
+                    line.pack(fill="x", pady=2)
+                    self._label(line, f"L{row['ordinal']:03d} · {row['state']}", self.ACCENTS[2], 10, True).pack(side="left")
+                    tail = str(row.get("delta") or row.get("title") or "awaiting output").replace("\n", " ")[:180]
+                    self._label(line, tail, self.FG, 10, wraplength=500).pack(side="left", padx=8)
+                    candidate_id = row.get("candidate_id")
+                    if candidate_id:
+                        selected = tk.BooleanVar(value=row.get("review_state") == "approved")
+                        tk.Checkbutton(
+                            line, text="APPROVE", variable=selected, bg=line["bg"], fg=self.ACCENTS[0],
+                            selectcolor=self.PANEL, activebackground=line["bg"], activeforeground=self.ACCENTS[0],
+                            command=lambda cid=candidate_id, value=selected: self._poc_fleet_approve(cid, value),
+                        ).pack(side="right")
+                        self._button(line, "DOWN", lambda cid=candidate_id: self._poc_fleet_vote(cid, -1)).pack(side="right", padx=3)
+                        self._button(line, "UP", lambda cid=candidate_id: self._poc_fleet_vote(cid, 1), True).pack(side="right")
+                if campaigns:
+                    campaign = campaigns[0]
+                    self.poc_fleet_live_state.configure(
+                        text=f"{campaign['state'].upper()} · {campaign['id']}",
+                        fg=self.ACCENTS[0] if campaign["state"] == "running" else self.MUTED,
+                    )
+            except Exception as exc:
+                if hasattr(self, "poc_fleet_live_state"):
+                    self.poc_fleet_live_state.configure(text=f"UNAVAILABLE · {str(exc)[:100]}", fg=self.AMBER)
+            if self.winfo_exists():
+                self.after(750, self._poll_poc_fleet_live)
 
         def _replace_model_stream(self, role, text):
             box = self.orchestra_streams.get(role)
