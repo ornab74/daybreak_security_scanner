@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 
-from poc_fleet import CodexCLIProvider, FleetConfig, FleetRunner, FleetStore, fingerprint
+from poc_fleet import CodexCLIProvider, FleetConfig, FleetRunner, FleetStore, FleetSupervisor, fingerprint
 
 
 def candidate(name="alpha", mechanism="nested VMX recovery path"):
@@ -124,6 +124,7 @@ class POCFleetTests(unittest.TestCase):
         rows = self.store.activity(campaign)
         self.assertEqual(rows[0]["delta"], "live tail")
         self.assertEqual(rows[0]["state"], "leased")
+        self.assertEqual(self.store.summary()["total"], 0)
 
     def test_budget_reservation_stops_before_overspend(self):
         config = self.config(
@@ -135,6 +136,14 @@ class POCFleetTests(unittest.TestCase):
         result = FleetRunner(self.store, provider).run(campaign, config)
         self.assertLessEqual(result["reserved_usd_upper_bound"], config.budget_usd)
         self.assertLess(provider.calls, 100)
+
+    def test_supervisor_is_resumable_and_globally_budgeted(self):
+        config = self.config(workers=8, budget_usd=.2, input_reserve_tokens=512)
+        result = FleetSupervisor(self.store, FakeProvider(), parallelism=4).run(
+            config, target_unique=100, batch_jobs=100, max_campaigns=2, total_budget_usd=.3)
+        self.assertGreater(result["new_unique"], 0)
+        self.assertLessEqual(result["reserved_usd_upper_bound"], .3)
+        self.assertTrue(result["generation_only"])
 
     def test_validation_claim_requires_individual_approval_and_is_single_use(self):
         campaign = self.store.create_campaign(self.config(workers=1), jobs=1)
