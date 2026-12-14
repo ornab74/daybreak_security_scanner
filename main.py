@@ -3412,6 +3412,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             ).pack(anchor="w", pady=(4, 7))
             self.aws_validation_summary = self._label(frame, "Loading validation queue…", self.FG, 10)
             self.aws_validation_summary.pack(anchor="w")
+            self.aws_validation_workers = self._label(
+                frame,
+                "CODEX WORKERS · lane A standby · lane B standby",
+                self.ACCENTS[2], 10, True,
+            )
+            self.aws_validation_workers.pack(anchor="w", pady=(3, 0))
             queue = tk.Frame(frame, bg=frame["bg"])
             queue.pack(fill="x", pady=(5, 0))
             self.aws_validation_canvas = tk.Canvas(
@@ -3498,6 +3504,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 data_dir = BountyStore().data_dir
                 planner = ValidationPlanner(FleetStore(data_dir / "poc-fleet.sqlite3"))
                 cases = planner.top_cases(50)
+                queue_state = planner.queue_snapshot(event_limit=30)
+                queue_leases = queue_state["active"]
                 receipt_dir = data_dir / "aws-kvm"
                 live_states = []
                 live_paths = sorted(
@@ -3523,6 +3531,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 live = bool(active_states)
                 stage = str(live_state.get("workload") or latest.get("workload") or markers.get("workload") or "no AWS run")
                 status = f"RUNNING {len(active_states)}" if live else "IDLE"
+                if queue_leases and not live:
+                    status = f"PREPARING {len(queue_leases)}"
                 if result and not live:
                     status = "INFRA PASS" if result.get("passed") else "INCONCLUSIVE"
                 self.aws_validation_state.configure(
@@ -3530,6 +3540,21 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     fg=self.ACCENTS[0] if status == "INFRA PASS" else self.AMBER if status != "IDLE" else self.MUTED,
                 )
                 metrics = planner.metrics()
+                lease_by_owner = {str(item.get("owner")): item for item in queue_leases}
+                worker_parts = []
+                for lane in ("lane-a", "lane-b"):
+                    lease = lease_by_owner.get(lane)
+                    if lease:
+                        worker_parts.append(
+                            f"{lane.upper()} {lease.get('phase', 'working')} · "
+                            f"{lease.get('representative_id', '')}"
+                        )
+                    else:
+                        worker_parts.append(f"{lane.upper()} standby")
+                self.aws_validation_workers.configure(text=(
+                    "CODEX · gpt-5.6-luna · reasoning low · Daybreak Blue · "
+                    + " · ".join(worker_parts)
+                ))
                 self.aws_validation_summary.configure(text=(
                     f"{metrics['root_cause_clusters']} root-cause clusters · "
                     f"{metrics['executed_cases']} exploratory/executed · "
@@ -3550,6 +3575,13 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"{str(item.get('console_tail') or 'Waiting for console output…')[-6000:]}"
                     for item in log_states
                 )
+                queue_text = "\n".join(
+                    f"[QUEUE {event.get('phase', 'unknown')}] {event.get('kind', 'event')} · "
+                    f"{event.get('case_id', '')} · {str(event.get('detail') or '')[:500]}"
+                    for event in queue_state["events"][:12]
+                )
+                if queue_text:
+                    log_text = (queue_text + "\n\n" + log_text).strip()
                 self.aws_validation_log.configure(state="normal")
                 self.aws_validation_log.delete("1.0", "end")
                 self.aws_validation_log.insert("1.0", log_text)
