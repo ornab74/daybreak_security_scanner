@@ -49,7 +49,7 @@ credentials.*
 # Daybreak local vault, GUI state, and generated workspaces
 .daybreak-runtime/
 .daybreak-gui-home/
-*.studio.json
+*.studio*.json
 autosave*.json
 
 # Generated Daybreak reports
@@ -75,7 +75,23 @@ daybreak-report.*
 .DS_Store
 Thumbs.db
 Desktop.ini
-daybreak.studio3.json
 
-# Generated POC harnesses
+# Local-only source, research material, and generated checks.
 poc_harnesses/
+managed_repairs/*.sh
+docs/demo/
+docs/CHECKPOINT-*
+docs/aws-*
+docs/kvm-*
+docs/warm-*
+docs/*POC*
+kvm*.py
+aws_*.py
+managed_*.py
+warm_node_*.py
+harness_*.py
+reviewed_harness*.py
+stage_*.py
+daybreak_core/stage_*.py
+test_*.py
+private_test_support.py

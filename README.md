@@ -43,6 +43,14 @@ package enables encrypted project backups. You can also open Studio from the
 Studio works with saved assessments and estimates GPU requirements locally.
 It does not contact a provider, execute supplied artifacts or validate exploits.
 
+### Unified interface
+
+The unified desktop has eleven numbered sections. Mission screenshots are
+private artifacts in the encrypted local vault. This public sample shows only
+synthetic review data:
+
+[![Synthetic Review Atlas sample](docs/review-atlas.png)](docs/review-atlas.png)
+
 1. **Try the sample.** Rotate the terrain, switch to Coverage, and press Play.
    The two states in the sample are synthetic. Opening your own report replaces
    the sample.
@@ -150,9 +158,10 @@ aggregate counts and equally weighted file averages. It omits paths, review
 notes and record IDs and has no scripts or external loads.
 
 These commands work without a graphical display when Python has Tk installed.
-Use a new output filename for each command. Without an input, the first command
-recreates the [sample SVG](docs/review-atlas.svg). For encrypted projects, unlock the
-workspace in Studio and export from Reports.
+The SVG label becomes an encrypted vault artifact and the command prints its
+`vault:studio-exports:<id>` reference. Without an input, the first command uses
+the same synthetic data as the [sample SVG](docs/review-atlas.svg). For saved
+projects, open the encrypted workspace in Studio and use Reports.
 
 ```bash
 python3 main.py --studio --atlas-svg example.svg
@@ -558,31 +567,26 @@ single uncompressed checkpoint is limited to 48 MiB. The app can read earlier
 Studio v1 project files. Count-only milestones from that version support comparison,
 without full state restoration.
 
-Optional encryption uses AES-GCM with a passphrase of at least 12 characters.
-If required, install `cryptography` in the Python environment you use to run
-Studio. **Settings → Enable encrypted autosave** asks for a passphrase and a
-new filename. The app keeps that passphrase in memory while autosave is active.
-Saved actions and changed checkpoints replace the latest copy. Keep independent
-backups. If an automatic output file changes outside Studio, automatic output
-stops and a running session pauses. Choose a fresh filename to enable it again.
-Opening a project clears both automatic output destinations.
+**Save to vault** stores project versions as chunked AES-GCM rows in the local
+SQLite vault. **Open vault** lists recent saved projects, and **Import old
+project** reads a legacy file and immediately stores the decoded project in
+the vault. **Settings → Enable vault autosave** writes a new encrypted version
+after saved edits and changed checkpoints. Opening another project stops its
+automatic updates. Review exports and Orchestra exchanges are also kept in
+the vault; the GUI opens a decrypted, copyable preview without writing a file.
+Back up the vault and its master key together. Original legacy files and other
+pre-existing plaintext copies require separate cleanup.
 
-Plaintext autosaves, unencrypted projects and exported milestones contain
-review data. A passphrase on a manual backup does not encrypt other exports.
-Progress HTML contains unencrypted totals. Check text for sensitive details
-before sharing. Keep original evidence files and trusted digests separately.
-
-### Receipts and built-in checks
+### Receipts
 
 The standalone receipt command records the file size, SHA-256 and 1 MiB block
-hashes for an existing report and optional tests and review notes. It refuses to
-overwrite an existing receipt. Supply the same roles on both commands.
+hashes for an existing report and optional tests and review notes. Creation
+saves an encrypted receipt and prints its vault reference. Supply the same roles
+on both commands. The check command can also read an existing legacy file.
 
 ```bash
-python3 main.py --receipt create receipt.json --report report.json --tests results.xml --review notes.md
-python3 main.py --receipt check receipt.json --report report.json --tests results.xml --review notes.md --page 1
-python3 main.py --studio --self-test
-python3 main.py --studio --capsule studio-checks.zip
+receipt_ref=$(python3 main.py --receipt create receipt.json --report report.json --tests results.xml --review notes.md)
+python3 main.py --receipt check "$receipt_ref" --report report.json --tests results.xml --review notes.md --page 1
 ```
 
 A receipt check covers all bytes even when showing one page. Exit codes are 0
@@ -591,13 +595,8 @@ receipt export is a separate index format. A digest confirms byte consistency
 with the reference. It cannot establish that tests passed or that a reported
 issue is valid.
 
-The self-test uses synthetic inputs and needs Tk installed but no graphical
-display. If a window cannot open, check that the same interpreter can open
-`python3 -m tkinter` on your desktop. On a machine without a desktop, use
-`--self-test` or `--atlas-svg` to check the installation. The capsule contains a manifest with the source digest and version
-information, plus standard output and error logs. It only runs the built-in
-review checks. The temporary directory is a working directory, not a sandbox.
-Use a fresh ZIP filename each time.
+If a window cannot open, check that the same interpreter can open
+`python3 -m tkinter` on your desktop.
 
 ## Existing scanner interfaces
 
@@ -615,19 +614,20 @@ python3 main.py --list-engines
 python3 main.py --list-ideas
 ```
 
-- `--cli` provides stable output, atomic report writes, baselines, engine filters,
+- `--cli` provides stable output, encrypted report and baseline artifacts, engine filters,
   concurrency controls, and CI exit gates. Omitting a mode remains a backwards-
-  compatible alias for CLI mode.
+  compatible alias for CLI mode. `--output` is a vault label; the command prints
+  an artifact reference and does not create a file at that path.
 - `--tui` opens an interactive dashboard with severity counts, keyboard navigation,
   responsive finding details, redacted source context, live rescans, severity and
   confidence filters, text search, three sort modes, baseline visibility, and
-  timestamped JSON/SARIF export. Press `?` inside it for help.
+  timestamped JSON/SARIF vault export. Press `?` inside it for help.
 - `--gui` launches one unified green Operations shell. The former standalone
   workbench is embedded there, so Command Center, **Local Super Scan**, KVMCTF
   Lab, Vector Workbench, credentials, providers, and the Gradient Atlas no
   longer open competing blue/green applications. **Self-scan Daybreak →
   Gradient Atlas** runs the same 14 deterministic engines as CLI/TUI without
-  transmitting source, writes a local review artifact, and opens that evidence
+  transmitting source, saves an encrypted review artifact, and opens that evidence
   in the Atlas in the same window. A clean scan is represented as coverage
   evidence rather than fabricated findings or proof that no vulnerability
   exists.
@@ -1121,7 +1121,7 @@ cancels queued work without waiting, and interrupts retry backoff.
 
 ## Cross-platform builds
 
-`.github/workflows/build.yml` runs the test suite on Python 3.11–3.13, then produces a
+`.github/workflows/build.yml` checks the publication boundary and produces a
 single unified `DaybreakScanner` executable for Windows x86-64, Linux x86-64, macOS
 Apple Silicon, and macOS Intel. Each artifact supports `--cli`, `--tui`, and `--gui` and
 is retained by GitHub Actions for 14 days. Tagged builds run the same hardened pipeline.
@@ -1140,9 +1140,12 @@ Reports support text, JSON, SARIF 2.1.0, and standalone HTML. Stable finding
 fingerprints make accepted-risk baselines reproducible:
 
 ```bash
-python3 main.py --cli . --write-baseline .daybreak-baseline.json
-python3 main.py --cli . --baseline .daybreak-baseline.json
+python3 main.py --cli . --write-baseline daybreak-baseline.json
+python3 main.py --cli . --baseline-vault vault:scanner-exports:<id>
 ```
+
+Use the reference printed by the first command in place of the example
+`vault:scanner-exports:<id>`. `--baseline` still imports an existing JSON file.
 
 Use `# daybreak: ignore` on a line for a narrow, reviewable local suppression.
 Run `python3 main.py --help` for engine selection, concurrency, file limits, and
@@ -1322,10 +1325,11 @@ authentication, billing, permission, and invalid-request failures remain visible
 The unified `main.py --gui` application includes a **BountySubmission** page for
 HackerOne/Bugcrowd read-only synchronization, engagement and scope ledgers, run
 surfaces, report drafts, a report library, bounded context retrieval, and a
-chromographic memory view. CLI and GUI use the same revisioned SQLite store, so
-CLI changes appear in the open dashboard automatically. LanceDB provides the
-rebuildable vector index and falls back safely to lexical retrieval when its
-native backend is unavailable. See [the BountySubmission guide](docs/bounty-submission.md).
+chromographic memory view. CLI and GUI use the same revisioned SQLite index,
+so CLI changes appear in the open dashboard automatically. Report, scope, and
+memory text resides in the local AES-GCM vault; retrieval ranks authenticated
+cards in memory without a plaintext search index. See [the BountySubmission
+guide](docs/bounty-submission.md).
 
 ## KVMCTF Lab
 
@@ -1401,6 +1405,13 @@ Verified PoCs appear as mint satellite diamonds, while unhashed experiments
 remain cyan. A falsifying edge is allowed to collapse downstream reasoning but
 never deletes the underlying records or receipts.
 
+The adjacent **Vector Workbench** narrows a promising source path through six
+evidence gates: guest reachability, the closest control, trigger construction,
+host signal, upstream-mainline reproduction, and a final decision. Candidate
+source, proof ladders, controls, and receipts are stored in the local encrypted
+vault. **Open Candidate Atlas** loads those records when available; the public
+repository contains no built-in candidate or claim of vulnerability.
+
 Configure these as Codex Cloud HTTP secrets, each limited to its named domain:
 
 - `DIGITAL_OCEAN_PAT` → `api.digitalocean.com`
@@ -1413,6 +1424,26 @@ and region as one AES-GCM encrypted record. Prefer short-lived IAM Identity
 Center or STS credentials, never the root user. **Check connections** calls
 only STS `GetCallerIdentity`; AWS resource creation is intentionally absent
 until identity, cost, and testing-policy boundaries have been reviewed.
+
+For KVM work, use only an EC2 instance with AWS's documented nested-
+virtualization feature enabled and treat that customer instance as the complete
+testing boundary. Instance selection, quotas, price, and lifecycle limits are
+checked against live AWS metadata before each bounded launch. Do not target
+Nitro or AWS's underlying virtualization layer, and do not run unbounded
+resource-exhaustion experiments. Lab workflows and prior receipts remain in
+the local encrypted vault.
+
+Daybreak uses explicit SigV4 over the shared `httpx` transport rather than
+Boto3. Supported local-process variables are `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, and `AWS_REGION`. Prefer the GUI's
+**Settings → Service credentials → AWS Identity** fields because they encrypt
+the complete temporary credential set in the local vault. A least-authority
+Identity Center permission set should allow read-only EC2 discovery plus
+tag-constrained `RunInstances`, lifecycle actions, and `CreateTags` only for
+Daybreak-owned instances; do not use the root user or an unrestricted IAM key.
+Review the private policy template, region, instance-type allowlist, quotas,
+and promotional-credit eligibility in your account before attaching a
+permission set.
 
 The same credentials hub includes read-only HackerOne and Bugcrowd connectors.
 HackerOne uses `HACKERONE_API_IDENTIFIER` and `HACKERONE_API_TOKEN`; Bugcrowd
@@ -1434,10 +1465,10 @@ the operator can verify migration before any cleanup.
 Reusable Python lab workflows can be imported into the same encrypted vault:
 
 ```bash
-python workflow_catalog.py import aws_kvm_workflow.py --mission kvmctf \
-  --title "AWS KVM workflow" --purpose "Bounded AWS KVM lab control" \
-  --runtime aws --tag kvm --tag nested-virtualization
-python workflow_catalog.py search "nested VMX event state" --mission kvmctf
+python workflow_catalog.py import /path/to/local/workflow.py --mission local-lab \
+  --title "Lab workflow" --purpose "Bounded local lab control" \
+  --runtime local --tag lab
+python workflow_catalog.py search "lab workflow" --mission local-lab
 ```
 
 Orchestra also has **Workflow Catalog** beside reusable harness specs. It can

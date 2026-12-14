@@ -2,11 +2,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["status", "diagnosis", "script_path", "checks", "stop_condition", "summary"],
+  "required": ["status", "diagnosis", "script_text", "checks", "stop_condition", "summary"],
   "properties": {
     "status": {"type": "string", "enum": ["retry", "blocked", "failed"]},
     "diagnosis": {"type": "string", "maxLength": 400},
-    "script_path": {"type": "string", "maxLength": 240},
+    "script_text": {"type": "string", "maxLength": 32000},
     "checks": {"type": "array", "items": {"type": "string"}},
     "stop_condition": {"type": "string", "maxLength": 240},
     "summary": {"type": "string", "maxLength": 180}

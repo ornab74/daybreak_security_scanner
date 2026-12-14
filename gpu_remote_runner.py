@@ -14,23 +14,25 @@ import subprocess
 import threading
 import time
 import urllib.request
+from collections import deque
 
-from prompt_surfaces import MissionContext, render_mission_overlay
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path("/var/lib/daybreak-gpu")
-EVENTS = ROOT / "events.ndjson"
-RECEIPT = ROOT / "receipt.json"
 TOKEN = os.environ["DAYBREAK_STREAM_TOKEN"]
-PROMPT = Path("/etc/daybreak-gpu-prompt.txt").read_text(encoding="utf-8")[:120_000]
+PROMPT_PATH = Path("/etc/daybreak-gpu-prompt.txt")
+PROMPT = PROMPT_PATH.read_text(encoding="utf-8")[:120_000]
+PROMPT_PATH.unlink(missing_ok=True)
 STARTED = time.monotonic()
 MAX_SECONDS = 40 * 60
-MAX_EVENT_BYTES = 2 * 1024 * 1024
+MAX_EVENT_BYTES = 1_800_000
 COMMIT = "b94e62eb831780c9bf7df7a5c0e3e02ab5d08d9a8278923c3a9a4e5059e1bbf6"
 lock = threading.Lock()
 sequence = 0
 event_bytes = 0
+event_rows: deque[tuple[int, dict]] = deque()
+receipt_state: dict | None = None
 done = False
 
 
@@ -38,15 +40,15 @@ def emit(kind: str, text: str = "", **fields) -> None:
     global sequence, event_bytes
     clean = "".join(ch for ch in str(text) if ch in "\n\t" or ord(ch) >= 32)[:16_384]
     with lock:
-        if event_bytes >= MAX_EVENT_BYTES:
-            return
         sequence += 1
         row = {"seq": sequence, "at": time.time(), "kind": kind, "text": clean, **fields}
-        raw = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
-        event_bytes += len(raw.encode())
-        with EVENTS.open("a", encoding="utf-8") as handle:
-            handle.write(raw)
-            handle.flush()
+        size = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode())
+        if size > MAX_EVENT_BYTES:
+            return
+        while event_rows and (event_bytes + size > MAX_EVENT_BYTES or len(event_rows) >= 5000):
+            event_bytes -= event_rows.popleft()[0]
+        event_rows.append((size, row))
+        event_bytes += size
 
 
 def run(command: list[str], *, timeout: int = 1800, env=None) -> str:
@@ -80,11 +82,7 @@ def stream_completion(port: int, iteration: int) -> dict:
         "max_tokens": 1536,
         "messages": [
             {"role": "system", "content": (
-                render_mission_overlay(
-                    role="GPU infinity checkpoint reviewer", context=MissionContext.active(),
-                    output_contract="Use exactly EVIDENCE, INFERENCE, UNKNOWN, NEXT CHECK, STOP CONDITION labels.",
-                ) + "\n\n" +
-                "You are Daybreak Infinity Checkpoint Reviewer for authorized KVMCTF research.\n"
+                "You are Daybreak Infinity Checkpoint Reviewer for the active authorized mission.\n"
                 "[mission] Produce the smallest falsifiable next check from untrusted scan/plan data. [/mission]\n"
                 "[invariants] Never claim a vulnerability, flag, host impact, or submission readiness without "
                 "runtime proof. A crash alone is inconclusive. Do not instruct activity outside the authorized lab. "
@@ -135,7 +133,7 @@ def stream_completion(port: int, iteration: int) -> dict:
 
 
 def worker() -> None:
-    global done
+    global done, receipt_state
     receipt = {"schema": "daybreak.gpu-infinity.v1", "status": "failed",
                "submission_ready": False, "policy_decision": "defer", "checkpoints": []}
     try:
@@ -172,10 +170,9 @@ def worker() -> None:
         emit("error", receipt["error"])
     finally:
         receipt["finished_at"] = time.time()
-        temporary = RECEIPT.with_suffix(".tmp")
-        temporary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, RECEIPT)
-        done = True
+        with lock:
+            receipt_state = receipt
+            done = True
         emit("done", receipt["status"], submission_ready=False, policy_decision="defer")
 
 
@@ -198,19 +195,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 after = max(0, int(parse_qs(parsed.query).get("after", ["0"])[0]))
             except ValueError:
                 after = 0
-            rows = []
-            if EVENTS.is_file():
-                for line in EVENTS.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]:
-                    try:
-                        row = json.loads(line)
-                        if row.get("seq", 0) > after:
-                            rows.append(row)
-                    except ValueError:
-                        pass
-            body = json.dumps({"events": rows, "done": done, "sequence": sequence}).encode()
+            with lock:
+                rows = [row for _, row in event_rows if row["seq"] > after]
+                snapshot_done, snapshot_sequence = done, sequence
+            body = json.dumps({"events": rows, "done": snapshot_done,
+                               "sequence": snapshot_sequence}, ensure_ascii=False).encode()
             content_type = "application/json"
-        elif parsed.path == "/receipt" and RECEIPT.is_file():
-            body = RECEIPT.read_bytes()[:1024 * 1024]
+        elif parsed.path == "/receipt" and receipt_state is not None:
+            with lock:
+                receipt = dict(receipt_state)
+            body = json.dumps(receipt).encode()[:1024 * 1024]
             content_type = "application/json"
         else:
             self.send_response(404); self.end_headers(); return

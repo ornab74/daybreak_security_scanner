@@ -14,6 +14,7 @@ from platformdirs import user_data_dir
 from poc_fleet import FleetStore
 from poc_validation import ValidationPlanner
 from prompt_surfaces import MissionContext, render_validation_lane_prompt
+from agent_context import codex_exec_command, render_context_pack, vector_memory_for_case
 
 
 DEFAULT_DB = Path(user_data_dir("DaybreakSecurityScanner", "Local")) / "poc-fleet.sqlite3"
@@ -56,12 +57,10 @@ def run_worker(*, case_id: str, owner: str, db_path: Path, model: str,
             "existing_state": case["state"],
             "existing_method": case["method"],
             "existing_evidence": json.loads(case["evidence_json"] or "{}"),
-        })
+        }, context_pack=render_context_pack(
+            role="planner", memory=vector_memory_for_case(planner, case)))
     process = subprocess.Popen(
-        [resolve_codex(), "exec", "--json", "--ephemeral", "--model", model,
-         "--config", f'model_reasoning_effort="{reasoning_effort}"',
-         "--cyber-access-program", "daybreak_blue", "--sandbox", "read-only",
-         "--skip-git-repo-check", "-"],
+        codex_exec_command(resolve_codex(), model=model, reasoning=reasoning_effort),
         cwd=Path(__file__).resolve().parent, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         encoding="utf-8", errors="replace", shell=False, start_new_session=True,

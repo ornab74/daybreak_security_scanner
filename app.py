@@ -18,6 +18,9 @@ if (sys.platform.startswith("linux") and _cloud_workspace.is_dir()
         and os.access(_cloud_workspace, os.W_OK)):
     os.environ.setdefault("DAYBREAK_DATA_DIR", str(_cloud_workspace / ".daybreak-runtime"))
 
+from private_poc_loader import install_private_modules, load_private_capability
+install_private_modules()
+
 
 def _prepare_linux_gui_home() -> Path | None:
     """Give CustomTkinter a writable ~/.fonts before it selects a renderer.
@@ -66,6 +69,7 @@ if DrawEngine.preferred_drawing_method == "circle_shapes":
 
 from manifest import build_manifest, infer_project_types, manifest_as_json
 from prompt_surfaces import MissionContext, render_mission_overlay
+from encrypted_json_store import read_json_receipt
 from models import (
     AdvancedDependencyFutureReview,
     DependencyDeepReview,
@@ -96,6 +100,7 @@ from prompts import (
     source_review_prompt,
 )
 from secure_store import (
+    DEFAULT_VAULT_DB,
     SecureStoreError,
     SecureVault,
     forget_aws_credentials,
@@ -128,46 +133,83 @@ from source_review import (
 )
 from http_transport import RetryPolicy, build_httpx_client, retry_call
 from gpu_infinity import (
-    DEFAULT_RECEIPT_PATH as DEFAULT_GPU_RECEIPT_PATH,
+    DEFAULT_RECEIPT_REF as DEFAULT_GPU_RECEIPT_REF,
     GpuInfinityClient,
     atomic_private_json as write_private_gpu_json,
     load_connection as load_gpu_connection,
 )
-from kvmctf_lab import (
-    DEFAULT_EVIDENCE_MANIFEST_PATH,
-    DEFAULT_EVIDENCE_VERIFICATION_PATH,
-    DEFAULT_PREFLIGHT_PATH,
-    DEFAULT_PLAN_PATH,
-    DEFAULT_RECEIPT_PATH,
-    DEFAULT_RESEARCH_ROOT,
-    KVM_VECTOR_CANDIDATES,
-    KVM_RESEARCH_INSTRUCTIONS,
-    AWSClient,
-    BugcrowdClient,
-    DigitalOceanClient,
-    DropletPlan,
-    HackerOneClient,
-    KvmResearchPlan,
-    credential_status,
-    format_plan,
-    format_research_plan,
-    format_vector_candidate,
-    load_kvm_research_plan,
-    research_prompt,
-    write_kvmctf_atlas_report,
-    write_kvm_evidence_manifest,
-    write_kvm_evidence_verification,
-    write_kvm_mission_receipt,
-    write_kvm_preflight,
-    write_kvm_research_plan,
-    write_vector_atlas_report,
-)
+KVM_PRIVATE_AVAILABLE = False
+KVM_PRIVATE_ERROR = "The encrypted KVM lab module is absent from the local vault."
+if DEFAULT_VAULT_DB.is_file():
+    try:
+        private_lab = load_private_capability("lab")
+        for private_name in (
+            "DEFAULT_EVIDENCE_MANIFEST_PATH",
+            "DEFAULT_EVIDENCE_VERIFICATION_PATH",
+            "DEFAULT_PREFLIGHT_PATH",
+            "DEFAULT_PLAN_PATH",
+            "DEFAULT_RECEIPT_PATH",
+            "DEFAULT_RESEARCH_ROOT",
+            "KVM_VECTOR_CANDIDATES",
+            "KVM_RESEARCH_INSTRUCTIONS",
+            "AWSClient",
+            "BugcrowdClient",
+            "DigitalOceanClient",
+            "DropletPlan",
+            "HackerOneClient",
+            "KvmResearchPlan",
+            "credential_status",
+            "format_plan",
+            "format_research_plan",
+            "format_vector_candidate",
+            "kvmctf_atlas_records",
+            "load_kvm_research_plan",
+            "research_prompt",
+            "write_kvm_evidence_manifest",
+            "write_kvm_evidence_verification",
+            "write_kvm_mission_receipt",
+            "write_kvm_preflight",
+            "write_kvm_research_plan",
+        ):
+            globals()[private_name] = getattr(private_lab, private_name)
+        KVM_PRIVATE_AVAILABLE = True
+    except SecureStoreError as exc:
+        if ("absent from the local vault" not in str(exc) and
+                "Local encrypted AWS workflow bundle is unavailable." not in str(exc) and
+                "absent from the encrypted manifest" not in str(exc)):
+            raise
+        KVM_PRIVATE_ERROR = str(exc)
+
+if not KVM_PRIVATE_AVAILABLE:
+    KVM_VECTOR_CANDIDATES = ()
+    KVM_RESEARCH_INSTRUCTIONS = ""
+
+    def credential_status() -> dict[str, bool]:
+        """Keep public Operations credential indicators usable without POC code."""
+        try:
+            provider_ready = ProviderStore().exists()
+        except Exception:
+            provider_ready = False
+        return {
+            "aws": bool(os.getenv("AWS_ACCESS_KEY_ID") and os.getenv("AWS_SECRET_ACCESS_KEY"))
+                   or has_saved_aws_credentials(),
+            "bugcrowd": bool(os.getenv("BUGCROWD_API_TOKEN")) or has_saved_bugcrowd_credentials(),
+            "digitalocean": bool(os.getenv("DIGITAL_OCEAN_PAT")) or has_saved_digitalocean_pat(),
+            "hackerone": bool(os.getenv("HACKERONE_API_IDENTIFIER") and os.getenv("HACKERONE_API_TOKEN"))
+                         or has_saved_hackerone_credentials(),
+            "openai": bool(os.getenv("OPENAI_API_KEY")) or has_saved_key() or provider_ready,
+        }
+
+    def _private_lab_unavailable(*_args, **_kwargs):
+        raise SecureStoreError(KVM_PRIVATE_ERROR)
+
+    AWSClient = BugcrowdClient = DigitalOceanClient = HackerOneClient = _private_lab_unavailable
+    kvmctf_atlas_records = _private_lab_unavailable
 from risk_gate import tune_future_risk
 from main import (
     ENGINE_DESCRIPTIONS,
     SEVERITY_VALUE,
     VERSION as SCANNER_VERSION,
-    atomic_write,
     render_sarif,
     result_document,
     scan as local_security_scan,
@@ -491,6 +533,8 @@ class AppView(ctk.CTkFrame):
 
     @staticmethod
     def _load_saved_kvm_plan():
+        if not KVM_PRIVATE_AVAILABLE:
+            return None
         try:
             return load_kvm_research_plan()
         except (OSError, ValueError):
@@ -510,7 +554,7 @@ class AppView(ctk.CTkFrame):
         brand = ctk.CTkFrame(heading, fg_color="transparent")
         brand.grid(row=0, column=0, sticky="w")
         ctk.CTkLabel(brand, text="DAYBREAK // UNIFIED OPS", font=ctk.CTkFont(size=20, weight="bold"), anchor="w").pack(anchor="w")
-        ctk.CTkLabel(brand, text="Evidence atlas · layered AI review · authorized KVMCTF lab", font=ctk.CTkFont(size=12), anchor="w").pack(anchor="w")
+        ctk.CTkLabel(brand, text="Evidence atlas · layered AI review · authorized research lab", font=ctk.CTkFont(size=12), anchor="w").pack(anchor="w")
         self.key_status = ctk.CTkLabel(heading, text="", corner_radius=10, width=105, height=28)
         self.key_status.grid(row=0, column=1, padx=6)
         ctk.CTkButton(heading, text="Credentials", command=self._open_credentials_settings, width=105, fg_color="transparent", border_width=1).grid(row=0, column=2, padx=4)
@@ -560,10 +604,16 @@ class AppView(ctk.CTkFrame):
         self._build_local_tab(local)
 
         kvm = self.tabs.add("KVMCTF Lab")
-        self._build_kvmctf_tab(kvm)
+        if KVM_PRIVATE_AVAILABLE:
+            self._build_kvmctf_tab(kvm)
+        else:
+            ctk.CTkLabel(kvm, text=KVM_PRIVATE_ERROR, wraplength=640).pack(pady=48)
 
         vectors = self.tabs.add("Vector Workbench")
-        self._build_vector_workbench(vectors)
+        if KVM_PRIVATE_AVAILABLE:
+            self._build_vector_workbench(vectors)
+        else:
+            ctk.CTkLabel(vectors, text=KVM_PRIVATE_ERROR, wraplength=640).pack(pady=48)
 
         studio = self.tabs.add("Review Studio")
         ctk.CTkLabel(studio, text="Daybreak Review Studio",
@@ -670,7 +720,7 @@ class AppView(ctk.CTkFrame):
 
         pipeline = ctk.CTkFrame(parent, corner_radius=12, border_width=1)
         pipeline.grid(row=2, column=1, padx=(4, 8), pady=8, sticky="nsew")
-        ctk.CTkLabel(pipeline, text="KVMCTF RESEARCH PIPELINE",
+        ctk.CTkLabel(pipeline, text="AUTHORIZED RESEARCH PIPELINE",
                      font=ctk.CTkFont(size=14, weight="bold")).pack(
                          anchor="w", padx=14, pady=(12, 8))
         for index, (title, note) in enumerate((
@@ -691,10 +741,11 @@ class AppView(ctk.CTkFrame):
         feed.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(feed, text="OPERATIONS BRIEF", font=ctk.CTkFont(size=13, weight="bold")).grid(
             row=0, column=0, padx=14, pady=(10, 2), sticky="w")
+        mission = MissionContext.active()
         self.command_brief = ctk.CTkLabel(
             feed,
-            text=("Current KVMCTF target: Linux v6.18.54 on Intel Xeon Gold 5222; Debian 12.5 guest "
-                  "with Linux 6.1.0-21. Eligible flaws must reproduce on upstream mainline."),
+            text=(f"Active mission: {mission.objective}\n"
+                  f"Authorized scope: {mission.authorized_scope}"),
             anchor="w", justify="left", wraplength=1020,
         )
         self.command_brief.grid(row=1, column=0, padx=14, pady=(2, 10), sticky="ew")
@@ -870,8 +921,8 @@ class AppView(ctk.CTkFrame):
         ctk.CTkLabel(controls, text="Profile").pack(side="left", padx=(18,4))
         self.local_profile = ctk.StringVar(value="Application source")
         ctk.CTkOptionMenu(controls, values=["Application source","Full repository","CI / infrastructure"], variable=self.local_profile, width=165).pack(side="left",padx=4)
-        ctk.CTkButton(controls, text="Export JSON", width=105, command=lambda: self._export_local("json")).pack(side="right", padx=4)
-        ctk.CTkButton(controls, text="Export SARIF", width=105, command=lambda: self._export_local("sarif")).pack(side="right", padx=4)
+        ctk.CTkButton(controls, text="Save JSON in vault", width=135, command=lambda: self._export_local("json")).pack(side="right", padx=4)
+        ctk.CTkButton(controls, text="Save SARIF in vault", width=135, command=lambda: self._export_local("sarif")).pack(side="right", padx=4)
         self.local_atlas_btn = ctk.CTkButton(
             controls,
             text="Open Gradient Atlas",
@@ -920,7 +971,7 @@ class AppView(ctk.CTkFrame):
                          row=0, column=0, columnspan=2, padx=12, pady=(12, 6), sticky="w")
         ctk.CTkLabel(provision, text="Name").grid(row=1, column=0, padx=12, pady=5, sticky="w")
         self.kvm_name = ctk.CTkEntry(provision)
-        self.kvm_name.insert(0, "daybreak-kvmctf-lab")
+        self.kvm_name.insert(0, "daybreak-research-lab")
         self.kvm_name.grid(row=1, column=1, padx=12, pady=5, sticky="ew")
         ctk.CTkLabel(provision, text="Region").grid(row=2, column=0, padx=12, pady=5, sticky="w")
         self.kvm_region = ctk.StringVar(value="nyc3")
@@ -1772,7 +1823,9 @@ class AppView(ctk.CTkFrame):
                 local_scan=scan_receipt,
                 droplet=self.kvm_active_droplet,
             )
-            document = json.loads(path.read_text(encoding="utf-8"))
+            document = read_json_receipt(path)
+            if not document:
+                raise RuntimeError("Encrypted preflight receipt is unavailable.")
             self.events.put(("kvm_preflight", (path, document)))
         except Exception as exc:
             self.events.put(("kvm_output", "PREFLIGHT FAILED\n" + clean_for_ui(exc, 3000) + "\n"))
@@ -1794,8 +1847,8 @@ class AppView(ctk.CTkFrame):
             self.kvm_output.delete("1.0", "end")
             self.kvm_output.insert(
                 "end",
-                "MISSION RECEIPT EXPORTED\n"
-                f"{path}\n\n"
+                "MISSION RECEIPT SAVED IN VAULT\n"
+                f"Receipt key: {path.name}\n\n"
                 "Secrets and public IP addresses are excluded.\n"
                 "Submission-ready: no\nPolicy decision: defer\n",
             )
@@ -1805,7 +1858,9 @@ class AppView(ctk.CTkFrame):
     def _freeze_kvm_evidence(self):
         try:
             path = write_kvm_evidence_manifest(DEFAULT_EVIDENCE_MANIFEST_PATH)
-            document = json.loads(path.read_text(encoding="utf-8"))
+            document = read_json_receipt(path)
+            if not document:
+                raise RuntimeError("Encrypted evidence manifest is unavailable.")
             self.kvm_summary.configure(
                 text="Evidence integrity manifest frozen; exploit validation gates remain blocked."
             )
@@ -1813,7 +1868,7 @@ class AppView(ctk.CTkFrame):
             self.kvm_output.insert(
                 "end",
                 "EVIDENCE MANIFEST FROZEN\n"
-                f"Artifact: {path}\n"
+                f"Vault receipt: {path.name}\n"
                 f"Artifact count: {len(document.get('artifacts', []))}\n"
                 f"Artifact-set SHA-256: {document.get('artifact_set_sha256', 'unavailable')}\n\n"
                 "Submission-ready: no\nPolicy decision: defer\n"
@@ -1825,10 +1880,12 @@ class AppView(ctk.CTkFrame):
     def _verify_kvm_evidence(self):
         try:
             path = write_kvm_evidence_verification(DEFAULT_EVIDENCE_VERIFICATION_PATH)
-            document = json.loads(path.read_text(encoding="utf-8"))
+            document = read_json_receipt(path)
+            if not document:
+                raise RuntimeError("Encrypted evidence verification is unavailable.")
             lines = [
                 "EVIDENCE INTEGRITY VERIFIED" if document.get("integrity_valid") else "EVIDENCE DRIFT DETECTED",
-                f"Artifact: {path}",
+                f"Vault receipt: {path.name}",
                 f"Manifest set hash: {'valid' if document.get('manifest_set_hash_valid') else 'invalid'}",
                 "",
             ]
@@ -1887,8 +1944,8 @@ class AppView(ctk.CTkFrame):
                         self.events.put(("kvm_stream", f"\n[{prefix}] {text}\n"))
                 if data.get("done"):
                     receipt = client.receipt()
-                    write_private_gpu_json(DEFAULT_GPU_RECEIPT_PATH, receipt)
-                    self.events.put(("kvm_stream", "\nGPU RECEIPT SAVED\n" + str(DEFAULT_GPU_RECEIPT_PATH) + "\n"))
+                    reference = write_private_gpu_json(DEFAULT_GPU_RECEIPT_REF, receipt)
+                    self.events.put(("kvm_stream", "\nGPU RECEIPT SAVED\n" + reference + "\n"))
                     self.events.put((
                         "kvm_summary",
                         f"GPU loop {receipt.get('status', 'unknown')} · {len(receipt.get('checkpoints', []))} checkpoints · submission remains deferred.",
@@ -1958,7 +2015,6 @@ class AppView(ctk.CTkFrame):
             with self.client_lock:
                 self.active_client = client
             plan = client.build_kvmctf_plan(focus)
-            DEFAULT_RESEARCH_ROOT.mkdir(parents=True, exist_ok=True)
             write_kvm_research_plan(plan, DEFAULT_PLAN_PATH)
             write_kvm_mission_receipt(
                 DEFAULT_RECEIPT_PATH,
@@ -1984,16 +2040,15 @@ class AppView(ctk.CTkFrame):
 
     def _open_kvm_research_atlas(self):
         try:
-            report = write_kvmctf_atlas_report(
-                Path("/tmp/daybreak-kvmctf-research-atlas.json"), self.kvm_research_plan
-            )
+            document = {"metadata": {"workflow": "authorized-private-research"},
+                        "findings": kvmctf_atlas_records(self.kvm_research_plan)}
+            data, receipt = self._save_report_to_vault("research-atlas.json", document)
             if self._studio_report_open is not None:
-                self._studio_report_open(report, "Atlas")
+                self._studio_report_open(("research-atlas.json", data), "Atlas")
                 return
-            subprocess.Popen([
-                sys.executable, str(Path(__file__).resolve().with_name("main.py")),
-                "--studio", str(report),
-            ])
+            messagebox.showinfo("Research Atlas",
+                "Report saved in the encrypted local vault (" + receipt["artifact_id"][:8] +
+                "). Open the unified Studio to view it.", parent=self)
         except Exception as exc:
             messagebox.showerror("KVM Research Atlas", clean_for_ui(exc, 1500), parent=self)
 
@@ -2068,6 +2123,25 @@ class AppView(ctk.CTkFrame):
         self.tabs.set("Local Super Scan")
         self._start_local_scan()
 
+    @staticmethod
+    def _save_report_to_vault(name, document):
+        """Persist a generated report in AES-GCM SQLite, with no local JSON file."""
+        import uuid
+        from poc_artifact_store import PocArtifactStore
+        if (not isinstance(name, str) or not 1 <= len(name) <= 80 or
+                Path(name).name != name or not all(
+                    character.isascii() and (character.isalnum() or character in "._-")
+                    for character in name)):
+            raise ValueError("Generated report name is invalid.")
+        data = (json.dumps(document, indent=2) + "\n").encode("utf-8")
+        media_type = "application/sarif+json" if name.endswith(".sarif") else "application/json"
+        store = PocArtifactStore()
+        receipt = store.put("studio-exports", f"reports/{uuid.uuid4().hex}-{name}",
+                            data, media_type=media_type)
+        if store.read("studio-exports", receipt["artifact_id"]) != data:
+            raise RuntimeError("Encrypted report verification failed.")
+        return data, receipt
+
     def _open_local_atlas(self):
         if not self.local_metadata:
             return messagebox.showwarning("Gradient Atlas", "Run a local scan first.", parent=self)
@@ -2092,17 +2166,13 @@ class AppView(ctk.CTkFrame):
                     for engine in self.local_metadata.get("engines", [])
                 ]
                 document["metadata"]["atlas_mode"] = "coverage"
-            path = Path("/workspace/kvmctf-research/daybreak-self-scan.json")
-            atomic_write(path, json.dumps(document, indent=2) + "\n")
+            data, receipt = self._save_report_to_vault("daybreak-self-scan.json", document)
             if self._studio_report_open is not None:
-                self._studio_report_open(path, "Atlas")
+                self._studio_report_open(("daybreak-self-scan.json", data), "Atlas")
                 return
-            subprocess.Popen([
-                sys.executable,
-                str(Path(__file__).resolve().with_name("main.py")),
-                "--studio",
-                str(path),
-            ])
+            messagebox.showinfo("Gradient Atlas",
+                "Scan saved in the encrypted local vault (" + receipt["artifact_id"][:8] +
+                "). Open the unified Studio to view it.", parent=self)
         except Exception as exc:
             messagebox.showerror("Gradient Atlas", clean_for_ui(exc, 2000), parent=self)
 
@@ -2342,18 +2412,13 @@ class AppView(ctk.CTkFrame):
         if not self.local_metadata:
             return messagebox.showwarning("Export", "Run a local scan first.")
         suffix = ".sarif" if report_format == "sarif" else ".json"
-        selected = filedialog.asksaveasfilename(
-            title=f"Export {report_format.upper()} report", defaultextension=suffix,
-            filetypes=[(report_format.upper(), f"*{suffix}"), ("All files", "*.*")],
-        )
-        if not selected:
-            return
         try:
             document = render_sarif(self.local_findings, self.local_metadata) if report_format == "sarif" else result_document(self.local_findings, self.local_metadata)
-            atomic_write(Path(selected), json.dumps(document, indent=2) + "\n")
-            messagebox.showinfo("Export complete", f"Wrote {report_format.upper()} report to:\n{selected}")
+            _data, receipt = self._save_report_to_vault("local-scan" + suffix, document)
+            messagebox.showinfo("Saved in vault", f"Encrypted {report_format.upper()} report: "
+                                + receipt["artifact_id"][:8], parent=self)
         except Exception as exc:
-            messagebox.showerror("Export failed", clean_for_ui(exc, 2000))
+            messagebox.showerror("Vault save failed", clean_for_ui(exc, 2000), parent=self)
 
     def _drain_events(self):
         try:
@@ -2385,7 +2450,7 @@ class AppView(ctk.CTkFrame):
                     path, document = payload
                     lines = [
                         "MISSION PREFLIGHT COMPLETE",
-                        f"Artifact: {path}",
+                        f"Vault receipt: {path.name}",
                         f"Workflow ready: {'yes' if document.get('workflow_ready') else 'no'}",
                         "Submission ready: no",
                         "Policy decision: defer",

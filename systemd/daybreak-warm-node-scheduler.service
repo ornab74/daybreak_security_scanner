@@ -1,0 +1,15 @@
+[Unit]
+Description=Daybreak bounded on-demand KVM harness build nodes
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/daybreak_security_scanner
+ExecStart=%h/daybreak_security_scanner/.venv/bin/python %h/daybreak_security_scanner/workflow_vault.py run warm_node_scheduler --loop --execute --data-dir %h/.local/share/DaybreakSecurityScanner
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=10s
+UMask=0077
+
+[Install]
+WantedBy=default.target

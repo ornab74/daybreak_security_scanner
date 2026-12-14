@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "artifact_path", "artifact_text", "build_target", "tests", "remaining_gate", "summary"],
+  "properties": {
+    "status": {"type": "string", "enum": ["prepared", "blocked", "failed"]},
+    "artifact_path": {"type": "string", "maxLength": 240,
+      "description": "Candidate-specific .md, .py, .c, or .patch logical path; never a filesystem path"},
+    "artifact_text": {"type": "string", "maxLength": 50000,
+      "description": "Complete UTF-8 source, or Markdown containing exactly one labelled python/c/diff/patch fenced source block"},
+    "build_target": {"type": "string", "enum": ["", "x86/xsave.flat", "x86/vmx.flat"]},
+    "tests": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 240}},
+    "remaining_gate": {"type": "string", "maxLength": 500},
+    "summary": {"type": "string", "maxLength": 180}
+  }
+}

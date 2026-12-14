@@ -34,7 +34,7 @@ hypervisor, other tenants, or unrelated public systems.
 ## Code map
 
 - `main.py` — canonical unified Studio, Orchestra logic, Atlas/Paths surfaces,
-  deterministic scanner, CLI/TUI/GUI dispatch, and self-test entry points.
+  deterministic scanner and CLI/TUI/GUI dispatch.
 - `app.py` — CustomTkinter shell, centralized service credentials, provider
   controls, and integration with the unified Studio.
 - `secure_store.py` — AES-GCM record encryption, key retrieval, unified SQLite
@@ -42,10 +42,15 @@ hypervisor, other tenants, or unrelated public systems.
 - `provider_store.py` — validated OpenAI-compatible provider profiles. Endpoint
   checks prevent private/reserved destinations and embedded credentials.
 - `http_transport.py` — shared bounded HTTP behavior.
+- `workflow_vault.py` and `private_poc_loader.py` — authenticated, diskless
+  loaders for local encrypted workflows and research modules. Keep their source
+  in the owner-only vault rather than the public checkout.
 - `gpu_infinity.py` and `gpu_remote_runner.py` — bounded remote GPU experiment
   plumbing and streamed events. Keep independent from KVM proof claims.
 - `test_*.py` — regression, boundary, vault, Orchestra, scanner, and cloud-client
   tests. Add a regression test for every fixed failure mode.
+- `docs/review-atlas.png` — public synthetic Atlas sample; mission screenshots
+  remain in the encrypted local vault.
 
 The user prefers one unified application experience and one canonical launch
 path. Do not resurrect separate blue/green applications or a second settings
@@ -187,6 +192,22 @@ AWS KVM nodes additionally require automatic termination independent of the
 controller. Prefer no inbound ports and EC2 console evidence for the first
 preflight. Do not rely solely on a local watcher.
 
+## Research proof ladder
+
+Each candidate starts as an unvalidated hypothesis. Its case-specific source,
+controls, and receipts belong in the local encrypted vault. The proof ladder is:
+
+1. source anchors and bounds;
+2. `/dev/kvm`, VMX, kernel configuration, and API preflight;
+3. matched linear control;
+4. bounded candidate trigger with observable evidence;
+5. host-impact measurement with strict resource ceilings;
+6. upstream-mainline reproduction;
+7. eligibility and disclosure review.
+
+Stop or dismiss when the trigger is unreachable, a matched control explains
+the effect, required impact is absent, or the current target does not reproduce.
+
 ## GUI rendering invariants
 
 Launch `main.py --studio`; it selects `.venv-gui` for desktop modes. Import
@@ -200,12 +221,13 @@ When native desktop controls are unavailable, capture the known Daybreak window
 from X11 and inspect that image before diagnosing a visual problem:
 
 ```sh
-ffmpeg -nostdin -loglevel error -f x11grab -window_id 0x600286 \
+ffmpeg -nostdin -loglevel error -f x11grab -window_id "$DAYBREAK_WINDOW_ID" \
   -video_size 1460x960 -i :0.0 -frames:v 1 \
-  daybreak-keyring-disabled-window-20261214.png
+  daybreak-window.png
 ```
 
-The window ID and dimensions are observations, not constants. Re-discover them
+Set `DAYBREAK_WINDOW_ID` from the current X11 window before capture. The window
+ID and dimensions are observations, not constants. Re-discover them
 after a restart or resize and never capture the whole desktop when a bounded
 application window is sufficient. Keep credentials, keyring prompts, tokens,
 and unrelated windows out of screenshots. A screenshot supports UI diagnosis;
@@ -256,13 +278,12 @@ the independent AWS discovery, exact DryRun, price/runtime, scope, receipt, and
 cleanup gates. Never batch-launch approved candidates and never interpret a
 thumbs-up as execution approval.
 
-## Test and checkpoint discipline
+## Runtime check and checkpoint discipline
 
 Before a checkpoint:
 
 ```sh
-.venv/bin/python -m py_compile main.py app.py secure_store.py provider_store.py
-.venv/bin/python main.py --studio --self-test
+.venv/bin/python -m py_compile main.py app.py secure_store.py provider_store.py workflow_vault.py
 git diff --check
 ```
 

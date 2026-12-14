@@ -1,0 +1,3 @@
+#!/bin/sh
+echo 'Daybreak autonomous repair agents may not create repository commits.' >&2
+exit 1

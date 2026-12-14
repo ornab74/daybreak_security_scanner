@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""Daybreak bounty operations store and LanceDB-backed retrieval.
+"""Daybreak bounty operations store and private in-memory retrieval.
 
-SQLite is the authoritative transactional store. LanceDB is a rebuildable
-retrieval index containing compact, non-secret memory cards. No platform write
-or report submission API is exposed here; submission artifacts are drafts until
-the operator explicitly uploads them on the program platform.
+SQLite is the authoritative relational index. Report, scope, and memory text is
+kept in the local AES-GCM vault and authenticated when loaded. No platform
+write or report submission API is exposed here.
 """
 from __future__ import annotations
 
+from private_poc_loader import install_private_modules, load_private_capability
+install_private_modules()
+
 import argparse
 import hashlib
-import importlib.util
 import json
 import math
 import os
 import re
 import sqlite3
-import subprocess
-import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,6 +24,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from platformdirs import user_data_dir
+
+from bounty_encryption import ensure_bounty_encrypted, open_bounty_connection, retire_legacy_lance
+from poc_artifact_store import PocArtifactStore
 
 
 APP_NAME = "DaybreakSecurityScanner"
@@ -208,7 +210,9 @@ class BountyStore:
         self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "bounty-workspace.sqlite3"
         self.lance_path = self.data_dir / "bounty-memory.lancedb"
-        with self._connect() as db:
+        with sqlite3.connect(self.db_path, timeout=20) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
             db.executescript(SCHEMA)
             scope_columns = {row[1] for row in db.execute("PRAGMA table_info(scopes)")}
             if "bounty_eligible" not in scope_columns:
@@ -237,28 +241,17 @@ class BountyStore:
             for column, declaration in memory_migrations.items():
                 if column not in memory_columns:
                     db.execute(f"ALTER TABLE memories ADD COLUMN {column} {declaration}")
-            db.execute(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts "
-                "USING fts5(id UNINDEXED,title,text,tags,tokenize='unicode61')"
-            )
-            if db.execute("SELECT COUNT(*) FROM memories_fts").fetchone()[0] != db.execute(
-                "SELECT COUNT(*) FROM memories"
-            ).fetchone()[0]:
-                db.execute("DELETE FROM memories_fts")
-                db.execute("INSERT INTO memories_fts(id,title,text,tags) SELECT id,title,text,tags FROM memories")
             db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('revision','0')")
-            db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('memory_dirty','1')")
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('memory_dirty','0')")
+        ensure_bounty_encrypted(self.db_path)
+        retire_legacy_lance(self.lance_path)
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
             pass
 
     def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.db_path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        return db
+        return open_bounty_connection(self.db_path)
 
     @staticmethod
     def _rows(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
@@ -277,11 +270,10 @@ class BountyStore:
         with self._connect() as db:
             counts = {table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                       for table in ("engagements", "scopes", "runs", "reports", "memories")}
-            dirty = db.execute("SELECT value FROM meta WHERE key='memory_dirty'").fetchone()
             counts["revision"] = self.revision()
-            counts["lancedb"] = self._lance_available()
-            counts["memory_dirty"] = dirty is None or dirty[0] != "0"
-            counts["memory_backend"] = "SQLite FTS + LanceDB" if counts["lancedb"] else "SQLite FTS"
+            counts["lancedb"] = False
+            counts["memory_dirty"] = False
+            counts["memory_backend"] = "Authenticated vault and in-memory retrieval"
             return counts
 
     def add_engagement(self, platform: str, program: str, *, handle: str = "", status: str = "researching",
@@ -490,47 +482,18 @@ class BountyStore:
                 chroma=excluded.chroma,content_hash=excluded.content_hash,updated_at=excluded.updated_at""",
                        (memory_id, _safe(kind, 80), _safe(ref_id, 200), title, text, tag_json,
                         color, content_hash, at, at))
-            db.execute("DELETE FROM memories_fts WHERE id=?", (memory_id,))
-            db.execute("INSERT INTO memories_fts(id,title,text,tags) VALUES(?,?,?,?)",
-                       (memory_id, title, text, tag_json))
             self._touch(db, "memory", memory_id, title)
         self._index_memory({"id": memory_id, "kind": kind, "ref_id": ref_id, "title": title,
                             "text": text, "tags": tag_json, "chroma": color, "updated_at": at})
         return memory_id
 
-    def _lance_available(self) -> bool:
-        return importlib.util.find_spec("lancedb") is not None
-
-    def _lance(self, action: str, payload: dict[str, Any], *, timeout: float = 8.0) -> dict[str, Any]:
-        if not self._lance_available():
-            raise RuntimeError("LanceDB is not installed.")
-        request = dict(payload, action=action, path=str(self.lance_path))
-        worker = Path(__file__).with_name("bounty_lance_worker.py")
-        try:
-            completed = subprocess.run(
-                [sys.executable, str(worker)], input=json.dumps(request), text=True,
-                capture_output=True, timeout=timeout, check=False,
-                env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("LanceDB did not become ready before the safety timeout.") from exc
-        if completed.returncode:
-            raise RuntimeError((completed.stderr or "LanceDB worker failed.")[-1000:])
-        return json.loads(completed.stdout or "{}")
-
     def _index_memory(self, record: dict[str, Any]) -> None:
-        # Keep transactional writes instant. The GUI/CLI rebuild operation
-        # batches dirty cards into LanceDB and is isolated behind a timeout.
-        with self._connect() as db:
-            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('memory_dirty','1')")
+        # The authenticated rows are searched in memory; no plaintext index is written.
+        return None
 
     def rebuild_index(self) -> int:
-        rows = self.list("memories", limit=5000)
-        payload = [dict(row, vector=embed(row["title"] + "\n" + row["text"])) for row in rows]
-        result = self._lance("rebuild", {"rows": payload}, timeout=45.0)
         with self._connect() as db:
-            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('memory_dirty','0')")
-        return int(result.get("count", 0))
+            return int(db.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
 
     def memory_overview(self) -> dict[str, Any]:
         with self._connect() as db:
@@ -540,21 +503,17 @@ class BountyStore:
             total = db.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
             used = db.execute("SELECT COUNT(*) FROM memories WHERE access_count>0").fetchone()[0]
             pinned = db.execute("SELECT COUNT(*) FROM memories WHERE pinned=1").fetchone()[0]
-            dirty = db.execute("SELECT value FROM meta WHERE key='memory_dirty'").fetchone()
+            suggestions = [row[0] for row in db.execute(
+                "SELECT title FROM memories ORDER BY pinned DESC,updated_at DESC,id LIMIT 4")]
         return {
             "cards": total,
             "kinds": kinds,
             "used": used,
             "pinned": pinned,
-            "fts": True,
-            "lancedb": self._lance_available(),
-            "index_pending": dirty is None or dirty[0] != "0",
-            "suggestions": [
-                "KVMCTF active vector evidence decision",
-                "authorized scope constraints",
-                "open reports waiting response",
-                "recent run receipts next check",
-            ],
+            "fts": False,
+            "lancedb": False,
+            "index_pending": False,
+            "suggestions": suggestions,
         }
 
     @staticmethod
@@ -575,43 +534,17 @@ class BountyStore:
         if not words:
             return []
         with self._connect() as db:
-            all_rows = {row["id"]: dict(row) for row in db.execute("SELECT * FROM memories")}
-            lexical_ids: list[str] = []
-            try:
-                fts_query = " OR ".join('"' + word.replace('"', '""') + '"' for word in words)
-                lexical_ids = [row[0] for row in db.execute(
-                    "SELECT id FROM memories_fts WHERE memories_fts MATCH ? "
-                    "ORDER BY bm25(memories_fts) LIMIT ?",
-                    (fts_query, bounded_limit * 8),
-                )]
-            except sqlite3.OperationalError:
-                lexical_ids = list(all_rows)
-        candidates: dict[str, dict[str, Any]] = {
-            row_id: {"row": all_rows[row_id], "vector": 0.0}
-            for row_id in lexical_ids if row_id in all_rows
-        }
-        if self.lance_path.exists():
-            try:
-                vector_rows = self._lance(
-                    "search", {"vector": embed(query), "limit": bounded_limit * 4}, timeout=2.5
-                ).get("rows", [])
-                for vector_row in vector_rows:
-                    row_id = vector_row.get("id")
-                    if row_id not in all_rows:
-                        continue
-                    vector_score = max(0.0, 1.0 - float(vector_row.get("_distance", 1.0)))
-                    candidates.setdefault(row_id, {"row": all_rows[row_id], "vector": 0.0})
-                    candidates[row_id]["vector"] = vector_score
-            except Exception:
-                pass
+            all_rows = [dict(row) for row in db.execute("SELECT * FROM memories")]
+        query_vector = embed(query)
         scored: list[SearchHit] = []
-        for candidate in candidates.values():
-            row = candidate["row"]
+        for row in all_rows:
             hay = (row["title"] + " " + row["text"] + " " + row["tags"]).casefold()
             matched = sum(1 for word in words if word in hay)
             frequency = sum(min(4, hay.count(word)) for word in words)
             lexical = 0.72 * (matched / len(words)) + 0.28 * min(1.0, frequency / (len(words) * 2))
-            vector_score = float(candidate["vector"])
+            memory_vector = embed(row["title"] + "\n" + row["text"])
+            vector_score = max(0.0, sum(left * right for left, right in
+                                        zip(query_vector, memory_vector)))
             freshness = self._freshness(row["updated_at"])
             usefulness = min(1.0, math.log1p(int(row.get("access_count", 0))) / 5.0)
             score = 0.56 * lexical + 0.28 * vector_score + 0.10 * freshness + 0.06 * usefulness
@@ -763,31 +696,29 @@ class BountyStore:
             counts["reports"] += 1
         return counts
 
-    def export_library(self, destination: Path) -> Path:
+    def export_library(self, destination: Path | None = None) -> str:
+        """Save a versioned library document in the encrypted local vault."""
         document = {"schema": "daybreak.bounty-library.v1", "created_at": _now(),
                     "engagements": self.list("engagements", limit=5000),
                     "scopes": self.list("scopes", limit=5000), "runs": self.list("runs", limit=5000),
                     "reports": self.list("reports", limit=5000), "integrations": list(INTEGRATIONS)}
-        destination = Path(destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_suffix(destination.suffix + ".tmp")
-        temporary.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, destination)
-        return destination
+        data = (json.dumps(document, indent=2) + "\n").encode("utf-8")
+        stored = PocArtifactStore(self.data_dir / "daybreak-vault.sqlite3").put(
+            "bounty-reports", "bounty/library.json", data, media_type="application/json")
+        return f"vault:bounty-reports:{stored['artifact_id']}"
 
-    def atlas_report(self, report_id: str) -> Path:
+    def atlas_report(self, report_id: str) -> str:
         report = self.get("reports", report_id)
         if not report:
             raise ValueError("Unknown report.")
-        path = self.data_dir / f"bounty-{report_id}.json"
         row = {"path": report.get("report_path") or f"bounty/{report_id}.md", "title": report["title"],
                "detail": report["body"] or "Bounty report draft", "rule": "BOUNTY-SUBMISSION",
                "severity": report["severity"], "status": "In review" if report["status"] == "draft" else report["status"],
                "sourceId": report_id, "owner": report["platform"], "line": 1, "fileSize": len(report["body"].encode())}
-        path.write_text(json.dumps([row], indent=2) + "\n", encoding="utf-8")
-        os.chmod(path, 0o600)
-        return path
+        data = (json.dumps([row], indent=2) + "\n").encode("utf-8")
+        stored = PocArtifactStore(self.data_dir / "daybreak-vault.sqlite3").put(
+            "bounty-reports", "bounty/atlas-report.json", data, media_type="application/json")
+        return f"vault:bounty-reports:{stored['artifact_id']}"
 
 
 def _json(value: object) -> None:
@@ -810,14 +741,14 @@ def cli(argv: list[str] | None = None) -> int:
     p = sub.add_parser("context-pack"); p.add_argument("query"); p.add_argument("--limit", type=int, default=8); p.add_argument("--characters", type=int, default=6000); p.add_argument("--known-versions", default="")
     p = sub.add_parser("memory-card"); p.add_argument("id"); p.add_argument("--characters", type=int, default=2400)
     sub.add_parser("rebuild-memory")
-    p = sub.add_parser("export-library"); p.add_argument("path", type=Path)
+    p = sub.add_parser("export-library"); p.add_argument("path", nargs="?", type=Path)
     p = sub.add_parser("list"); p.add_argument("table", choices=("engagements", "scopes", "runs", "reports", "memories", "events")); p.add_argument("--limit", type=int, default=100)
     args = parser.parse_args(argv)
     store = BountyStore()
     if args.command == "status": _json(store.stats())
     elif args.command == "integrations": _json(INTEGRATIONS)
     elif args.command == "sync-bugcrowd":
-        from kvmctf_lab import BugcrowdClient
+        BugcrowdClient = load_private_capability("lab").BugcrowdClient
         from secure_store import save_platform_snapshot
         submissions = BugcrowdClient().submissions()
         vault_ref = save_platform_snapshot("bugcrowd", {
@@ -831,7 +762,7 @@ def cli(argv: list[str] | None = None) -> int:
         _json({"platform": "bugcrowd", "submissions": len(submissions),
                "vault_ref": vault_ref, "counts": counts})
     elif args.command == "sync-hackerone":
-        from kvmctf_lab import HackerOneClient
+        HackerOneClient = load_private_capability("lab").HackerOneClient
         from secure_store import save_platform_snapshot
         client = HackerOneClient()
         reports, programs = client.reports(), client.programs()
@@ -859,7 +790,7 @@ def cli(argv: list[str] | None = None) -> int:
     ))
     elif args.command == "memory-card": _json(store.expand_memory(args.id, char_budget=args.characters))
     elif args.command == "rebuild-memory": _json({"indexed": store.rebuild_index()})
-    elif args.command == "export-library": _json({"path": str(store.export_library(args.path))})
+    elif args.command == "export-library": _json({"vault_ref": store.export_library(args.path)})
     elif args.command == "list": _json(store.list(args.table, limit=args.limit))
     return 0
 

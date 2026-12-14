@@ -1,11 +1,10 @@
 """SQLite and private receipt persistence for Daybreak validation."""
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 from typing import Any
 
+from encrypted_json_store import read_json_receipt, write_json_receipt
 from poc_fleet import FleetStore
 
 VALIDATION_SCHEMA = """
@@ -65,19 +64,11 @@ class ValidationRepository:
         return self.store.connect()
 
     def read_json(self, path: Path) -> dict[str, Any]:
-        try:
-            value = json.loads(path.read_text(encoding="utf-8"))
-            return value if isinstance(value, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        return read_json_receipt(path)
 
     def write_json(self, path: Path, value: dict[str, Any]) -> None:
         atomic_private_json(path, value)
 
 
 def atomic_private_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, sort_keys=True, indent=2), encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    write_json_receipt(path, value)

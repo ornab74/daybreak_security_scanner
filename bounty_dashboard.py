@@ -1,6 +1,10 @@
 """Tk dashboard for Daybreak's shared BountySubmission workspace."""
 from __future__ import annotations
 
+from private_poc_loader import install_private_modules, load_private_capability
+from poc_artifact_store import PocArtifactStore
+install_private_modules()
+
 import json
 import hashlib
 import os
@@ -220,18 +224,18 @@ class BountyDashboard(tk.Frame):
         page = self.pages["Memory Surface"]
         search = self._card(page, 12); search.pack(fill="x", pady=(0, 9))
         row = tk.Frame(search, bg=search["bg"]); row.pack(fill="x")
-        self.memory_query = tk.StringVar(value="KVMCTF active vector evidence decision")
+        self.memory_query = tk.StringVar(value="active research evidence decision")
         entry = tk.Entry(row, textvariable=self.memory_query, bg=self.colors["deep"], fg=self.colors["fg"],
                          insertbackground=self.colors["mint"], relief="flat", bd=7)
         entry.pack(side="left", fill="x", expand=True)
         entry.bind("<Return>", lambda _event: self.search_memory())
         self._button(row, "Retrieve context", self.search_memory, True).pack(side="left", padx=(8, 0))
-        self._button(row, "Rebuild LanceDB", self.rebuild_memory).pack(side="left", padx=(8, 0))
+        self._button(row, "Check memory", self.rebuild_memory).pack(side="left", padx=(8, 0))
         self.memory_health = self._label(search, "Loading memory health…", 11, self.colors["cyan"], True)
         self.memory_health.pack(anchor="w", pady=(8, 0))
         suggestions = tk.Frame(search, bg=search["bg"]); suggestions.pack(fill="x", pady=(7, 0))
         for title, query in (
-            ("Active KVM", "KVMCTF active vector evidence decision"),
+            ("Active work", "active research evidence decision"),
             ("Scope", "authorized scope constraints"),
             ("Waiting", "open reports waiting response"),
             ("Receipts", "recent run receipts next check"),
@@ -240,7 +244,7 @@ class BountyDashboard(tk.Frame):
                 side="left", padx=(0, 6)
             )
         self._label(search,
-                    "Hybrid SQLite FTS + local feature vectors. Results are deduplicated, source-diverse, recency-aware, and token-bounded.",
+                    "Authenticated vault memory is ranked in process by text, features, and recency; results are deduplicated and token-bounded.",
                     11, self.colors["muted"], wraplength=920).pack(anchor="w", pady=(7, 0))
         body = tk.PanedWindow(page, orient="horizontal", bg=page["bg"], bd=0, sashwidth=6)
         body.pack(fill="both", expand=True)
@@ -474,8 +478,8 @@ class BountyDashboard(tk.Frame):
 
     def _refresh_memory_health(self):
         overview = self.store.memory_overview()
-        state = "sync pending" if overview["index_pending"] else "indexed"
-        backend = "FTS + LanceDB" if overview["lancedb"] else "FTS"
+        state = "ready"
+        backend = "encrypted vault + in-memory ranking"
         kinds = " · ".join(f"{kind} {count}" for kind, count in list(overview["kinds"].items())[:4])
         self.memory_health.configure(
             text=f'{overview["cards"]:,} cards · {backend} · {state} · {overview["used"]} reused'
@@ -525,7 +529,7 @@ class BountyDashboard(tk.Frame):
             if kind == "memory_rebuilt":
                 self._memory_busy = False
                 self._refresh_memory_health()
-                self.notify(f"Rebuilt LanceDB with {payload} memory cards.")
+                self.notify(f"Checked {payload} encrypted memory cards.")
                 self.search_memory()
                 continue
             if kind == "refresh":
@@ -540,7 +544,7 @@ class BountyDashboard(tk.Frame):
         stats = self.store.stats()
         for key, label in self.stat_labels.items():
             label.configure(text=f"{stats.get(key, 0):,}")
-        self.backend_label.configure(text=f"LanceDB {'●' if stats['lancedb'] else '○'}   /   rev {revision}")
+        self.backend_label.configure(text=f"Encrypted memory ●   /   rev {revision}")
         self._refresh_memory_health()
         self._clear_tree(self.events_tree)
         for row in self.store.list("events", limit=40):
@@ -668,9 +672,8 @@ class BountyDashboard(tk.Frame):
         self._button(actions, "Save draft", save, True).pack(side="right")
 
     def export_library(self):
-        path = filedialog.asksaveasfilename(parent=self, title="Export bounty library", initialfile="daybreak-bounty-library.json", defaultextension=".json")
-        if path:
-            self.store.export_library(Path(path)); self.notify("Bounty library exported.")
+        reference = self.store.export_library()
+        self.notify("Bounty library saved in the encrypted vault · " + reference)
 
     def _selected_report(self):
         selection = self.report_tree.selection()
@@ -679,12 +682,17 @@ class BountyDashboard(tk.Frame):
     def export_report(self):
         report = self.store.get("reports", self._selected_report())
         if not report: return self.notify("Select a report first.")
-        path = filedialog.asksaveasfilename(parent=self, title="Export report draft", initialfile="bounty-report.md", defaultextension=".md")
-        if not path: return
         content = (f"# {report['title']}\n\nPlatform: {report['platform'] or 'Unspecified'}\n\n"
                    f"Severity: {report['severity']}\n\nStatus: {report['status']}\n\n## Report\n\n{report['body']}\n")
-        Path(path).write_text(content, encoding="utf-8"); os.chmod(path, 0o600)
-        self.notify("Report draft exported; review it before platform submission.")
+        payload = content.encode("utf-8")
+        logical_name = hashlib.sha256(str(report["id"]).encode("utf-8")).hexdigest()[:16]
+        store = PocArtifactStore()
+        receipt = store.put("bounty-reports", f"drafts/{logical_name}.md", payload,
+                            media_type="text/markdown")
+        if store.read("bounty-reports", receipt["artifact_id"]) != payload:
+            raise RuntimeError("Encrypted report draft did not verify.")
+        self.notify("Report draft saved in the encrypted vault · vault:bounty-reports:" +
+                    receipt["artifact_id"])
 
     def open_report_atlas(self):
         report_id = self._selected_report()
@@ -746,7 +754,7 @@ class BountyDashboard(tk.Frame):
         if self._memory_busy:
             return self.notify("Memory operation already running.")
         self._memory_busy = True
-        self.notify("Rebuilding LanceDB in the background…")
+        self.notify("Checking encrypted memory in the background…")
         threading.Thread(target=self._rebuild_memory_worker, daemon=True,
                          name="daybreak-memory-rebuild").start()
 
@@ -764,7 +772,7 @@ class BountyDashboard(tk.Frame):
         snapshot = {"schema": "daybreak.program-snapshot.v1", "platforms": {}}
         lines = []
         try:
-            from kvmctf_lab import HackerOneClient
+            HackerOneClient = load_private_capability("lab").HackerOneClient
             from secure_store import save_platform_snapshot
             client = HackerOneClient()
             reports, programs = client.reports(), client.programs()
@@ -779,7 +787,7 @@ class BountyDashboard(tk.Frame):
             lines.append("HackerOne")
         except Exception as exc: lines.append("HackerOne: " + str(exc)[:180])
         try:
-            from kvmctf_lab import BugcrowdClient
+            BugcrowdClient = load_private_capability("lab").BugcrowdClient
             from secure_store import save_platform_snapshot
             submissions = BugcrowdClient().submissions()
             vault_ref = save_platform_snapshot("bugcrowd", {
@@ -804,7 +812,7 @@ class BountyDashboard(tk.Frame):
 
     def _scope_worker(self, engagement):
         try:
-            from kvmctf_lab import HackerOneClient
+            HackerOneClient = load_private_capability("lab").HackerOneClient
             rows = HackerOneClient().structured_scope(engagement["handle"])
             count = 0
             for item in rows:

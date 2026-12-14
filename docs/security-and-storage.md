@@ -32,6 +32,12 @@ Credential records use stable logical keys such as `credential/openai`,
 be imported under `artifact/...` records. Import validates and encrypts the JSON
 but does not delete the source automatically.
 
+Studio saves, autosaves, review exports, scanner exports, receipt creation,
+and Atlas SVG charts use authenticated vault artifacts. Command line exports
+print vault references instead of creating plaintext output files. Existing
+external files remain readable for import or comparison; migration does not
+delete them.
+
 Legacy encrypted credential envelopes and the older provider database migrate
 non-destructively on first access. Originals remain until the operator explicitly
 forgets or removes them.

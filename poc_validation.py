@@ -284,7 +284,12 @@ class ValidationPlanner:
             "blocked_candidates": int(blocked),
             "in_progress_cases": int(sum(states.get(state, 0) for state in
                                          ("queued", "source_bound", "runtime_exploratory"))),
-            "awaiting_harness_cases": int(states.get("harness_required", 0)),
+            "awaiting_harness_cases": int(states.get("harness_required", 0) +
+                                          states.get("harness_build_required", 0) +
+                                          states.get("harness_build_blocked", 0) +
+                                          states.get("harness_review_required", 0) +
+                                          states.get("harness_blocked", 0) +
+                                          states.get("harness_reviewed", 0)),
             "awaiting_source_cases": int(states.get("deferred_missing_source_anchor", 0)),
             "validation_rate": round(confirmed / max(1, cases), 4),
             "token_cost_usd": round(float(token_cost), 6),
@@ -328,7 +333,7 @@ class ValidationPlanner:
         """Vector-adjacent family index: reusable harnesses group semantic root controls."""
         grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for case in self.top_cases(200):
-            if case.get("state") != "harness_required":
+            if case.get("state") not in {"harness_required", "harness_review_required"}:
                 continue
             grouped.setdefault(self.harness_family(case), []).append(case)
         now = time.time()
@@ -531,6 +536,28 @@ class ValidationPlanner:
 
     def release_claim(self, case_id: str, owner: str, *, detail: str = "") -> None:
         return self.queue.release_claim(case_id, owner, detail=detail)
+
+    def claim_harness_author(self, owner: str) -> dict[str, Any] | None:
+        return self.queue.claim_harness_author(owner)
+
+    def claim_harness_build(self, owner: str) -> dict[str, Any] | None:
+        return self.queue.claim_harness_build(owner)
+
+    def record_harness_build_invocation(self, case_id: str, owner: str) -> int:
+        return self.queue.record_harness_build_invocation(case_id, owner)
+
+    def claim_harness_review(self, owner: str) -> dict[str, Any] | None:
+        return self.queue.claim_harness_review(owner)
+
+    def claim_reviewed_runner(self, owner: str, case_ids: tuple[str, ...]) -> dict[str, Any] | None:
+        return self.queue.claim_reviewed_runner(owner, case_ids)
+
+    def finish_reviewed_runner(self, case_id: str, owner: str, *, result: dict[str, Any]) -> None:
+        return self.queue.finish_reviewed_runner(case_id, owner, result=result)
+
+    def finish_harness_review(self, case_id: str, owner: str, *, reviewed: bool,
+                              report: dict[str, Any]) -> None:
+        return self.queue.finish_harness_review(case_id, owner, reviewed=reviewed, report=report)
 
     def queue_snapshot(self, *, event_limit: int = 100) -> dict[str, Any]:
         return self.queue.queue_snapshot(event_limit=event_limit)

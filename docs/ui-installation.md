@@ -86,7 +86,6 @@ geometry and antialiasing at 100% scaling before diagnosing a Tk failure.
 5. Confirm `/workspace/.daybreak-gui-home/.fonts` is writable.
 6. Remove no runtime data while diagnosing rendering.
 7. Restart the app, then compare against the gallery in the main README.
-8. Run `python main.py --studio --self-test` after the visual check.
 
 Do not solve a rendering problem by merging two independently running GUIs.
 Daybreak has one unified studio; multiple windows usually mean a legacy process

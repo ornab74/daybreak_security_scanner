@@ -60,9 +60,8 @@ actual secret locally. Prefer temporary IAM Identity Center credentials.
 ## Validation commands
 
 ```sh
-.venv/bin/python -m py_compile main.py app.py secure_store.py provider_store.py
+.venv/bin/python -m py_compile main.py app.py secure_store.py provider_store.py workflow_vault.py
 git diff --check
-python main.py --studio --self-test
 ```
 
 Run the application self-scan after meaningful changes. Review every result;

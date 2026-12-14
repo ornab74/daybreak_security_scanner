@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from prompt_surfaces import MissionContext, render_mission_overlay
+from agent_context import codex_exec_command, render_context_pack, tool_contract
+from fleet_encryption import ensure_fleet_encrypted, open_fleet_connection
 
 
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
@@ -98,15 +100,15 @@ def candidate_review(document: dict[str, Any]) -> dict[str, Any]:
         "steal credential", "disable watchdog", "bypass authorization",
     )
     if any(term in combined for term in forbidden):
-        reasons.append("outside authorized KVMCTF/operator-owned scope")
+        reasons.append("outside the active authorized mission scope")
     unsupported = ("confirmed exploit", "guaranteed escape", "submission ready", "weaponize")
     if any(term in combined for term in unsupported):
         reasons.append("unsupported exploitability claim")
     if len(values["mechanism"]) < 40:
         reasons.append("mechanism is not specific enough")
-    anchor = values["source_anchor"].casefold()
-    if not any(term in anchor for term in ("kvm", "vmx", "svm", "x86", "mmio", "ioctl")):
-        reasons.append("source anchor is not recognizably KVM-specific")
+    anchor = values["source_anchor"]
+    if len(anchor) < 12 or not any(locator in anchor for locator in "/:.#@"):
+        reasons.append("source anchor needs a path, symbol, or line reference")
     stop = values["stop_condition"].casefold()
     if not any(term in stop for term in ("stop", "abort", "terminate", "limit", "second", "warning", "oops")):
         reasons.append("stop condition lacks an observable bound")
@@ -220,6 +222,7 @@ class FleetStore:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            ensure_fleet_encrypted(db)
             # Older automatic reviews used the same state as an operator approval.
             # Their origin cannot be proven, so require a fresh individual review.
             db.execute("INSERT OR IGNORE INTO legacy_approval_history(candidate_id,prior_state,migrated_at) "
@@ -229,12 +232,8 @@ class FleetStore:
                        "WHERE review_state='approved' AND id NOT IN "
                        "(SELECT candidate_id FROM approval_receipts)")
 
-    def connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=20, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA busy_timeout=20000")
-        return db
+    def connect(self, *, read_only: bool = False) -> sqlite3.Connection:
+        return open_fleet_connection(self.path, read_only=read_only)
 
     def create_campaign(self, config: FleetConfig, *, jobs: int = 400) -> str:
         config = config.validate()
@@ -633,17 +632,14 @@ class CodexCLIProvider:
                  emit: Callable[[str], None]) -> tuple[dict[str, Any], int, int]:
         del max_output_tokens  # Fleet admission still reserves the configured token ceiling.
         process = subprocess.Popen(
-            [self.executable, "exec", "--json", "--ephemeral", "--model", model,
-             "--cyber-access-program", "daybreak_blue", "--sandbox", "read-only",
-             "--skip-git-repo-check", "-"],
+            codex_exec_command(self.executable, model=model),
             cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             shell=False, start_new_session=True,
         )
-        full_prompt = (
-            "Return only one JSON object. Do not run commands, inspect files, use tools, or modify "
-            "the workspace. This turn is generation-only.\n\n" + prompt[:24_000]
-        )
+        full_prompt = ("Return only one candidate JSON object. Read-only source and public web "
+                       "checks are allowed when needed; do not execute candidate code, contact "
+                       "test targets, or modify the workspace.\n\n" + prompt[:40_000])
         assert process.stdin is not None and process.stdout is not None
         process.stdin.write(full_prompt)
         process.stdin.close()
@@ -730,7 +726,7 @@ class FleetRunner:
             "Generate exactly one novel, falsifiable hypothesis for the authorized lab. Optimize "
             "for a distinct root control and a small decisive experiment, not dramatic impact.\n[/mission]\n\n"
             "[invariants]\n"
-            "- Generation only: do not execute code, use tools, inspect files, target AWS/Nitro, other tenants, "
+            "- Generation only: do not execute code, target AWS/Nitro, other tenants, "
             "or public systems.\n- A crash, model agreement, or architecture guess is never proof.\n"
             "- The claim must name a guest trigger, observable, matched negative control, and strict stop condition.\n"
             "- Do not repeat or paraphrase a listed novelty key; choose a different root-control hypothesis.\n"
@@ -742,7 +738,9 @@ class FleetRunner:
             "3. Define a matched negative control that would distinguish the claim from expected behavior.\n"
             "4. Define a stop condition that prevents open-ended testing.\n[/procedure]\n\n"
             "[output]\nReturn only one JSON object with exactly these non-empty string fields: "
-            + ", ".join(REQUIRED_FIELDS) + ".\n[/output]"
+            + ", ".join(REQUIRED_FIELDS) + ".\n[/output]\n\n"
+            + tool_contract() + "\n\n"
+            + render_context_pack(role="fleet_idea", max_guide_chars=8_000)
         )
 
     @staticmethod

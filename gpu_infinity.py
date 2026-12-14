@@ -4,29 +4,29 @@ from __future__ import annotations
 import base64
 import gzip
 import json
-import os
 import secrets
-import tempfile
 import urllib.request
-from pathlib import Path
 from typing import Any
 
-DEFAULT_CONNECTION_PATH = Path("/workspace/.daybreak-runtime/gpu-infinity.json")
-DEFAULT_RECEIPT_PATH = Path("/workspace/kvmctf-research/gpu-infinity-receipt.json")
+from secure_store import SecureVault
+
+DEFAULT_CONNECTION_REF = "gpu-infinity/connection"
+DEFAULT_RECEIPT_REF = "gpu-infinity/receipt"
+_ALLOWED_REFS = frozenset({DEFAULT_CONNECTION_REF, DEFAULT_RECEIPT_REF})
 
 
-def atomic_private_json(path: Path, document: dict[str, Any]) -> Path:
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(path.parent, 0o700)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2); handle.write("\n"); handle.flush(); os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600); os.replace(temporary, path); os.chmod(path, 0o600)
-    finally:
-        try: os.unlink(temporary)
-        except FileNotFoundError: pass
-    return path
+def atomic_private_json(record_ref: str, document: dict[str, Any]) -> str:
+    """Persist a bounded JSON record in AES-GCM SQLite without a sidecar file."""
+    if record_ref not in _ALLOWED_REFS or not isinstance(document, dict):
+        raise ValueError("Unsupported private GPU record.")
+    payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(payload) > 2 * 1024 * 1024:
+        raise ValueError("Private GPU record exceeds 2 MiB.")
+    vault = SecureVault()
+    vault.put(record_ref, payload, media_type="application/json")
+    if vault.get(record_ref) != payload:
+        raise ValueError("Private GPU record could not be verified.")
+    return "vault:" + record_ref
 
 
 def new_stream_token() -> str:
@@ -100,13 +100,13 @@ class GpuInfinityClient:
         return self.get("/receipt")
 
 
-def load_connection(path: Path = DEFAULT_CONNECTION_PATH) -> dict[str, Any]:
-    path = Path(path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16_384:
+def load_connection(record_ref: str = DEFAULT_CONNECTION_REF) -> dict[str, Any]:
+    if record_ref != DEFAULT_CONNECTION_REF:
         raise ValueError("GPU stream connection is unavailable")
-    if path.stat().st_mode & 0o077:
-        raise ValueError("GPU stream connection permissions are too broad")
-    value = json.loads(path.read_text(encoding="utf-8"))
+    raw = SecureVault().get(record_ref)
+    if raw is None or len(raw) > 16_384:
+        raise ValueError("GPU stream connection is unavailable")
+    value = json.loads(raw)
     if not isinstance(value, dict) or set(value) != {"droplet_id", "host", "token", "deadline"}:
         raise ValueError("GPU stream connection record is invalid")
     return value

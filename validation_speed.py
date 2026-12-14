@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from secure_store import SecureStoreError, SecureVault
+
 
 @dataclass(frozen=True)
 class SpeedProfile:
@@ -25,29 +27,29 @@ PROFILES = {
     )
 }
 DEFAULT_PROFILE = "Medium"
-
-
-def profile_path(data_dir: Path) -> Path:
-    return Path(data_dir) / "aws-kvm" / "validation-speed.json"
+_PROFILE_KEY = "settings/validation-speed"
 
 
 def load_profile(data_dir: Path) -> SpeedProfile:
+    del data_dir  # Public API compatibility; settings now live in the vault.
     try:
-        value = json.loads(profile_path(data_dir).read_text(encoding="utf-8"))
+        raw = SecureVault().get(_PROFILE_KEY)
+        if raw is None:
+            return PROFILES[DEFAULT_PROFILE]
+        value = json.loads(raw)
         return PROFILES[str(value["profile"])]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (SecureStoreError, OSError, ValueError, KeyError, TypeError):
         return PROFILES[DEFAULT_PROFILE]
 
 
 def save_profile(data_dir: Path, name: str) -> SpeedProfile:
+    del data_dir
     profile = PROFILES[name]
-    path = profile_path(data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"profile": name, "schema": "daybreak.validation-speed.v1"}),
-                         encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    SecureVault().put(
+        _PROFILE_KEY,
+        json.dumps({"profile": name, "schema": "daybreak.validation-speed.v1"}).encode("utf-8"),
+        media_type="application/json",
+    )
     return profile
 
 

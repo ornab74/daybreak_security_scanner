@@ -10,12 +10,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 from main import orchestra_gradient_ratings, orchestra_rgb_profile, orchestra_robot_feedback
+from poc_artifact_store import PocArtifactStore
 
 
 def build_receipt(document: dict) -> dict:
@@ -56,33 +55,29 @@ def build_receipt(document: dict) -> dict:
     }
 
 
-def atomic_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    finally:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
+def store_receipt(name: str, value: dict) -> str:
+    """Keep replay details in authenticated AES-GCM SQLite rows."""
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    logical_name = name if name.endswith(".json") else name + ".json"
+    store = PocArtifactStore()
+    receipt = store.put(
+        "orchestra-replays", f"receipts/{logical_name}", payload, media_type="application/json"
+    )
+    if store.read("orchestra-replays", receipt["artifact_id"]) != payload:
+        raise RuntimeError("Encrypted replay receipt did not verify.")
+    return "vault:orchestra-replays:" + receipt["artifact_id"]
 
 
 def cli(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Build an offline Daybreak Orchestra replay receipt.")
     parser.add_argument("transcript", type=Path)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path,
+                        help="Logical receipt name; no plaintext output file is written")
     args = parser.parse_args(argv)
     document = json.loads(args.transcript.read_text(encoding="utf-8"))
     receipt = build_receipt(document)
-    atomic_json(args.output, receipt)
-    print(json.dumps({"output": str(args.output), "stages": len(receipt["stages"]),
+    reference = store_receipt(args.output.name, receipt)
+    print(json.dumps({"vault_ref": reference, "stages": len(receipt["stages"]),
                       "gradient": receipt["gradient"], "controller": receipt["controller"]}, indent=2))
     return 0
 

@@ -89,6 +89,14 @@ class SecureVault:
             pass
         return db
 
+    def _read_connect(self) -> sqlite3.Connection:
+        """Read encrypted rows without attempting schema writes or creating a DB."""
+        if self.path.is_symlink():
+            raise SecureStoreError("The local vault database cannot be a symbolic link.")
+        db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        db.execute("PRAGMA trusted_schema=OFF")
+        return db
+
     @staticmethod
     def _key(value: str) -> str:
         value = value.strip().lower()
@@ -119,7 +127,7 @@ class SecureVault:
         key = self._key(record_key)
         if not self.path.exists():
             return None
-        with self._connect() as db:
+        with self._read_connect() as db:
             row = db.execute(
                 "SELECT nonce,ciphertext FROM vault_records WHERE record_key=?", (key,)
             ).fetchone()
@@ -135,7 +143,7 @@ class SecureVault:
         key = self._key(record_key)
         if not self.path.exists():
             return False
-        with self._connect() as db:
+        with self._read_connect() as db:
             return db.execute(
                 "SELECT 1 FROM vault_records WHERE record_key=?", (key,)
             ).fetchone() is not None
@@ -145,7 +153,7 @@ class SecureVault:
         key = self._key(prefix)
         if not self.path.exists():
             return []
-        with self._connect() as db:
+        with self._read_connect() as db:
             return [row[0] for row in db.execute(
                 "SELECT record_key FROM vault_records WHERE substr(record_key,1,?)=? "
                 "ORDER BY record_key", (len(key), key)
@@ -207,6 +215,61 @@ class SecureVault:
                     "SELECT setting_key,setting_value FROM app_settings ORDER BY setting_key"
                 )
             }
+
+    def open_row_writer(self) -> "VaultRowWriter":
+        """Reuse a verified key and connection for a sequence of small rows."""
+        return VaultRowWriter(self)
+
+
+class VaultRowWriter:
+    """Durable per-row AES-GCM writes without reopening the vault per value.
+
+    Keep this object on one thread. Every put commits independently, and the
+    owner must close it when finished. The master key exists only in process
+    memory and is verified against the vault identity on construction.
+    """
+
+    def __init__(self, vault: SecureVault):
+        self.vault = vault
+        self.db = vault._connect()
+        try:
+            self.db.commit()
+            self.cipher = AESGCM(_get_or_create_master_key())
+        except Exception:
+            self.db.close()
+            raise
+
+    def put(self, record_key: str, value: bytes, *,
+            media_type: str = "application/octet-stream") -> None:
+        key = self.vault._key(record_key)
+        if not value or len(value) > 10 * 1024 * 1024:
+            raise SecureStoreError("Vault values must be between 1 byte and 10 MiB.")
+        if not media_type or len(media_type) > 120 or any(ord(c) < 32 for c in media_type):
+            raise SecureStoreError("Vault media type has an invalid format.")
+        nonce = os.urandom(12)
+        ciphertext = self.cipher.encrypt(nonce, value, self.vault._aad(key))
+        with self.db:
+            self.db.execute(
+                "INSERT INTO vault_records(record_key,nonce,ciphertext,media_type) VALUES(?,?,?,?) "
+                "ON CONFLICT(record_key) DO UPDATE SET nonce=excluded.nonce, "
+                "ciphertext=excluded.ciphertext,media_type=excluded.media_type,updated_at=CURRENT_TIMESTAMP",
+                (key, nonce, ciphertext, media_type),
+            )
+
+    def get(self, record_key: str) -> bytes | None:
+        key = self.vault._key(record_key)
+        row = self.db.execute(
+            "SELECT nonce,ciphertext FROM vault_records WHERE record_key=?", (key,)
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return self.cipher.decrypt(row[0], row[1], self.vault._aad(key))
+        except (InvalidTag, ValueError, TypeError) as exc:
+            raise SecureStoreError("Secret decryption or authentication failed.") from exc
+
+    def close(self) -> None:
+        self.db.close()
 
 
 def _vault() -> SecureVault:
@@ -359,8 +422,40 @@ def _legacy_sample(db: sqlite3.Connection) -> tuple[bytes, bytes, bytes] | None:
     return None
 
 
+def _read_existing_master_key() -> bytes:
+    """Verify an existing key without mutating the vault during a read."""
+    try:
+        with closing(_vault()._read_connect()) as db:
+            mode = db.execute("SELECT setting_value FROM app_settings WHERE setting_key=?",
+                              (OS_KEYRING_SETTING,)).fetchone()
+            if not mode or mode[0] not in {"0", "1"}:
+                raise SecureStoreError("The vault storage preference is unreadable.")
+            local = _load_file_vault_key()
+            remote = _read_keyring_key() if mode[0] == "1" and local is None else None
+            key = local or remote
+            if key is None:
+                raise SecureStoreError("Vault key unavailable. Restore the original key or unlock the keyring.")
+            pinned = db.execute("SELECT verifier FROM vault_identity WHERE id=1").fetchone()
+            verifier = hmac.digest(key, b"DaybreakSecurityScanner|vault-identity|v1", "sha256")
+            if pinned:
+                if not hmac.compare_digest(pinned[0], verifier):
+                    raise SecureStoreError("The available key does not match this vault. Restore the original key.")
+            else:
+                sample = _legacy_sample(db)
+                if sample:
+                    try:
+                        AESGCM(key).decrypt(*sample)
+                    except (InvalidTag, ValueError, TypeError) as exc:
+                        raise SecureStoreError("The original vault key could not be verified.") from exc
+            return key
+    except (OSError, sqlite3.Error) as exc:
+        raise SecureStoreError("Could not read the vault.") from exc
+
+
 def _get_or_create_master_key(*, allow_create: bool = True, switch_to: bool | None = None) -> bytes:
     """Serialize first use and migration across processes. Reads never mint a key."""
+    if not allow_create and switch_to is None:
+        return _read_existing_master_key()
     try:
         with closing(_vault()._connect()) as db, db:
             db.commit()

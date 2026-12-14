@@ -1,6 +1,7 @@
 """Pure validation state decisions; no database, cloud, or UI side effects."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -20,10 +21,15 @@ def validate_runtime_result(state: str, disposition: str) -> None:
 def preflight_next_state(*, workload: str, passed: bool, markers: dict[str, Any],
                          case_text: str) -> str:
     """A capability preflight never makes a POC valid or invalid."""
-    xfd_case = "ia32_xfd" in case_text.casefold() or " xfd" in case_text.casefold()
-    if (workload in {"candidate-xfd-preflight", "parallel-preflight"} and
-            passed and xfd_case and not markers.get("xfd_feature_available")):
-        return "runtime_inconclusive"
+    case_terms = set(re.findall(r"[a-z0-9]+", case_text.casefold()))
+    if passed:
+        for name, available in markers.items():
+            if not name.endswith("_feature_available") or available is not False:
+                continue
+            feature_terms = set(re.findall(r"[a-z0-9]+", name.removesuffix(
+                "_feature_available").casefold()))
+            if feature_terms and feature_terms <= case_terms:
+                return "runtime_inconclusive"
     return "harness_required"
 
 
@@ -34,7 +40,9 @@ def verdict_label(state: str, disposition: str = "") -> str:
         return "INVALID"
     if state == "runtime_inconclusive":
         return "BLOCKED"
-    if state == "harness_required":
+    if state in {"harness_required", "harness_build_required", "harness_build_blocked",
+                 "harness_review_required",
+                 "harness_blocked", "harness_reviewed"}:
         return "NEEDS RUNNER"
     if state == "deferred_missing_source_anchor":
         return "SOURCE GAP"

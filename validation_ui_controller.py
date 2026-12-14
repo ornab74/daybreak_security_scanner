@@ -36,24 +36,24 @@ class ValidationUIController:
                 continue
             self.repository.write_json(self.receipt_dir / f"control-{lane}.json", {
                 "stop_requested": False, "reason": "operator started queue", "updated_at": time.time()})
-            with (self.receipt_dir / f"queue-controller-{lane}.log").open("a", encoding="utf-8") as log:
-                subprocess.Popen(
-                    [str(executable), str(self.project_root / "validation_dispatcher.py"),
-                     "--loop", "--lane", lane, "--db", str(self.db_path),
-                     "--data-dir", str(self.data_dir)],
-                    cwd=self.project_root, stdout=log, stderr=subprocess.STDOUT,
-                    env={**os.environ, "DAYBREAK_DATA_DIR": str(self.data_dir)},
-                    start_new_session=True)
+            subprocess.Popen(
+                [str(executable), str(self.project_root / "workflow_vault.py"),
+                 "run", "validation_dispatcher",
+                 "--loop", "--lane", lane, "--db", str(self.db_path),
+                 "--data-dir", str(self.data_dir)],
+                cwd=self.project_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={**os.environ, "DAYBREAK_DATA_DIR": str(self.data_dir)},
+                start_new_session=True)
             started.append(lane)
         supervisor = self.repository.read_json(self.receipt_dir / "validation-supervisor.json")
         if time.time() - float(supervisor.get("updated_at", 0) or 0) >= 45:
-            with (self.receipt_dir / "validation-supervisor.log").open("a", encoding="utf-8") as log:
-                subprocess.Popen(
-                    [str(executable), str(self.project_root / "validation_supervisor.py"),
-                     "--data-dir", str(self.data_dir)],
-                    cwd=self.project_root, stdout=log, stderr=subprocess.STDOUT,
-                    env={**os.environ, "DAYBREAK_DATA_DIR": str(self.data_dir)},
-                    start_new_session=True)
+            subprocess.Popen(
+                [str(executable), str(self.project_root / "workflow_vault.py"),
+                 "run", "validation_supervisor",
+                 "--data-dir", str(self.data_dir)],
+                cwd=self.project_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={**os.environ, "DAYBREAK_DATA_DIR": str(self.data_dir)},
+                start_new_session=True)
         return started
 
     def stop(self) -> None:

@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "trigger_complete", "controls_complete", "oracle_complete", "stop_conditions_complete", "source_supported", "remaining_gate", "summary"],
+  "properties": {
+    "status": {"type": "string", "enum": ["reviewed", "blocked"]},
+    "trigger_complete": {"type": "boolean"},
+    "controls_complete": {"type": "boolean"},
+    "oracle_complete": {"type": "boolean"},
+    "stop_conditions_complete": {"type": "boolean"},
+    "source_supported": {"type": "boolean"},
+    "remaining_gate": {"type": "string", "maxLength": 500},
+    "summary": {"type": "string", "maxLength": 180}
+  }
+}
