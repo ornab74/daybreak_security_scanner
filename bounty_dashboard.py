@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import tkinter as tk
 
 from bounty_workspace import BountyStore, INTEGRATIONS
+from poc_fleet import FleetConfig, FleetRunner, FleetStore, OpenAIStreamProvider
 
 
 DEFAULT_COLORS = {
@@ -113,7 +114,8 @@ class BountyDashboard(tk.Frame):
         self.tabs = ttk.Notebook(self, style="Bounty.TNotebook")
         self.tabs.pack(fill="both", expand=True)
         self.pages = {}
-        for name in ("Overview", "Engagements & Scope", "Run Surfaces", "Report Library", "Memory Surface", "Integrations"):
+        for name in ("Overview", "Engagements & Scope", "Run Surfaces", "Report Library",
+                     "Memory Surface", "POC Fleet", "Integrations"):
             page = tk.Frame(self.tabs, bg=self.colors["bg"], padx=3, pady=10)
             self.tabs.add(page, text=name)
             self.pages[name] = page
@@ -122,6 +124,7 @@ class BountyDashboard(tk.Frame):
         self._build_runs()
         self._build_reports()
         self._build_memory()
+        self._build_poc_fleet()
         self._build_integrations()
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
@@ -251,6 +254,162 @@ class BountyDashboard(tk.Frame):
         self.memory_output.insert("1.0", "Select a working set or enter a query. Memory loads automatically when this tab opens.")
         self.chroma_canvas.create_text(24, 24, anchor="nw", text="Memory working set will load here.",
                                        fill=self.colors["muted"], font=("TkDefaultFont", -11))
+
+    def _build_poc_fleet(self):
+        page = self.pages["POC Fleet"]
+        self.fleet_store = FleetStore(self.store.data_dir / "poc-fleet.sqlite3")
+        self._fleet_active = False
+        self._fleet_queue = queue.Queue()
+        self._fleet_checks = {}
+        setup = self._card(page, 11); setup.pack(fill="x", pady=(0, 9))
+        self._label(setup, "BOUNDED POC IDEA FLEET", 14, self.colors["mint"], True).pack(anchor="w")
+        self._label(
+            setup,
+            "Generates untrusted, deduplicated hypotheses only. Checking APPROVE changes local review state; "
+            "it does not execute a POC. AWS validation remains a separate one-candidate DryRun workflow.",
+            11, self.colors["muted"], wraplength=1050,
+        ).pack(anchor="w", pady=(4, 8))
+        controls = tk.Frame(setup, bg=setup["bg"]); controls.pack(fill="x")
+        self.fleet_model = tk.StringVar(value="gpt-5.6-luna")
+        self.fleet_workers = tk.StringVar(value="40")
+        self.fleet_seconds = tk.StringVar(value="90")
+        self.fleet_budget = tk.StringVar(value="15")
+        self.fleet_input_price = tk.StringVar(value="")
+        self.fleet_output_price = tk.StringVar(value="")
+        for title, variable, width in (
+            ("Exact model", self.fleet_model, 22), ("Workers", self.fleet_workers, 6),
+            ("Seconds", self.fleet_seconds, 6), ("Budget $", self.fleet_budget, 7),
+            ("Input $/1M", self.fleet_input_price, 10),
+            ("Output $/1M", self.fleet_output_price, 10),
+        ):
+            box = tk.Frame(controls, bg=controls["bg"]); box.pack(side="left", padx=(0, 7))
+            self._label(box, title, 9, self.colors["muted"], True).pack(anchor="w")
+            tk.Entry(box, textvariable=variable, width=width, bg=self.colors["deep"],
+                     fg=self.colors["fg"], insertbackground=self.colors["mint"], relief="flat",
+                     bd=5).pack()
+        self.fleet_run = self._button(controls, "Generate ideas", self._start_fleet, True)
+        self.fleet_run.pack(side="left", padx=(4, 0), pady=(12, 0))
+        self.fleet_status = self._label(setup, "IDLE · no paid request prepared", 10, self.colors["cyan"], True)
+        self.fleet_status.pack(anchor="w", pady=(8, 0))
+
+        actions = tk.Frame(page, bg=page["bg"]); actions.pack(fill="x", pady=(0, 7))
+        self._button(actions, "Refresh", self._refresh_fleet).pack(side="left")
+        self._button(actions, "Apply checkbox reviews", self._apply_fleet_reviews, True).pack(side="left", padx=7)
+        self._label(actions, "Thumbs rate usefulness; the approval checkbox is the execution gate.",
+                    10, self.colors["muted"]).pack(side="left", padx=8)
+        outer = self._card(page, 8); outer.pack(fill="both", expand=True)
+        self.fleet_canvas = tk.Canvas(outer, bg=outer["bg"], highlightthickness=0)
+        scrollbar = ttk.Scrollbar(outer, orient="vertical", command=self.fleet_canvas.yview)
+        self.fleet_rows = tk.Frame(self.fleet_canvas, bg=outer["bg"])
+        self.fleet_rows.bind("<Configure>", lambda _e: self.fleet_canvas.configure(
+            scrollregion=self.fleet_canvas.bbox("all")))
+        self.fleet_canvas.create_window((0, 0), window=self.fleet_rows, anchor="nw")
+        self.fleet_canvas.configure(yscrollcommand=scrollbar.set)
+        self.fleet_canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self._refresh_fleet()
+
+    def _fleet_config(self):
+        return FleetConfig(
+            models=tuple(item.strip() for item in self.fleet_model.get().split(",") if item.strip()),
+            workers=int(self.fleet_workers.get()), duration_seconds=int(self.fleet_seconds.get()),
+            budget_usd=float(self.fleet_budget.get()), max_output_tokens=1200,
+            input_usd_per_million=float(self.fleet_input_price.get()),
+            output_usd_per_million=float(self.fleet_output_price.get()),
+        ).validate()
+
+    def _start_fleet(self):
+        from secure_store import load_api_key
+        if self._fleet_active:
+            return
+        try:
+            config = self._fleet_config()
+            api_key = os.getenv("OPENAI_API_KEY", "").strip() or load_api_key()
+            if not api_key:
+                raise ValueError("Save an OpenAI key in Settings first.")
+            campaign = self.fleet_store.create_campaign(config, jobs=400)
+        except Exception as exc:
+            messagebox.showerror("POC Fleet setup", str(exc), parent=self)
+            return
+        self._fleet_active = True
+        self.fleet_run.configure(state="disabled")
+        self.fleet_status.configure(text=f"RUNNING · {campaign} · generation only", fg=self.colors["mint"])
+
+        def worker():
+            provider = None
+            try:
+                provider = OpenAIStreamProvider(api_key)
+                result = FleetRunner(
+                    self.fleet_store, provider,
+                    emit=lambda job, kind, delta: self._fleet_queue.put((kind, job, delta)),
+                ).run(campaign, config)
+                self._fleet_queue.put(("done", campaign, result))
+            except Exception as exc:
+                self._fleet_queue.put(("error", campaign, str(exc)[:2000]))
+            finally:
+                if provider is not None:
+                    provider.close()
+        threading.Thread(target=worker, daemon=True, name="daybreak-poc-fleet").start()
+        self.after(150, self._poll_fleet)
+
+    def _poll_fleet(self):
+        terminal = False
+        try:
+            while True:
+                kind, identity, payload = self._fleet_queue.get_nowait()
+                if kind in {"accepted", "duplicate"}:
+                    self.fleet_status.configure(text=f"RUNNING · last event {kind} · {identity}")
+                    self._refresh_fleet()
+                elif kind == "done":
+                    self.fleet_status.configure(
+                        text=(f"STOPPED · {payload['candidate_count']} unique · "
+                              f"reserved ≤ ${payload['reserved_usd_upper_bound']:.4f} · "
+                              f"{payload['stop_reason']}"), fg=self.colors["cyan"])
+                    terminal = True
+                    self._refresh_fleet()
+                elif kind == "error":
+                    self.fleet_status.configure(text="FAILED · " + str(payload)[:300], fg=self.colors["red"])
+                    terminal = True
+        except queue.Empty:
+            pass
+        if terminal:
+            self._fleet_active = False
+            self.fleet_run.configure(state="normal")
+        elif self.winfo_exists():
+            self.after(150, self._poll_fleet)
+
+    def _refresh_fleet(self):
+        for child in self.fleet_rows.winfo_children():
+            child.destroy()
+        self._fleet_checks = {}
+        campaigns = self.fleet_store.campaigns(1)
+        if not campaigns:
+            self._label(self.fleet_rows, "No campaigns yet.", 11, self.colors["muted"]).pack(anchor="w", padx=8, pady=8)
+            return
+        for row in self.fleet_store.candidates(campaigns[0]["id"]):
+            card = tk.Frame(self.fleet_rows, bg=self.colors["deep"], padx=8, pady=7,
+                            highlightbackground=self.colors["edge"], highlightthickness=1)
+            card.pack(fill="x", padx=3, pady=3)
+            selected = tk.BooleanVar(value=row["review_state"] == "approved")
+            self._fleet_checks[row["id"]] = selected
+            tk.Checkbutton(card, text="APPROVE", variable=selected, bg=card["bg"], fg=self.colors["mint"],
+                           selectcolor=self.colors["panel"], activebackground=card["bg"],
+                           activeforeground=self.colors["mint"]).pack(side="left")
+            self._label(card, row["title"], 11, bold=True, wraplength=600).pack(side="left", padx=8)
+            self._button(card, "Thumbs up", lambda cid=row["id"]: self._vote_fleet(cid, 1)).pack(side="right")
+            self._button(card, "Thumbs down", lambda cid=row["id"]: self._vote_fleet(cid, -1)).pack(side="right", padx=5)
+            self._label(card, f"similarity {row['nearest_score']:.2f} · {row['review_state']} · rating {row['rating']}",
+                        9, self.colors["muted"]).pack(side="right", padx=8)
+
+    def _vote_fleet(self, candidate_id, rating):
+        self.fleet_store.vote(candidate_id, rating)
+        self._refresh_fleet()
+
+    def _apply_fleet_reviews(self):
+        for candidate_id, selected in self._fleet_checks.items():
+            self.fleet_store.review(candidate_id, selected.get())
+        self.notify("Saved individual POC approval checkboxes; no POC was executed")
+        self._refresh_fleet()
 
     def _on_tab_changed(self, _event=None):
         try:

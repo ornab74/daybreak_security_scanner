@@ -215,6 +215,43 @@ CustomTkinter only after establishing a writable GUI home. Preserve the Xft
 runtime switch and polygon fallback. Test screenshots at a stable resolution and
 compare all eleven sections. See [UI installation](ui-installation.md).
 
+### Inspecting the shared desktop
+
+When native desktop controls are unavailable, capture the known Daybreak window
+from X11 and inspect that image before diagnosing a visual problem:
+
+```sh
+ffmpeg -nostdin -loglevel error -f x11grab -window_id 0x600286 \
+  -video_size 1460x960 -i :0.0 -frames:v 1 \
+  daybreak-keyring-disabled-window-20261214.png
+```
+
+The window ID and dimensions are observations, not constants. Re-discover them
+after a restart or resize and never capture the whole desktop when a bounded
+application window is sufficient. Keep credentials, keyring prompts, tokens,
+and unrelated windows out of screenshots. A screenshot supports UI diagnosis;
+it does not authorize clicking a billable action or running a POC.
+
+## Concurrent POC idea fleet
+
+`poc_fleet.py` and the Bounty Submission → POC Fleet page provide bounded,
+generation-only concurrency. SQLite owns campaigns, expiring worker leases,
+stream events, candidate review state, and single-use validation claims. Local
+feature vectors and stable fingerprints reject cross-worker duplicates before
+review. The model output is untrusted and cannot mark itself approved.
+
+Fleet runs require exact model IDs, verified input/output prices, a duration of
+at most 120 seconds, no more than 40 workers, and a budget ceiling of at most
+$20. Each request reserves its worst-case cost before it starts. A campaign can
+generate hundreds of queued jobs, but it stops admitting requests at its time
+or cost ceiling.
+
+The APPROVE checkbox is per candidate. Saving it changes only local state. A
+validator may atomically claim one approved candidate once, then must still use
+the independent AWS discovery, exact DryRun, price/runtime, scope, receipt, and
+cleanup gates. Never batch-launch approved candidates and never interpret a
+thumbs-up as execution approval.
+
 ## Test and checkpoint discipline
 
 Before a checkpoint:

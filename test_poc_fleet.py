@@ -1,0 +1,138 @@
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from poc_fleet import FleetConfig, FleetRunner, FleetStore, fingerprint
+
+
+def candidate(name="alpha", mechanism="nested VMX recovery path"):
+    return {
+        "title": f"Candidate {name}",
+        "mechanism": mechanism,
+        "source_anchor": f"arch/x86/kvm/vmx/{name}.c",
+        "guest_trigger": f"bounded guest ioctl sequence {name}",
+        "observable": f"counter delta {name}",
+        "negative_control": f"same sequence without {name}",
+        "stop_condition": "stop on first kernel warning or 5 seconds",
+        "novelty_key": name,
+    }
+
+
+class FakeProvider:
+    def __init__(self, *, duplicate=False, delay=0):
+        self.duplicate, self.delay = duplicate, delay
+        self.lock = threading.Lock()
+        self.calls = 0
+
+    def generate(self, *, model, prompt, max_output_tokens, emit):
+        with self.lock:
+            self.calls += 1
+            number = self.calls
+        if self.delay:
+            time.sleep(self.delay)
+        document = candidate("same" if self.duplicate else f"lane-{number}")
+        raw = json.dumps(document)
+        emit(raw[:20]); emit(raw[20:])
+        return document, len(prompt) // 4, len(raw) // 4
+
+
+class POCFleetTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.store = FleetStore(Path(self.temp.name) / "fleet.sqlite3")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @staticmethod
+    def config(**values):
+        base = dict(
+            models=("gpt-5.6-luna",), workers=4, duration_seconds=5,
+            budget_usd=1.0, max_output_tokens=128,
+            input_usd_per_million=1.0, output_usd_per_million=1.0,
+        )
+        base.update(values)
+        return FleetConfig(**base)
+
+    def test_configuration_fails_closed_without_verified_prices(self):
+        with self.assertRaisesRegex(ValueError, "prices"):
+            FleetConfig(models=("gpt-5.6-luna",)).validate()
+        with self.assertRaisesRegex(ValueError, "Workers"):
+            self.config(workers=41).validate()
+        with self.assertRaisesRegex(ValueError, "at most"):
+            self.config(budget_usd=20.01).validate()
+
+    def test_leases_are_atomic_and_expired_lease_is_recoverable(self):
+        campaign = self.store.create_campaign(self.config(workers=2), jobs=2)
+        self.store.start(campaign)
+        first = self.store.claim_job(campaign, "one", lease_seconds=0)
+        recovered = self.store.claim_job(campaign, "two")
+        self.assertEqual(first["id"], recovered["id"])
+        with self.store.connect() as db:
+            row = db.execute("SELECT attempts,lease_owner FROM jobs WHERE id=?", (first["id"],)).fetchone()
+        self.assertEqual(row["attempts"], 2)
+        self.assertEqual(row["lease_owner"], "two")
+
+    def test_exact_and_vector_duplicates_are_rejected_transactionally(self):
+        campaign = self.store.create_campaign(self.config(workers=2), jobs=2)
+        self.store.start(campaign)
+        first = self.store.claim_job(campaign, "one")
+        second = self.store.claim_job(campaign, "two")
+        accepted, candidate_id, _ = self.store.accept_candidate(campaign, first["id"], candidate(), .88)
+        duplicate, matched, score = self.store.accept_candidate(campaign, second["id"], candidate(), .88)
+        self.assertTrue(accepted)
+        self.assertFalse(duplicate)
+        self.assertEqual(matched, candidate_id)
+        self.assertEqual(score, 1.0)
+        self.assertEqual(len(self.store.candidates(campaign)), 1)
+
+    def test_streams_persist_and_forty_worker_bound_is_enforced(self):
+        config = self.config(workers=8, budget_usd=2.0)
+        campaign = self.store.create_campaign(config, jobs=16)
+        events = []
+        result = FleetRunner(self.store, FakeProvider(),
+                             emit=lambda job, kind, delta: events.append((job, kind, delta))).run(campaign, config)
+        self.assertEqual(result["workers"], 8)
+        self.assertGreater(result["candidate_count"], 1)
+        self.assertTrue(result["generation_only"])
+        with self.store.connect() as db:
+            count = db.execute("SELECT COUNT(*) FROM stream_events").fetchone()[0]
+        self.assertGreaterEqual(count, result["candidate_count"] * 2)
+        self.assertTrue(any(kind == "accepted" for _, kind, _ in events))
+
+    def test_budget_reservation_stops_before_overspend(self):
+        config = self.config(
+            workers=4, budget_usd=.001, max_output_tokens=128,
+            input_usd_per_million=1.0, output_usd_per_million=5.0,
+        )
+        campaign = self.store.create_campaign(config, jobs=100)
+        provider = FakeProvider()
+        result = FleetRunner(self.store, provider).run(campaign, config)
+        self.assertLessEqual(result["reserved_usd_upper_bound"], config.budget_usd)
+        self.assertLess(provider.calls, 100)
+
+    def test_validation_claim_requires_individual_approval_and_is_single_use(self):
+        campaign = self.store.create_campaign(self.config(workers=1), jobs=1)
+        self.store.start(campaign)
+        job = self.store.claim_job(campaign, "one")
+        _, candidate_id, _ = self.store.accept_candidate(campaign, job["id"], candidate(), .88)
+        with self.assertRaises(PermissionError):
+            self.store.claim_for_validation(candidate_id)
+        self.store.vote(candidate_id, 1)
+        self.store.review(candidate_id, True)
+        claimed = self.store.claim_for_validation(candidate_id)
+        self.assertEqual(claimed["id"], candidate_id)
+        with self.assertRaises(PermissionError):
+            self.store.claim_for_validation(candidate_id)
+
+    def test_fingerprint_ignores_title_wording(self):
+        left, right = candidate(), candidate()
+        right["title"] = "Completely different prose"
+        self.assertEqual(fingerprint(left), fingerprint(right))
+
+
+if __name__ == "__main__":
+    unittest.main()
