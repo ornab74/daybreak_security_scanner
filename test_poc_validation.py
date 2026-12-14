@@ -37,6 +37,12 @@ class ValidationPlannerTests(unittest.TestCase):
             self.assertEqual(metrics["decisive_cases"], 0)
             self.assertEqual(metrics["invalid_candidates"], 0)
             self.assertEqual(metrics["validation_rate"], 0)
+            with store.connect() as db:
+                db.execute("UPDATE validation_cases SET state='harness_required'")
+                db.commit()
+            held = planner.metrics()
+            self.assertEqual(held["in_progress_cases"], 0)
+            self.assertEqual(held["awaiting_harness_cases"], held["root_cause_clusters"])
 
             source = Path(directory) / "linux"
             (source / "arch/x86/kvm/vmx").mkdir(parents=True)

@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -3408,11 +3409,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             self.aws_validation_state = self._label(head, "IDLE", self.MUTED, 10, True)
             self.aws_validation_state.pack(side="left", padx=10)
             self._button(head, "STOP ACTIVE AWS", self._aws_validation_stop).pack(side="right")
+            self._button(head, "START QUEUE", self._aws_validation_start).pack(side="right", padx=5)
             self._label(
                 frame,
                 "VALID requires a reproduced security-boundary violation. INVALID requires the complete trigger "
-                "and matched controls to defeat the claim. IN PROGRESS automatically advances; BLOCKED is reserved "
-                "for exhausted environment prerequisites.",
+                "and matched controls to defeat the claim. A planning spec does not execute a test. "
+                "NEEDS RUNNER requires an executable trusted harness; SOURCE GAP requires a bound source anchor.",
                 self.MUTED, 10, wraplength=820,
             ).pack(anchor="w", pady=(4, 7))
             self.aws_validation_summary = self._label(frame, "Loading validation queue…", self.FG, 10)
@@ -3467,7 +3469,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             )
             template_surface.pack(fill="x", pady=(6, 1))
             self._label(
-                template_surface, "REUSABLE HARNESS TEMPLATES · REVIEW QUEUE",
+                template_surface, "REUSABLE HARNESS SPECS · PLANNING ONLY",
                 self.ACCENTS[1], 10, True,
             ).pack(anchor="w")
             self.aws_template_summary = self._label(
@@ -3601,6 +3603,38 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             text_box.tag_configure("heading", foreground=self.ACCENTS[0], font=(self.family, -11, "bold"))
             text_box.configure(state="disabled")
 
+        def _aws_validation_start(self):
+            """Start bounded queue controllers for the selected lanes."""
+            try:
+                from bounty_workspace import BountyStore
+                receipt_dir = BountyStore().data_dir / "aws-kvm"
+                receipt_dir.mkdir(parents=True, exist_ok=True)
+                executable = Path(__file__).resolve().with_name(".venv") / "bin" / "python"
+                if not executable.is_file():
+                    executable = Path(sys.executable)
+                started = []
+                for index in range(max(1, min(8, self.aws_lane_count.get()))):
+                    lane = f"lane-{chr(ord('a') + index)}"
+                    status_path = receipt_dir / f"queue-controller-{lane}.json"
+                    try:
+                        status = json.loads(status_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        status = {}
+                    if time.time() - float(status.get("updated_at", 0) or 0) < 30:
+                        continue
+                    with (receipt_dir / f"queue-controller-{lane}.log").open("a", encoding="utf-8") as log:
+                        subprocess.Popen(
+                            [str(executable), str(Path(__file__).resolve().with_name("validation_dispatcher.py")),
+                             "--loop", "--lane", lane],
+                            cwd=Path(__file__).resolve().parent, stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                    started.append(lane)
+                self.notify("Started queue controllers: " + ", ".join(started) if started else
+                            "Queue controllers already have a recent heartbeat")
+            except Exception as exc:
+                self.notify(f"Queue start failed: {str(exc)[:180]}")
+
         def _aws_validation_stop(self):
             try:
                 from bounty_workspace import BountyStore
@@ -3629,6 +3663,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 return "INVALID"
             if row.get("state") == "runtime_inconclusive":
                 return "BLOCKED"
+            if row.get("state") == "harness_required":
+                return "NEEDS RUNNER"
+            if row.get("state") == "deferred_missing_source_anchor":
+                return "SOURCE GAP"
             return "IN PROGRESS"
 
         def _poll_aws_validation_live(self):
@@ -3636,22 +3674,35 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 from bounty_workspace import BountyStore
                 from poc_fleet import FleetStore
                 from poc_validation import ValidationPlanner
+                from validation_dispatcher import TRUSTED_CANDIDATE_RUNNERS
                 data_dir = BountyStore().data_dir
                 planner = ValidationPlanner(FleetStore(data_dir / "poc-fleet.sqlite3"))
                 cases = planner.top_cases(50)
                 queue_state = planner.queue_snapshot(event_limit=30)
                 queue_leases = queue_state["active"]
                 receipt_dir = data_dir / "aws-kvm"
-                controller_path = receipt_dir / "queue-controller.json"
-                controller = {}
-                if controller_path.is_file():
-                    controller = json.loads(controller_path.read_text(encoding="utf-8"))
-                controller_state = str(controller.get("state", "not running")).replace("_", " ").upper()
-                controller_age = max(0, time.time() - float(controller.get("updated_at", 0) or 0))
-                controller_color = self.ACCENTS[2] if controller_state == "DISPATCHING" and controller_age < 45 else self.AMBER
+                controllers = []
+                for lane in (f"lane-{chr(ord('a') + index)}" for index in range(self.aws_lane_count.get())):
+                    path = receipt_dir / f"queue-controller-{lane}.json"
+                    if path.is_file():
+                        controllers.append(json.loads(path.read_text(encoding="utf-8")))
+                if not controllers:
+                    path = receipt_dir / "queue-controller.json"
+                    if path.is_file():
+                        controllers.append(json.loads(path.read_text(encoding="utf-8")))
+                fresh_controllers = [item for item in controllers if
+                                     time.time() - float(item.get("updated_at", 0) or 0) < 45]
+                controller = next((item for item in fresh_controllers if
+                                   str(item.get("state", "")).endswith("_running")),
+                                  fresh_controllers[0] if fresh_controllers else {})
+                controller_state = str(controller.get("state", "stopped" if controllers else "not running")).replace("_", " ").upper()
+                controller_age = min((max(0, time.time() - float(item.get("updated_at", 0) or 0))
+                                      for item in controllers), default=0)
+                controller_color = self.ACCENTS[2] if fresh_controllers else self.AMBER
                 self.aws_validation_dispatcher.configure(text=(
                     f"AUTONOMOUS DISPATCHER · {controller_state} · "
-                    f"heartbeat {controller_age:.0f}s ago · display capacity {self.aws_lane_count.get()} lanes"
+                    f"{len(fresh_controllers)}/{self.aws_lane_count.get()} lanes responding · "
+                    f"last heartbeat {controller_age:.0f}s ago"
                 ), fg=controller_color)
                 live_states = []
                 live_paths = sorted(
@@ -3675,15 +3726,15 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 markers = result.get("markers") or {}
                 cleanup = result.get("cleanup") or {}
                 live = bool(active_states)
-                stage = str(live_state.get("workload") or latest.get("workload") or markers.get("workload") or "no AWS run")
+                stage = str(live_state.get("workload") or "no active AWS node") if live else "no active AWS node"
                 status = f"RUNNING {len(active_states)}" if live else "IDLE"
                 if queue_leases and not live:
                     status = f"PREPARING {len(queue_leases)}"
-                if result and not live:
-                    status = "INFRA PASS" if result.get("passed") else "INCONCLUSIVE"
+                if not live and not queue_leases and planner.metrics()["awaiting_harness_cases"]:
+                    status = "NEEDS TRUSTED RUNNER"
                 self.aws_validation_state.configure(
                     text=f"{status} · {stage}",
-                    fg=self.ACCENTS[0] if status == "INFRA PASS" else self.AMBER if status != "IDLE" else self.MUTED,
+                    fg=self.ACCENTS[0] if live else self.AMBER if status != "IDLE" else self.MUTED,
                 )
                 metrics = planner.metrics()
                 with planner.store.connect() as db:
@@ -3691,9 +3742,18 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                         "SELECT family_key,label,state,owner,updated_at FROM harness_template_tasks "
                         "ORDER BY updated_at DESC LIMIT 16"
                     )]
+                    runner_ids = tuple(TRUSTED_CANDIDATE_RUNNERS)
+                    runnable_cases = 0
+                    if runner_ids:
+                        placeholders = ",".join("?" for _ in runner_ids)
+                        runnable_cases = db.execute(
+                            "SELECT COUNT(*) FROM validation_cases WHERE state='harness_required' "
+                            "AND representative_id IN (" + placeholders + ")", runner_ids,
+                        ).fetchone()[0]
                 template_by_lane = {
                     str(item.get("owner", "")).removeprefix("template-"): item
-                    for item in template_tasks if str(item.get("owner", "")).startswith("template-")
+                    for item in template_tasks if item.get("state") == "planning" and
+                    str(item.get("owner", "")).startswith("template-")
                 }
                 template_counts = {}
                 for task in template_tasks:
@@ -3702,7 +3762,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"{template_counts.get('planning', 0)} planning · "
                     f"{template_counts.get('queued', 0)} queued · "
                     f"{template_counts.get('review_required', 0)} pending gate · "
-                    f"{template_counts.get('auto_approved', 0)} auto-approved"
+                    f"{template_counts.get('auto_approved', 0)} specs ready · "
+                    f"{len(TRUSTED_CANDIDATE_RUNNERS)} runner(s) registered · "
+                    f"{runnable_cases} currently runnable"
                 ), fg=self.ACCENTS[1] if template_tasks else self.MUTED)
                 template_digest = hashlib.sha256(json.dumps(template_tasks, sort_keys=True).encode()).hexdigest()
                 if template_digest != getattr(self, "_aws_template_render_digest", ""):
@@ -3712,7 +3774,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     for task in template_tasks[:8]:
                         row = tk.Frame(self.aws_template_rows, bg=self.BG, padx=6, pady=3)
                         row.pack(fill="x", pady=1)
-                        state = str(task.get("state", "unknown")).replace("_", " ").upper()
+                        state = ("SPEC READY" if task.get("state") == "auto_approved" else
+                                 str(task.get("state", "unknown")).replace("_", " ").upper())
                         color = (self.ACCENTS[2] if task.get("state") == "planning" else
                                  self.ACCENTS[0] if task.get("state") == "auto_approved" else
                                  self.ACCENTS[1] if task.get("state") == "review_required" else self.MUTED)
@@ -3761,11 +3824,13 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                             worker_parts.append(f"{lane.upper()} template planning · {template.get('family_key', '')}")
                         else:
                             self.aws_validation_lane_labels[lane].configure(
-                                text="STANDBY · awaiting priority case", fg=self.MUTED,
+                                text=("NEEDS TRUSTED RUNNER · no executable case queued" if
+                                      metrics["awaiting_harness_cases"] else "STANDBY · awaiting priority case"),
+                                fg=self.AMBER if metrics["awaiting_harness_cases"] else self.MUTED,
                             )
                             worker_parts.append(f"{lane.upper()} standby")
                 self.aws_validation_workers.configure(text=(
-                    "CODEX · gpt-5.6-luna · reasoning low · Daybreak Blue · "
+                    "VALIDATION LANES · "
                     + " · ".join(worker_parts)
                 ))
                 self.aws_validation_summary.configure(text=(
@@ -3775,10 +3840,12 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     f"{metrics['confirmed_vulnerabilities']} valid · "
                     f"{metrics['invalid_candidates']} invalid · "
                     f"{metrics['blocked_candidates']} blocked · "
+                    f"{metrics['awaiting_harness_cases']} need runner · "
+                    f"{metrics['awaiting_source_cases']} source gaps · "
                     f"validation rate {metrics['validation_rate']:.1%} · "
-                    f"AWS {live_state.get('state', cleanup.get('final_state', 'n/a'))} · "
-                    f"runtime {max([float(item.get('runtime_seconds', 0)) for item in active_states] or [float(live_state.get('runtime_seconds', 0))]):.0f}s · "
-                    f"batch compute ≤ ${sum(float(item.get('compute_upper_estimate_usd', 0)) for item in (active_states or [live_state])):.4f}"
+                    f"AWS {live_state.get('state', 'idle') if live else 'idle'} · "
+                    f"runtime {max([float(item.get('runtime_seconds', 0)) for item in active_states] or [0]):.0f}s · "
+                    f"active compute ≤ ${sum(float(item.get('compute_upper_estimate_usd', 0)) for item in active_states):.4f}"
                 ))
                 for index, node in enumerate(("A", "B")):
                     _card, box, _scroll = self.aws_validation_node_logs[node]

@@ -311,7 +311,10 @@ class ValidationPlanner:
             "decisive_cases": int(confirmed + invalid),
             "invalid_candidates": int(invalid),
             "blocked_candidates": int(blocked),
-            "in_progress_cases": int(max(0, cases - confirmed - invalid - blocked)),
+            "in_progress_cases": int(sum(states.get(state, 0) for state in
+                                         ("queued", "source_bound", "runtime_exploratory"))),
+            "awaiting_harness_cases": int(states.get("harness_required", 0)),
+            "awaiting_source_cases": int(states.get("deferred_missing_source_anchor", 0)),
             "validation_rate": round(confirmed / max(1, cases), 4),
             "token_cost_usd": round(float(token_cost), 6),
             "token_cost_per_confirmed": None if not confirmed else round(float(token_cost) / confirmed, 6),
@@ -532,6 +535,41 @@ class ValidationPlanner:
                 "INSERT INTO validation_events(case_id,owner,phase,kind,detail,created_at) "
                 "VALUES(?,?,?,?,?,?)",
                 (row["id"], owner, phase, "claimed", "priority queue lease acquired", now),
+            )
+            db.commit()
+            return dict(row)
+
+    def claim_trusted_runner(self, owner: str, candidate_ids: tuple[str, ...],
+                             *, lease_seconds: int = 3600) -> dict[str, Any] | None:
+        """Atomically lease the highest-priority held case with a code-owned runner."""
+        if not owner or not candidate_ids or not 30 <= lease_seconds <= 3600:
+            raise ValueError("Trusted runner lease parameters are invalid.")
+        now = time.time()
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM validation_leases WHERE lease_until<=?", (now,))
+            placeholders = ",".join("?" for _ in candidate_ids)
+            row = db.execute(
+                "SELECT v.*,c.title,c.document_json,c.vector_json FROM validation_cases v "
+                "JOIN candidates c ON c.id=v.representative_id "
+                "LEFT JOIN validation_leases l ON l.case_id=v.id "
+                "WHERE l.case_id IS NULL AND v.state='harness_required' "
+                "AND v.disposition='deferred' AND v.representative_id IN (" + placeholders + ") "
+                "ORDER BY v.priority DESC,v.id LIMIT 1", candidate_ids,
+            ).fetchone()
+            if row is None:
+                db.commit()
+                return None
+            db.execute(
+                "INSERT INTO validation_leases(case_id,owner,phase,lease_until,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (row["id"], owner[:120], "candidate_runner", now + lease_seconds, now, now),
+            )
+            db.execute(
+                "INSERT INTO validation_events(case_id,owner,phase,kind,detail,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (row["id"], owner[:120], "candidate_runner", "claimed",
+                 "trusted candidate runner lease acquired", now),
             )
             db.commit()
             return dict(row)

@@ -444,6 +444,65 @@ AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA = (
     )
 )
 
+_ROLLBACK_NMI_SOURCE = (
+    POC_HARNESS_ROOT / "poc-671d7dd2921c42dc.c.inc"
+).read_text(encoding="utf-8")
+AWS_KVM_CANDIDATE_VMX_ROLLBACK_NMI_USER_DATA = AWS_KVM_EXPLORATORY_VMX_USER_DATA.replace(
+    "DAYBREAK_STAGE=exploratory-vmx", "DAYBREAK_STAGE=candidate-vmx-rollback-nmi"
+).replace(
+    "git -C /tmp/kvm-unit-tests checkout -q --detach FETCH_HEAD",
+    "git -C /tmp/kvm-unit-tests checkout -q --detach FETCH_HEAD\n"
+    "cat >/tmp/daybreak-rollback-nmi.inc <<'DAYBREAK_ROLLBACK_SOURCE'\n"
+    + _ROLLBACK_NMI_SOURCE
+    + "DAYBREAK_ROLLBACK_SOURCE\n"
+    "python3 - <<'DAYBREAK_INSERT_ROLLBACK'\n"
+    "from pathlib import Path\n"
+    "path = Path('/tmp/kvm-unit-tests/x86/vmx_tests.c')\n"
+    "text = path.read_text()\n"
+    "body = Path('/tmp/daybreak-rollback-nmi.inc').read_text()\n"
+    "anchor = 'static void vmx_intr_window_test_guest(void)'\n"
+    "registry = '\\tTEST(vmx_nmi_window_test),'\n"
+    "assert text.count(anchor) == text.count(registry) == 1\n"
+    "text = text.replace(anchor, body + '\\n' + anchor)\n"
+    "text = text.replace(registry, registry + '\\n\\tTEST(daybreak_failed_entry_nmi_trigger),"
+    "\\n\\tTEST(daybreak_failed_entry_nmi_control_no_event),"
+    "\\n\\tTEST(daybreak_failed_entry_nmi_control_valid_entry),')\n"
+    "path.write_text(text)\n"
+    "DAYBREAK_INSERT_ROLLBACK\n"
+    "git -C /tmp/kvm-unit-tests diff --check\n"
+    "echo 'DAYBREAK_CANDIDATE_SOURCE_INSTALLED=1'",
+).replace(
+    "-cpu host -append 'EPT_A/D_disabled vmx_nmi_window_test vmx_guest_state_area_test'",
+    "-cpu host -append 'daybreak_failed_entry_nmi_trigger "
+    "daybreak_failed_entry_nmi_control_no_event "
+    "daybreak_failed_entry_nmi_control_valid_entry'",
+).replace(
+    "DAYBREAK_EXPLORATORY_VMX=PASS", "DAYBREAK_CANDIDATE_ROLLBACK_NMI=PASS",
+)
+_rollback_test_names = (
+    "daybreak_failed_entry_nmi_trigger "
+    "daybreak_failed_entry_nmi_control_no_event "
+    "daybreak_failed_entry_nmi_control_valid_entry"
+)
+_rollback_single_run = _candidate_single_run.replace(
+    "daybreak_ept_failed_entry_nmi_trigger daybreak_ept_failed_entry_nmi_control_no_nmi "
+    "daybreak_ept_failed_entry_nmi_control_valid_entry", _rollback_test_names,
+)
+_rollback_two_runs = _candidate_two_runs.replace(
+    "daybreak_ept_failed_entry_nmi_trigger daybreak_ept_failed_entry_nmi_control_no_nmi "
+    "daybreak_ept_failed_entry_nmi_control_valid_entry", _rollback_test_names,
+).replace(
+    "echo 'DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS'",
+    "test \"$(grep -Fc 'invalid interruptibility rejected at VM-entry' "
+    "/tmp/daybreak-vmx-tests.log)\" -ge 4\n"
+    "echo 'DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS'",
+)
+if _rollback_single_run not in AWS_KVM_CANDIDATE_VMX_ROLLBACK_NMI_USER_DATA:
+    raise RuntimeError("Rollback NMI workload template no longer matches its bounded runner.")
+AWS_KVM_CANDIDATE_VMX_ROLLBACK_NMI_USER_DATA = (
+    AWS_KVM_CANDIDATE_VMX_ROLLBACK_NMI_USER_DATA.replace(_rollback_single_run, _rollback_two_runs)
+)
+
 WORKLOAD_USER_DATA = {
     "control": AWS_KVM_USER_DATA,
     "archive-preflight": AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
@@ -453,7 +512,29 @@ WORKLOAD_USER_DATA = {
     "candidate-xfd-preflight": AWS_KVM_XFD_PREFLIGHT_USER_DATA,
     "candidate-xsave-boundary-preflight": AWS_KVM_XSAVE_BOUNDARY_PREFLIGHT_USER_DATA,
     "candidate-vmx-ept-nmi": AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA,
+    "candidate-vmx-rollback-nmi": AWS_KVM_CANDIDATE_VMX_ROLLBACK_NMI_USER_DATA,
 }
+
+
+def rollback_nmi_matrix_passed(output: str) -> bool:
+    """Check the complete bounded matrix using end-of-console evidence.
+
+    EC2 console output is tail-bounded, so an early source-install marker can
+    disappear even when the compiled, named tests ran. The pinned user-data
+    hash in the receipt independently binds the injected source.
+    """
+    required = (
+        "Test suite: daybreak_failed_entry_nmi_trigger",
+        "Test suite: daybreak_failed_entry_nmi_control_no_event",
+        "Test suite: daybreak_failed_entry_nmi_control_valid_entry",
+        "DAYBREAK_CANDIDATE_ROUND=1:RC=0",
+        "DAYBREAK_CANDIDATE_ROUND=2:RC=0",
+        "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS",
+        "DAYBREAK_CANDIDATE_ROLLBACK_NMI=PASS",
+        "DAYBREAK_RESULT=PASS",
+        "DAYBREAK_COMPLETE=1",
+    )
+    return all(item in output for item in required) and "FAIL:" not in output
 
 
 class WorkflowBlocked(RuntimeError):
@@ -1524,6 +1605,8 @@ def launch_control(
             "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS",
             "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS",
         ))
+    elif plan.workload == "candidate-vmx-rollback-nmi":
+        workload_passed = rollback_nmi_matrix_passed(output)
     elif plan.workload == "candidate-xfd-preflight":
         workload_passed = "DAYBREAK_XFD_PREFLIGHT=PASS" in output
     elif plan.workload == "candidate-xsave-boundary-preflight":
@@ -1563,6 +1646,7 @@ def launch_control(
             "exploratory_vmx": "DAYBREAK_EXPLORATORY_VMX=PASS" in output,
             "exploratory_xsave": "DAYBREAK_EXPLORATORY_XSAVE=PASS" in output,
             "candidate_patch_applied": "DAYBREAK_CANDIDATE_PATCH_APPLIED=1" in output,
+            "candidate_source_installed": "DAYBREAK_CANDIDATE_SOURCE_INSTALLED=1" in output,
             "candidate_trigger_and_controls": (
                 "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS" in output
             ),

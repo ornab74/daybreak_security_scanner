@@ -149,6 +149,46 @@ class AWSKVMWorkflowTests(unittest.TestCase):
         self.assertIn("for round in 1 2", script)
         self.assertIn("DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS", script)
 
+    def test_candidate_rollback_nmi_runs_exact_matrix_twice_on_aws(self):
+        from aws_kvm_workflow import AWS_KVM_CANDIDATE_VMX_ROLLBACK_NMI_USER_DATA
+        script = AWS_KVM_CANDIDATE_VMX_ROLLBACK_NMI_USER_DATA
+        self.assertLess(len(script.encode("utf-8")), MAX_USER_DATA_BYTES)
+        self.assertIn("daybreak_failed_entry_nmi_trigger", script)
+        self.assertIn("daybreak_failed_entry_nmi_control_no_event", script)
+        self.assertIn("daybreak_failed_entry_nmi_control_valid_entry", script)
+        self.assertIn("invalid interruptibility rejected at VM-entry", script)
+        self.assertIn("for round in 1 2", script)
+        self.assertIn("DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS", script)
+
+    def test_candidate_receipt_recovers_when_early_console_marker_is_truncated(self):
+        import hashlib
+        from validation_dispatcher import Dispatcher
+        from aws_kvm_workflow import WORKLOAD_USER_DATA
+        workload = "candidate-vmx-rollback-nmi"
+        output = "\n".join((
+            "Test suite: daybreak_failed_entry_nmi_trigger",
+            "Test suite: daybreak_failed_entry_nmi_control_no_event",
+            "Test suite: daybreak_failed_entry_nmi_control_valid_entry",
+            "DAYBREAK_CANDIDATE_ROUND=1:RC=0",
+            "DAYBREAK_CANDIDATE_ROUND=2:RC=0",
+            "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS",
+            "DAYBREAK_CANDIDATE_ROLLBACK_NMI=PASS",
+            "DAYBREAK_RESULT=PASS", "DAYBREAK_COMPLETE=1",
+        ))
+        receipt = {
+            "workload": workload,
+            "selected_plan": {"user_data_sha256": hashlib.sha256(
+                WORKLOAD_USER_DATA[workload].encode()).hexdigest()},
+            "result": {"console_output": output, "markers": {
+                "candidate_two_rounds": True, "script_pass": True, "complete": True,
+                "candidate_source_installed": False,
+            }, "cleanup": {"final_state": "terminated"}, "leftovers": {"clean": True}},
+            "network_cleanup": {"verified_deleted": True},
+        }
+        self.assertTrue(Dispatcher._candidate_receipt_complete(receipt, workload))
+        receipt["selected_plan"]["user_data_sha256"] = "0" * 64
+        self.assertFalse(Dispatcher._candidate_receipt_complete(receipt, workload))
+
     def test_candidate_preflights_are_aws_only_bounded_xsave_builds(self):
         for script, stage, marker in (
             (AWS_KVM_XFD_PREFLIGHT_USER_DATA, "candidate-xfd-preflight", "DAYBREAK_XFD_PREFLIGHT=PASS"),

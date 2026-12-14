@@ -10,6 +10,8 @@ the reviewed registry.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import signal
@@ -23,6 +25,7 @@ from platformdirs import user_data_dir
 
 from poc_fleet import FleetStore
 from poc_validation import ValidationPlanner
+from aws_kvm_workflow import WORKLOAD_USER_DATA, rollback_nmi_matrix_passed
 from prompt_surfaces import MissionContext, render_mission_overlay
 from validation_agent_worker import resolve_codex
 
@@ -32,6 +35,9 @@ DEFAULT_DB = Path(user_data_dir("DaybreakSecurityScanner", "Local")) / "poc-flee
 DEFAULT_DATA = Path(user_data_dir("DaybreakSecurityScanner", "Local"))
 ALL_LANES = tuple(f"lane-{chr(ord('a') + index)}" for index in range(8))
 LANES = ALL_LANES[:2]
+TRUSTED_CANDIDATE_RUNNERS = {
+    "poc-671d7dd2921c42dc": "candidate-vmx-rollback-nmi",
+}
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
@@ -55,16 +61,18 @@ def _workload_for(case: dict[str, Any]) -> str | None:
 
 
 class Dispatcher:
-    def __init__(self, db_path: Path, data_dir: Path):
+    def __init__(self, db_path: Path, data_dir: Path, lane: str | None = None):
         self.planner = ValidationPlanner(FleetStore(db_path))
         self.data_dir = data_dir
         self.receipt_dir = data_dir / "aws-kvm"
-        self.status_path = self.receipt_dir / "queue-controller.json"
+        self.lane = lane
+        self.status_path = self.receipt_dir / (f"queue-controller-{lane}.json" if lane else "queue-controller.json")
 
     def _status(self, **extra: Any) -> None:
         _atomic_json(self.status_path, {
             "schema": "daybreak.validation-dispatcher.v1",
-            "updated_at": time.time(), "pid": os.getpid(), "lanes": list(LANES), **extra,
+            "updated_at": time.time(), "pid": os.getpid(),
+            "lanes": [self.lane] if self.lane else list(LANES), **extra,
         })
 
     def _case(self, case_id: str) -> dict[str, Any] | None:
@@ -88,6 +96,72 @@ class Dispatcher:
                 return receipt
         return None
 
+    @staticmethod
+    def _candidate_receipt_complete(receipt: dict[str, Any] | None, workload: str) -> bool:
+        if not receipt or receipt.get("workload") != workload or workload not in WORKLOAD_USER_DATA:
+            return False
+        expected_hash = hashlib.sha256(WORKLOAD_USER_DATA[workload].encode("utf-8")).hexdigest()
+        if (receipt.get("selected_plan") or {}).get("user_data_sha256") != expected_hash:
+            return False
+        result = receipt.get("result") or {}
+        markers = result.get("markers") or {}
+        if not all(markers.get(key) for key in ("candidate_two_rounds", "script_pass", "complete")):
+            return False
+        if (result.get("cleanup") or {}).get("final_state") not in {"terminated", "not-found"}:
+            return False
+        if not (result.get("leftovers") or {}).get("clean"):
+            return False
+        if not (receipt.get("network_cleanup") or {}).get("verified_deleted"):
+            return False
+        return workload == "candidate-vmx-rollback-nmi" and rollback_nmi_matrix_passed(
+            str(result.get("console_output") or "")
+        )
+
+    def _reconcile_completed_candidate(self) -> dict[str, Any] | None:
+        """Recover a complete immutable receipt previously held by a parser error."""
+        with self.planner.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT v.id,v.evidence_json FROM validation_cases v "
+                "WHERE v.representative_id='poc-671d7dd2921c42dc' "
+                "AND v.state='runtime_inconclusive' "
+                "AND v.method='trusted AWS candidate runner incomplete' LIMIT 1"
+            ).fetchone()
+            if row is None:
+                db.commit()
+                return None
+            evidence = json.loads(row["evidence_json"])
+            path = Path(str(evidence.get("receipt", ""))).resolve()
+            if path.parent != self.receipt_dir.resolve() or not path.name.startswith("aws-kvm-launch-"):
+                db.commit()
+                return None
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                db.commit()
+                return None
+            workload = "candidate-vmx-rollback-nmi"
+            if not self._candidate_receipt_complete(receipt, workload):
+                db.commit()
+                return None
+            evidence["reconciled_from_complete_receipt"] = True
+            evidence["receipt_parser_limitation"] = "early source marker truncated by EC2 console tail"
+            now = time.time()
+            db.execute(
+                "UPDATE validation_cases SET state='runtime_rejected',disposition='suppressed',"
+                "method='two-round AWS KVM-unit-tests candidate trigger and matched controls',"
+                "evidence_json=?,updated_at=? WHERE id=? AND state='runtime_inconclusive'",
+                (json.dumps(evidence, sort_keys=True), now, row["id"]),
+            )
+            db.execute(
+                "INSERT INTO validation_events(case_id,owner,phase,kind,detail,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (row["id"], "receipt-reconciler", "candidate_runner", "invalid",
+                 f"Complete pinned two-round matrix reconciled from {path}; no new AWS run", now),
+            )
+            db.commit()
+            return {"action": "candidate_invalid_reconciled", "case_id": row["id"], "receipt": str(path)}
+
     def _mark_harness_required(self, case_id: str, owner: str, *, kind: str, detail: str) -> None:
         self.planner.queue_event(case_id, owner, phase="harness_required", kind=kind, detail=detail)
         with self.planner.store.connect() as db:
@@ -95,6 +169,25 @@ class Dispatcher:
                        (time.time(), case_id))
             db.commit()
         self.planner.release_claim(case_id, owner, detail="reviewed harness template required; advanced queue")
+
+    def _communicate_with_heartbeat(self, child: subprocess.Popen[str], *, state: str,
+                                    case_id: str, timeout_seconds: int) -> tuple[str, str, int]:
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                stdout, stderr = child.communicate(timeout=min(10, max(0.1, deadline - time.monotonic())))
+                return stdout, stderr, int(child.returncode or 0)
+            except subprocess.TimeoutExpired:
+                self._status(state=state, case_id=case_id, child_pid=child.pid,
+                             metrics=self.planner.metrics())
+                if time.monotonic() >= deadline:
+                    child.terminate()
+                    try:
+                        stdout, stderr = child.communicate(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        stdout, stderr = child.communicate()
+                    return stdout, stderr, int(child.returncode or 1)
 
     def _finish_preflight(self, lease: dict[str, Any], receipt: dict[str, Any]) -> None:
         case_id, owner = str(lease.get("case_id") or lease["id"]), str(lease["owner"])
@@ -141,19 +234,57 @@ class Dispatcher:
         # restart cannot interrupt cleanup or strand a cloud resource.
         child = subprocess.Popen(command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
-        try:
-            stdout, stderr = child.communicate(timeout=1_500)
-            returncode = child.returncode
-        except subprocess.TimeoutExpired:
-            child.terminate()
-            stdout, stderr = child.communicate(timeout=30)
-            returncode = child.returncode
+        stdout, stderr, returncode = self._communicate_with_heartbeat(
+            child, state="aws_preflight_running", case_id=case_id, timeout_seconds=1_500,
+        )
         receipt = self._latest_receipt(workload, started - 5)
         if receipt is None:
             self.planner.queue_event(case_id, owner, phase="aws_preflight", kind="receipt_missing",
                 detail=(stderr or stdout or f"AWS command exited {returncode} without a receipt")[-1500:])
             return
         self._finish_preflight(lease, receipt)
+
+    def _launch_candidate(self, case: dict[str, Any], owner: str, workload: str) -> dict[str, Any]:
+        case_id = str(case["id"])
+        self.planner.queue_event(case_id, owner, phase="candidate_runner", kind="launching",
+            detail=f"Running reviewed {workload} trigger and matched controls on isolated AWS; bounded to 15 minutes.")
+        started = time.time()
+        child = subprocess.Popen(
+            [sys.executable, str(ROOT / "aws_kvm_workflow.py"), "launch", "--execute",
+             "--isolated-network", "--workload", workload, "--max-runtime-minutes", "15"],
+            cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        stdout, stderr, returncode = self._communicate_with_heartbeat(
+            child, state="candidate_runner_running", case_id=case_id, timeout_seconds=1_500,
+        )
+        receipt = self._latest_receipt(workload, started - 5)
+        receipt_path = str(receipt.get("_daybreak_receipt_path", "")) if receipt else ""
+        result = (receipt or {}).get("result") or {}
+        markers = result.get("markers") or {}
+        evidence = {
+            "receipt": receipt_path, "workload": workload, "markers": markers,
+            "cleanup": result.get("cleanup") or {}, "exit_code": returncode,
+            "runner_sha256": __import__("hashlib").sha256(
+                (ROOT / "poc_harnesses" / "poc-671d7dd2921c42dc.c.inc").read_bytes()
+            ).hexdigest(),
+        }
+        matrix_complete = self._candidate_receipt_complete(receipt, workload)
+        if not matrix_complete:
+            evidence["failure"] = (stderr or stdout or "No complete candidate receipt")[-1500:]
+            self.planner.record_runtime(case_id, state="runtime_inconclusive", disposition="deferred",
+                method="trusted AWS candidate runner incomplete", evidence=evidence)
+            self.planner.queue_event(case_id, owner, phase="candidate_runner", kind="inconclusive",
+                detail="Runner failed or exact matrix did not pass; no candidate verdict inferred. " + receipt_path)
+            self.planner.release_claim(case_id, owner, detail="candidate runner incomplete; no automatic retry spend")
+            return {"action": "candidate_inconclusive", "case_id": case_id, "receipt": receipt_path}
+        evidence["receipt_parser_reconciled"] = not bool(result.get("passed"))
+        self.planner.record_runtime(case_id, state="runtime_rejected", disposition="suppressed",
+            method="two-round AWS KVM-unit-tests candidate trigger and matched controls", evidence=evidence)
+        self.planner.queue_event(case_id, owner, phase="candidate_runner", kind="invalid",
+            detail="Exact bounded rollback/NMI matrix passed twice; no claimed divergence observed. " + receipt_path)
+        self.planner.release_claim(case_id, owner, detail="candidate matrix completed with matched controls")
+        return {"action": "candidate_invalid", "case_id": case_id, "receipt": receipt_path}
 
     def _plan_template(self, task: dict[str, Any]) -> dict[str, Any]:
         """Create a review-only reusable harness spec when candidate work is depleted."""
@@ -203,6 +334,9 @@ class Dispatcher:
         return {"action": "template_review_required", "family_key": family}
 
     def once(self, lanes: tuple[str, ...] = LANES) -> dict[str, Any]:
+        reconciled = self._reconcile_completed_candidate()
+        if reconciled is not None:
+            return reconciled
         snapshot = self.planner.queue_snapshot(event_limit=10)
         active = {str(item["owner"]): item for item in snapshot["active"]}
         self._status(state="dispatching", active=list(active), metrics=snapshot["metrics"])
@@ -215,6 +349,10 @@ class Dispatcher:
             if case is None:
                 continue
             phase = str(lease.get("phase", ""))
+            if phase == "candidate_runner":
+                workload = TRUSTED_CANDIDATE_RUNNERS.get(str(case["representative_id"]))
+                if workload:
+                    return self._launch_candidate(case, owner, workload)
             workload = _workload_for(case)
             if phase in {"agent_plan_ready", "aws_build_preflight", "aws_vmx_preflight", "aws_preflight"} and workload:
                 family_key, family_label = self.planner.harness_family(case)
@@ -239,6 +377,14 @@ class Dispatcher:
                 self._mark_harness_required(case["id"], owner, kind="awaiting_template",
                     detail="Preflight passed; no reviewed candidate-specific harness is registered. Queue advanced safely.")
                 return {"action": "awaiting_template", "lane": owner, "case_id": case["id"]}
+        # Execute code-owned candidate runners before consuming more planning tokens.
+        for owner in lanes:
+            if owner in active:
+                continue
+            case = self.planner.claim_trusted_runner(owner, tuple(TRUSTED_CANDIDATE_RUNNERS))
+            if case is not None:
+                workload = TRUSTED_CANDIDATE_RUNNERS[str(case["representative_id"])]
+                return self._launch_candidate(case, owner, workload)
         # Claim a fresh case and let its dedicated Codex plan worker run first.
         for owner in lanes:
             if owner in active:
@@ -249,10 +395,14 @@ class Dispatcher:
             command = [sys.executable, str(ROOT / "validation_agent_worker.py"), case["id"],
                        "--owner", owner, "--db", str(self.planner.store.path),
                        "--model", "gpt-5.6-luna", "--reasoning-effort", "low"]
-            completed = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, timeout=600, check=False)
-            if completed.returncode:
+            worker = subprocess.Popen(command, cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, start_new_session=True)
+            stdout, stderr, worker_code = self._communicate_with_heartbeat(
+                worker, state="codex_analysis_running", case_id=case["id"], timeout_seconds=600,
+            )
+            if worker_code:
                 self.planner.queue_event(case["id"], owner, phase="codex_analysis", kind="agent_failed",
-                    detail=(completed.stderr or completed.stdout or "Codex worker failed")[-1500:])
+                    detail=(stderr or stdout or "Codex worker failed")[-1500:])
                 self.planner.release_claim(case["id"], owner, detail="agent unavailable; queue may retry")
                 return {"action": "agent_failed", "lane": owner, "case_id": case["id"]}
             fresh = self._case(case["id"]) or case
@@ -271,8 +421,12 @@ class Dispatcher:
         if gated["auto_approved"] or gated["template_incomplete"]:
             self._status(state="template_auto_gate", **gated)
             return {"action": "template_auto_gate", **gated}
-        self._status(state="awaiting_trusted_runner", metrics=self.planner.metrics())
-        return {"action": "awaiting_trusted_runner"}
+        metrics = self.planner.metrics()
+        state = "blocked_missing_trusted_runner" if metrics["awaiting_harness_cases"] else "queue_exhausted"
+        self._status(state=state, metrics=metrics,
+                     blocker=(f"{metrics['awaiting_harness_cases']} cases need executable trusted harnesses; "
+                              f"{metrics['awaiting_source_cases']} need source anchors"))
+        return {"action": state, "metrics": metrics}
 
 
 def main() -> int:
@@ -284,10 +438,18 @@ def main() -> int:
                         help="Run one independently bounded controller lane.")
     parser.add_argument("--interval-seconds", type=int, default=5)
     args = parser.parse_args()
-    dispatcher = Dispatcher(args.db, args.data_dir)
+    dispatcher = Dispatcher(args.db, args.data_dir, lane=args.lane)
     if not args.loop:
         print(json.dumps(dispatcher.once((args.lane,) if args.lane else LANES), sort_keys=True))
         return 0
+    dispatcher.receipt_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = dispatcher.receipt_dir / f"queue-controller-{args.lane or 'all'}.lock"
+    lock = lock_path.open("a+")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"Controller for {args.lane or 'all'} is already running", file=sys.stderr)
+        return 2
     stopping = False
     def stop(_signum: int, _frame: Any) -> None:
         nonlocal stopping
