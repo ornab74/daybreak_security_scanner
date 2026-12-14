@@ -23,6 +23,16 @@ CREATE TABLE IF NOT EXISTS validation_cases (
  method TEXT NOT NULL DEFAULT '', evidence_json TEXT NOT NULL DEFAULT '{}',
  token_cost_usd REAL NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_validation_priority ON validation_cases(state,priority DESC);
+CREATE TABLE IF NOT EXISTS validation_leases (
+ case_id TEXT PRIMARY KEY REFERENCES validation_cases(id) ON DELETE CASCADE,
+ owner TEXT NOT NULL, phase TEXT NOT NULL, lease_until REAL NOT NULL,
+ created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_validation_leases_until ON validation_leases(lease_until);
+CREATE TABLE IF NOT EXISTS validation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL,
+ owner TEXT NOT NULL, phase TEXT NOT NULL, kind TEXT NOT NULL,
+ detail TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_validation_events_case ON validation_events(case_id,id DESC);
 """
 
 
@@ -195,6 +205,93 @@ class ValidationPlanner:
             ).rowcount
             if changed != 1:
                 raise KeyError(case_id)
+
+    def claim_next(self, owner: str, *, phase: str = "harness_preparation",
+                   lease_seconds: int = 900) -> dict[str, Any] | None:
+        """Lease the highest-priority nonterminal case for one resumable queue step."""
+        owner, phase = owner.strip()[:120], phase.strip()[:80]
+        if not owner or not phase or not 30 <= int(lease_seconds) <= 3600:
+            raise ValueError("Queue owner, phase, or lease duration is invalid.")
+        now = time.time()
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM validation_leases WHERE lease_until<=?", (now,))
+            row = db.execute(
+                "SELECT v.*,c.title,c.document_json FROM validation_cases v "
+                "JOIN candidates c ON c.id=v.representative_id "
+                "LEFT JOIN validation_leases l ON l.case_id=v.id "
+                "WHERE l.case_id IS NULL AND v.disposition='deferred' "
+                "AND v.state NOT IN ('runtime_confirmed','runtime_rejected','runtime_inconclusive') "
+                "ORDER BY v.priority DESC,v.id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                db.commit()
+                return None
+            db.execute(
+                "INSERT INTO validation_leases(case_id,owner,phase,lease_until,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (row["id"], owner, phase, now + int(lease_seconds), now, now),
+            )
+            db.execute(
+                "INSERT INTO validation_events(case_id,owner,phase,kind,detail,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (row["id"], owner, phase, "claimed", "priority queue lease acquired", now),
+            )
+            db.commit()
+            return dict(row)
+
+    def queue_event(self, case_id: str, owner: str, *, phase: str,
+                    kind: str, detail: str = "") -> None:
+        now = time.time()
+        with self.store.connect() as db:
+            lease = db.execute(
+                "SELECT owner FROM validation_leases WHERE case_id=? AND lease_until>?",
+                (case_id, now),
+            ).fetchone()
+            if lease is None or lease["owner"] != owner:
+                raise PermissionError("An active matching validation lease is required.")
+            db.execute(
+                "INSERT INTO validation_events(case_id,owner,phase,kind,detail,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (case_id, owner[:120], phase[:80], kind[:80], detail[:4000], now),
+            )
+            db.execute(
+                "UPDATE validation_leases SET phase=?,updated_at=? WHERE case_id=?",
+                (phase[:80], now, case_id),
+            )
+            db.commit()
+
+    def release_claim(self, case_id: str, owner: str, *, detail: str = "") -> None:
+        now = time.time()
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            lease = db.execute(
+                "SELECT phase FROM validation_leases WHERE case_id=? AND owner=?",
+                (case_id, owner),
+            ).fetchone()
+            if lease is None:
+                raise PermissionError("Matching validation lease was not found.")
+            db.execute(
+                "INSERT INTO validation_events(case_id,owner,phase,kind,detail,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (case_id, owner, lease["phase"], "released", detail[:4000], now),
+            )
+            db.execute("DELETE FROM validation_leases WHERE case_id=?", (case_id,))
+            db.commit()
+
+    def queue_snapshot(self, *, event_limit: int = 100) -> dict[str, Any]:
+        with self.store.connect() as db:
+            leases = [dict(row) for row in db.execute(
+                "SELECT l.*,v.representative_id,c.title FROM validation_leases l "
+                "JOIN validation_cases v ON v.id=l.case_id "
+                "JOIN candidates c ON c.id=v.representative_id "
+                "WHERE l.lease_until>? ORDER BY l.updated_at DESC", (time.time(),)
+            )]
+            events = [dict(row) for row in db.execute(
+                "SELECT * FROM validation_events ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(event_limit), 500)),),
+            )]
+        return {"active": leases, "events": events, "metrics": self.metrics()}
 
     def top_cases(self, limit: int = 20) -> list[dict[str, Any]]:
         with self.store.connect() as db:

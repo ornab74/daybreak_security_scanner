@@ -58,6 +58,51 @@ class ValidationPlannerTests(unittest.TestCase):
             self.assertEqual(planner.metrics()["decisive_cases"], 0)
             self.assertEqual(planner.chainable_cases(), [])
 
+    def test_priority_queue_lease_is_exclusive_resumable_and_audited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = FleetStore(Path(directory) / "fleet.sqlite3")
+            config = FleetConfig(
+                models=("gpt-5.6-luna",), workers=2, duration_seconds=5,
+                budget_usd=1, max_output_tokens=128, input_usd_per_million=1,
+                output_usd_per_million=1, input_reserve_tokens=512,
+                request_interval_seconds=.01,
+            )
+            campaign = store.create_campaign(config, jobs=2)
+            store.start(campaign)
+            for index in range(2):
+                job = store.claim_job(campaign, str(index))
+                document = candidate(
+                    f"queue-{index}",
+                    f"distinct queue mechanism {index} with independent control {index}",
+                )
+                accepted, candidate_id, _score = store.accept_candidate(
+                    campaign, job["id"], document, .9999,
+                )
+                self.assertTrue(accepted)
+                store.review(candidate_id, True)
+            planner = ValidationPlanner(store)
+            planner.plan()
+            first = planner.claim_next("direct-manager", lease_seconds=60)
+            second = planner.claim_next("other-manager", lease_seconds=60)
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
+            self.assertNotEqual(first["id"], second["id"])
+            planner.queue_event(
+                first["id"], "direct-manager", phase="local_compile",
+                kind="started", detail="building bounded harness",
+            )
+            with self.assertRaises(PermissionError):
+                planner.queue_event(
+                    first["id"], "wrong-owner", phase="aws",
+                    kind="started",
+                )
+            planner.release_claim(first["id"], "direct-manager", detail="checkpoint")
+            resumed = planner.claim_next("direct-manager", lease_seconds=60)
+            self.assertEqual(resumed["id"], first["id"])
+            snapshot = planner.queue_snapshot()
+            self.assertEqual(len(snapshot["active"]), 2)
+            self.assertTrue(any(event["kind"] == "released" for event in snapshot["events"]))
+
 
 if __name__ == "__main__":
     unittest.main()
