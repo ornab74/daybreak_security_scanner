@@ -3467,10 +3467,13 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 highlightbackground=self.EDGE, padx=8, pady=6,
             )
             template_surface.pack(fill="x", pady=(6, 1))
+            template_head = tk.Frame(template_surface, bg=template_surface["bg"])
+            template_head.pack(fill="x")
             self._label(
-                template_surface, "REUSABLE HARNESS SPECS · PLANNING ONLY",
+                template_head, "REUSABLE HARNESS SPECS · PLANNING ONLY",
                 self.ACCENTS[1], 10, True,
-            ).pack(anchor="w")
+            ).pack(side="left")
+            self._button(template_head, "WORKFLOW CATALOG", self._workflow_catalog_dialog).pack(side="right")
             self.aws_template_summary = self._label(
                 template_surface, "Loading template tasks…", self.MUTED, 10,
             )
@@ -3544,6 +3547,109 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         def _aws_validation_mousewheel(self, event):
             direction = -1 if event.delta > 0 else 1
             self.aws_validation_canvas.yview_scroll(direction, "units")
+
+        def _workflow_catalog_dialog(self):
+            """Import and retrieve encrypted reference workflows without executing them."""
+            from tkinter import filedialog, messagebox
+            from bounty_workspace import BountyStore
+            from workflow_catalog import WorkflowCatalog, _read_contract
+
+            catalog = WorkflowCatalog(BountyStore().data_dir / "daybreak-vault.sqlite3")
+            dialog = tk.Toplevel(self)
+            dialog.title("Encrypted workflow catalog · reference only")
+            dialog.configure(bg=self.BG)
+            dialog.geometry("900x690")
+            form = tk.Frame(dialog, bg=self.BG, padx=14, pady=12)
+            form.pack(fill="x")
+            entries = {}
+            fields = (("mission", os.getenv("DAYBREAK_MISSION_KEY", "kvmctf")),
+                      ("runtime", "aws"), ("title", ""),
+                      ("purpose", "Reusable authorized lab workflow"),
+                      ("tags", ""), ("source_path", ""), ("contract_path", ""))
+            for index, (name, default) in enumerate(fields):
+                self._label(form, name.replace("_", " ").title(), self.MUTED, 9).grid(
+                    row=index, column=0, sticky="w", pady=2)
+                entry = tk.Entry(form, bg="#0d1623", fg=self.FG, insertbackground=self.FG,
+                                 relief="flat", font=(self.family, -11))
+                entry.insert(0, default)
+                entry.grid(row=index, column=1, sticky="ew", padx=8, pady=2, ipady=4)
+                entries[name] = entry
+            form.grid_columnconfigure(1, weight=1)
+
+            def choose_file(field, pattern):
+                chosen = filedialog.askopenfilename(parent=dialog, filetypes=[pattern])
+                if chosen:
+                    entries[field].delete(0, "end")
+                    entries[field].insert(0, chosen)
+                    if field == "source_path" and not entries["title"].get().strip():
+                        entries["title"].insert(0, Path(chosen).stem.replace("_", " "))
+
+            self._button(form, "BROWSE .PY", lambda: choose_file("source_path", ("Python workflow", "*.py"))).grid(
+                row=5, column=2, padx=3)
+            self._button(form, "BROWSE JSON", lambda: choose_file("contract_path", ("Harness contract", "*.json"))).grid(
+                row=6, column=2, padx=3)
+            actions = tk.Frame(dialog, bg=self.BG, padx=14)
+            actions.pack(fill="x")
+            query = tk.Entry(actions, bg="#0d1623", fg=self.FG, insertbackground=self.FG,
+                             relief="flat", font=(self.family, -11))
+            query.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=5)
+            query.insert(0, "Search workflow title, purpose, runtime, or Python identifiers")
+            self._label(dialog, "Reference only · import and search never execute workflow code.",
+                        self.MUTED, 10).pack(anchor="w", padx=14, pady=(7, 0))
+            result_box = tk.Text(dialog, bg="#0d1623", fg=self.FG, wrap="word", bd=0,
+                                 padx=12, pady=10, font=(self.family, -11))
+            result_box.pack(fill="both", expand=True, padx=14, pady=10)
+            found = []
+
+            def show(value):
+                result_box.delete("1.0", "end")
+                result_box.insert("end", json.dumps(value, indent=2, sort_keys=True))
+
+            def search():
+                try:
+                    mission = entries["mission"].get().strip()
+                    term = query.get().strip()
+                    found[:] = (catalog.search(term, mission=mission, limit=10) if term and
+                                term != "Search workflow title, purpose, runtime, or Python identifiers"
+                                else catalog.list(mission))
+                    show(found)
+                except Exception as exc:
+                    messagebox.showerror("Workflow catalog", str(exc)[:500], parent=dialog)
+
+            def do_import():
+                try:
+                    contract_path = entries["contract_path"].get().strip()
+                    contract = (json.loads(_read_contract(Path(contract_path)))
+                                if contract_path else None)
+                    result = catalog.import_file(
+                        Path(entries["source_path"].get().strip()),
+                        mission=entries["mission"].get().strip(),
+                        runtime=entries["runtime"].get().strip(),
+                        title=entries["title"].get().strip(),
+                        purpose=entries["purpose"].get().strip(),
+                        tags=[tag.strip() for tag in entries["tags"].get().split(",") if tag.strip()],
+                        contract=contract,
+                    )
+                    result["indexed_count"] = catalog.rebuild_index()
+                    show(result)
+                except Exception as exc:
+                    messagebox.showerror("Workflow import", str(exc)[:500], parent=dialog)
+
+            def show_source():
+                workflow_id = query.get().strip()
+                if not re.fullmatch(r"[0-9a-f]{32}", workflow_id) and len(found) == 1:
+                    workflow_id = found[0]["id"]
+                try:
+                    result = catalog.get(workflow_id, include_source=True)
+                    result_box.delete("1.0", "end")
+                    result_box.insert("end", result["source"])
+                except Exception as exc:
+                    messagebox.showerror("Workflow source", str(exc)[:500], parent=dialog)
+
+            self._button(actions, "SEARCH / LIST", search).pack(side="left", padx=3)
+            self._button(actions, "IMPORT REFERENCE", do_import, True).pack(side="left", padx=3)
+            self._button(actions, "VIEW SOURCE BY ID", show_source).pack(side="left", padx=3)
+            dialog.after(150, search)
 
         def _set_aws_lane_count(self):
             """Expose capacity without silently creating cloud workers."""
