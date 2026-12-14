@@ -8,6 +8,7 @@ from aws_kvm_workflow import (
     AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA,
     AWS_KVM_EXPLORATORY_VMX_USER_DATA,
     AWS_KVM_EXPLORATORY_XSAVE_USER_DATA,
+    AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA,
     AWS_KVM_USER_DATA,
     KVMCTF_ARCHIVE_BYTES,
     KVMCTF_ARCHIVE_URL,
@@ -129,6 +130,22 @@ class AWSKVMWorkflowTests(unittest.TestCase):
         self.assertIn("./x86/run ./x86/xsave.flat", script)
         self.assertIn("DAYBREAK_EXPLORATORY_XSAVE=PASS", script)
         self.assertNotIn("DAYBREAK_EXPLORATORY_VMX=PASS", script)
+
+    def test_candidate_vmx_ept_nmi_combines_trigger_and_controls(self):
+        script = AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA
+        self.assertLess(len(script.encode("utf-8")), MAX_USER_DATA_BYTES)
+        self.assertIn("DAYBREAK_STAGE=candidate-vmx-ept-nmi", script)
+        self.assertIn("poc-2de819924f1a43bd", script)
+        self.assertIn("git -C /tmp/kvm-unit-tests apply --check", script)
+        self.assertIn("daybreak_ept_failed_entry_nmi_trigger", script)
+        self.assertIn("daybreak_ept_failed_entry_nmi_control_no_nmi", script)
+        self.assertIn("daybreak_ept_failed_entry_nmi_control_valid_entry", script)
+        self.assertIn("trigger EPT + failed entry + NMI", script)
+        self.assertIn("control EPT + failed entry, no NMI", script)
+        self.assertIn("control EPT + valid entry + NMI", script)
+        self.assertIn("DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS", script)
+        self.assertIn("for round in 1 2", script)
+        self.assertIn("DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS", script)
 
     def test_plan_is_exactly_one_zero_ingress_console_only_node(self):
         plan = _plan()

@@ -57,6 +57,7 @@ DATA_ROOT = Path(
 )
 DEFAULT_RECEIPT_DIR = DATA_ROOT / "aws-kvm"
 DEFAULT_CONTROL_FILE = DEFAULT_RECEIPT_DIR / "control.json"
+POC_HARNESS_ROOT = Path(__file__).resolve().parent / "poc_harnesses"
 
 
 AWS_KVM_USER_DATA = r'''#!/bin/bash
@@ -373,12 +374,63 @@ AWS_KVM_EXPLORATORY_XSAVE_USER_DATA = AWS_KVM_EXPLORATORY_XSAVE_USER_DATA.replac
     "-cpu host",
 )
 
+_CANDIDATE_VMX_EPT_NMI_PATCH = (
+    POC_HARNESS_ROOT / "poc-2de819924f1a43bd.patch"
+).read_text(encoding="utf-8")
+AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA = AWS_KVM_EXPLORATORY_VMX_USER_DATA.replace(
+    "DAYBREAK_STAGE=exploratory-vmx", "DAYBREAK_STAGE=candidate-vmx-ept-nmi"
+).replace(
+    "git -C /tmp/kvm-unit-tests checkout -q --detach FETCH_HEAD",
+    "git -C /tmp/kvm-unit-tests checkout -q --detach FETCH_HEAD\n"
+    "cat >/tmp/daybreak-candidate.patch <<'DAYBREAK_CANDIDATE_PATCH'\n"
+    + _CANDIDATE_VMX_EPT_NMI_PATCH
+    + "DAYBREAK_CANDIDATE_PATCH\n"
+    "git -C /tmp/kvm-unit-tests apply --check /tmp/daybreak-candidate.patch\n"
+    "git -C /tmp/kvm-unit-tests apply /tmp/daybreak-candidate.patch\n"
+    "echo 'DAYBREAK_CANDIDATE_PATCH_APPLIED=1'",
+).replace(
+    "-cpu host -append 'EPT_A/D_disabled vmx_nmi_window_test vmx_guest_state_area_test'",
+    "-cpu host -append 'daybreak_ept_failed_entry_nmi'",
+).replace(
+    "DAYBREAK_EXPLORATORY_VMX=PASS",
+    "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS",
+)
+_candidate_single_run = """set +e
+(cd /tmp/kvm-unit-tests && ACCEL=kvm timeout 180 ./x86/run ./x86/vmx.flat \\
+  -cpu host -append 'daybreak_ept_failed_entry_nmi') \\
+  2>&1 | tee /tmp/daybreak-vmx-tests.log
+test_rc=${PIPESTATUS[0]}
+set -e"""
+_candidate_two_runs = """test_rc=0
+for round in 1 2; do
+  echo "DAYBREAK_CANDIDATE_ROUND=${round}:START"
+  set +e
+  (cd /tmp/kvm-unit-tests && ACCEL=kvm timeout 180 ./x86/run ./x86/vmx.flat \\
+    -cpu host -append 'daybreak_ept_failed_entry_nmi') \\
+    2>&1 | tee -a /tmp/daybreak-vmx-tests.log
+  round_rc=${PIPESTATUS[0]}
+  set -e
+  echo "DAYBREAK_CANDIDATE_ROUND=${round}:RC=${round_rc}"
+  if test "${round_rc}" -ne 0; then test_rc=${round_rc}; fi
+done
+test "$(grep -Fc 'NMI delivered expected count (actual 1)' /tmp/daybreak-vmx-tests.log)" -ge 4
+test "$(grep -Fc 'NMI delivered expected count (actual 0)' /tmp/daybreak-vmx-tests.log)" -ge 2
+echo 'DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS'"""
+if _candidate_single_run not in AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA:
+    raise RuntimeError("Candidate workload template no longer matches its bounded runner.")
+AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA = (
+    AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA.replace(
+        _candidate_single_run, _candidate_two_runs,
+    )
+)
+
 WORKLOAD_USER_DATA = {
     "control": AWS_KVM_USER_DATA,
     "archive-preflight": AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
     "target-boot-control": AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA,
     "exploratory-vmx": AWS_KVM_EXPLORATORY_VMX_USER_DATA,
     "exploratory-xsave": AWS_KVM_EXPLORATORY_XSAVE_USER_DATA,
+    "candidate-vmx-ept-nmi": AWS_KVM_CANDIDATE_VMX_EPT_NMI_USER_DATA,
 }
 
 
@@ -1445,6 +1497,12 @@ def launch_control(
         workload_passed = "DAYBREAK_EXPLORATORY_VMX=PASS" in output
     elif plan.workload == "exploratory-xsave":
         workload_passed = "DAYBREAK_EXPLORATORY_XSAVE=PASS" in output
+    elif plan.workload == "candidate-vmx-ept-nmi":
+        workload_passed = all(marker in output for marker in (
+            "DAYBREAK_CANDIDATE_PATCH_APPLIED=1",
+            "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS",
+            "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS",
+        ))
     else:
         workload_passed = all(marker in output for marker in (
             f"DAYBREAK_ARCHIVE_ACTUAL_BYTES={KVMCTF_ARCHIVE_BYTES}",
@@ -1479,6 +1537,11 @@ def launch_control(
             "target_create_vm": "DAYBREAK_TARGET_CREATE_VM=PASS" in output,
             "exploratory_vmx": "DAYBREAK_EXPLORATORY_VMX=PASS" in output,
             "exploratory_xsave": "DAYBREAK_EXPLORATORY_XSAVE=PASS" in output,
+            "candidate_patch_applied": "DAYBREAK_CANDIDATE_PATCH_APPLIED=1" in output,
+            "candidate_trigger_and_controls": (
+                "DAYBREAK_CANDIDATE_TRIGGER_AND_CONTROLS=PASS" in output
+            ),
+            "candidate_two_rounds": "DAYBREAK_CANDIDATE_TWO_ROUNDS=PASS" in output,
             "script_pass": "DAYBREAK_RESULT=PASS" in output,
             "complete": "DAYBREAK_COMPLETE=1" in output,
             "operator_stopped": operator_stopped,

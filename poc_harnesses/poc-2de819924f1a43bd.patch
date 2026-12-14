@@ -1,0 +1,129 @@
+diff --git a/x86/vmx_tests.c b/x86/vmx_tests.c
+--- a/x86/vmx_tests.c
++++ b/x86/vmx_tests.c
+@@ -8672,6 +8672,115 @@ static void vmx_nmi_window_test(void)
+ 	report_prefix_pop();
+ }
+ 
++/* Daybreak candidate poc-2de819924f1a43bd: keep the trigger and controls in
++ * one L1/L2 harness so component-only passes cannot decide the claim. */
++static volatile int daybreak_ept_nmi_count;
++
++static void daybreak_ept_nmi_handler(isr_regs_t *regs)
++{
++	daybreak_ept_nmi_count++;
++}
++
++static void daybreak_ept_nmi_guest(void)
++{
++	handle_irq(NMI_VECTOR, daybreak_ept_nmi_handler);
++	vmcall();
++	*(volatile u32 *)data_page1;
++	vmcall();
++}
++
++static bool daybreak_ept_nmi_scenario(bool inject_nmi, bool fail_entry,
++				       const char *name)
++{
++	struct vmentry_result result;
++	unsigned long saved_pte;
++	u64 saved_rflags;
++	u32 reason;
++
++	report_prefix_push(name);
++	daybreak_ept_nmi_count = 0;
++	test_set_guest(daybreak_ept_nmi_guest);
++	enter_guest();
++	report(vmcs_read(EXI_REASON) == VMX_VMCALL, "L2 reached setup barrier");
++	skip_exit_vmcall();
++
++	TEST_ASSERT(get_ept_pte(pml4, (unsigned long)data_page1, 1, &saved_pte));
++	set_ept_pte(pml4, (unsigned long)data_page1, 1,
++		    saved_pte & ~EPT_PRESENT);
++	invept(INVEPT_SINGLE, eptp);
++	enter_guest();
++	reason = vmcs_read(EXI_REASON);
++	report(reason == VMX_EPT_VIOLATION, "observed deterministic EPT violation");
++
++	set_ept_pte(pml4, (unsigned long)data_page1, 1, saved_pte);
++	invept(INVEPT_SINGLE, eptp);
++	if (inject_nmi)
++		vmcs_write(ENT_INTR_INFO, INTR_INFO_VALID_MASK |
++			   INTR_TYPE_NMI_INTR | NMI_VECTOR);
++
++	saved_rflags = vmcs_read(GUEST_RFLAGS);
++	if (fail_entry) {
++		vmcs_write(GUEST_RFLAGS, saved_rflags & ~X86_EFLAGS_FIXED);
++		__enter_guest(ABORT_ON_EARLY_VMENTRY_FAIL, &result);
++		report(result.exit_reason.failed_vmentry &&
++		       result.exit_reason.basic == VMX_FAIL_STATE,
++		       "deliberate late VM-entry failure observed");
++		report(!inject_nmi || (vmcs_read(ENT_INTR_INFO) & INTR_INFO_VALID_MASK),
++		       "pending NMI retained across failed entry");
++		vmcs_write(GUEST_RFLAGS, saved_rflags);
++	}
++
++	enter_guest();
++	report(vmcs_read(EXI_REASON) == VMX_VMCALL,
++	       "repaired entry reached completion barrier");
++	report(daybreak_ept_nmi_count == (inject_nmi ? 1 : 0),
++	       "NMI delivered expected count (actual %d)", daybreak_ept_nmi_count);
++	skip_exit_vmcall();
++	enter_guest();
++	report_prefix_pop();
++	return daybreak_ept_nmi_count == (inject_nmi ? 1 : 0);
++}
++
++static bool daybreak_ept_nmi_prepare(void)
++{
++	if (!(ctrl_cpu_rev[0].clr & CPU_SECONDARY) ||
++	    !(ctrl_cpu_rev[1].clr & CPU_EPT) ||
++	    !is_invept_type_supported(INVEPT_SINGLE)) {
++		report_skip("EPT/INVEPT unavailable");
++		return false;
++	}
++	if (setup_ept(false)) {
++		report_skip("EPT setup failed");
++		return false;
++	}
++	data_page1 = alloc_page();
++	*(u32 *)data_page1 = MAGIC_VAL_1;
++	install_ept(pml4, (unsigned long)data_page1,
++		    (unsigned long)data_page1, EPT_RA | EPT_WA | EPT_EA);
++	return true;
++}
++
++static void daybreak_ept_failed_entry_nmi_trigger(void)
++{
++	if (daybreak_ept_nmi_prepare())
++		daybreak_ept_nmi_scenario(true, true,
++					  "trigger EPT + failed entry + NMI");
++}
++
++static void daybreak_ept_failed_entry_nmi_control_no_nmi(void)
++{
++	if (daybreak_ept_nmi_prepare())
++		daybreak_ept_nmi_scenario(false, true,
++					  "control EPT + failed entry, no NMI");
++}
++
++static void daybreak_ept_failed_entry_nmi_control_valid_entry(void)
++{
++	if (daybreak_ept_nmi_prepare())
++		daybreak_ept_nmi_scenario(true, false,
++					  "control EPT + valid entry + NMI");
++}
++
+ static void vmx_intr_window_test_guest(void)
+ {
+ 	handle_exception(DB_VECTOR, vmx_window_test_db_handler);
+@@ -11533,6 +11642,9 @@ struct vmx_test vmx_tests[] = {
+ 	TEST(vmx_no_nm_test),
+ 	TEST(vmx_db_test),
+ 	TEST(vmx_nmi_window_test),
++	TEST(daybreak_ept_failed_entry_nmi_trigger),
++	TEST(daybreak_ept_failed_entry_nmi_control_no_nmi),
++	TEST(daybreak_ept_failed_entry_nmi_control_valid_entry),
+ 	TEST(vmx_intr_window_test),
+ 	TEST(vmx_pending_event_test),
+ 	TEST(vmx_pending_event_hlt_test),
