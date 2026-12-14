@@ -50,20 +50,31 @@ class KvmctfLabTests(unittest.TestCase):
             seen.append(request)
             if request.url.host == "api.hackerone.com":
                 return httpx.Response(200, json={"data": [
-                    {"id": "1", "attributes": {"title": "Open report", "state": "triaged"}},
-                    {"id": "2", "attributes": {"title": "Done", "state": "closed"}},
+                    {"id": "1", "attributes": {"title": "Open report", "state": "needs-more-info",
+                                                "created_at": "2026-01-01T00:00:00Z",
+                                                "first_program_activity_at": "2026-01-02T00:00:00Z"}},
+                    {"id": "2", "attributes": {"title": "Done", "state": "resolved",
+                                                "created_at": "2026-01-01T00:00:00Z",
+                                                "closed_at": "2026-01-03T00:00:00Z"}},
                 ]})
             return httpx.Response(200, json={"data": [
-                {"id": "B1", "attributes": {"name": "Open submission", "status": "new"}},
-            ]})
+                {"id": "B1", "title": "Open submission", "state": "new", "severity": "p3_moderate"},
+            ], "pagination": {"has_more": False}})
 
         client = httpx.Client(transport=httpx.MockTransport(respond))
         hackerone = HackerOneClient("researcher", "h1-token", http_client=client)
-        bugcrowd = BugcrowdClient("bc-token", http_client=client)
+        bugcrowd = BugcrowdClient("Token bc-token", http_client=client)
+        all_h1 = hackerone.reports()
+        self.assertEqual([row["id"] for row in all_h1], ["1", "2"])
+        self.assertEqual((all_h1[0]["waiting_on"], all_h1[0]["response_state"]), ("me", "received"))
+        self.assertEqual(all_h1[1]["lifecycle"], "closed")
         self.assertEqual([row["id"] for row in hackerone.open_reports()], ["1"])
         self.assertEqual([row["id"] for row in bugcrowd.open_submissions()], ["B1"])
         self.assertTrue(all(request.method == "GET" for request in seen))
         self.assertNotIn("h1-token", " ".join(str(request.url) for request in seen))
+        bc_request = next(request for request in seen if request.url.host == "hacker-api.bugcrowd.com")
+        self.assertEqual(bc_request.url.path, "/v1/submissions")
+        self.assertEqual(bc_request.headers["authorization"], "Token bc-token")
         client.close()
 
     def test_aws_identity_uses_sigv4_without_leaking_secret(self):
@@ -88,6 +99,34 @@ class KvmctfLabTests(unittest.TestCase):
         self.assertIn("AWS4-HMAC-SHA256 Credential=ASIAABCDEFGHIJKLMNOP/", authorization)
         self.assertNotIn("s" * 40, authorization)
         self.assertEqual(identity["account"], "123456789012")
+        http_client.close()
+
+    def test_aws_json_api_uses_fixed_httpx_sigv4_endpoint(self):
+        observed = {}
+
+        def respond(request):
+            observed["request"] = request
+            return httpx.Response(200, json={"Quota": {"Value": 192.0}})
+
+        http_client = httpx.Client(transport=httpx.MockTransport(respond))
+        client = AWSClient({
+            "access_key_id": "ASIAABCDEFGHIJKLMNOP",
+            "secret_access_key": "s" * 40,
+            "session_token": "temporary-token",
+            "region": "us-east-1",
+        }, http_client=http_client)
+        document = client.json_api(
+            "servicequotas",
+            "GetServiceQuota",
+            {"ServiceCode": "ec2", "QuotaCode": "L-1216C47A"},
+            now=datetime(2026, 12, 14, tzinfo=timezone.utc),
+        )
+        request = observed["request"]
+        self.assertEqual(request.url.host, "servicequotas.us-east-1.amazonaws.com")
+        self.assertEqual(request.headers["x-amz-target"], "ServiceQuotasV20190624.GetServiceQuota")
+        self.assertIn("/us-east-1/servicequotas/aws4_request", request.headers["authorization"])
+        self.assertNotIn("s" * 40, request.headers["authorization"])
+        self.assertEqual(document["Quota"]["Value"], 192.0)
         http_client.close()
 
     def test_cloud_init_does_not_wait_on_itself(self):

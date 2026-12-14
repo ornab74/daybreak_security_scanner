@@ -1,0 +1,109 @@
+import base64
+import json
+import unittest
+
+from aws_kvm_workflow import (
+    AWSKVMPlan,
+    AWS_KVM_USER_DATA,
+    MAX_USER_DATA_BYTES,
+    _hourly_linux_price,
+    _request_hash,
+    exact_dry_run,
+)
+from kvmctf_lab import AWSError
+
+
+def _plan() -> AWSKVMPlan:
+    return AWSKVMPlan(
+        region="us-east-1",
+        instance_type="c7i.xlarge",
+        image_id="ami-0123456789abcdef0",
+        image_root_device="/dev/sda1",
+        availability_zone="us-east-1a",
+        subnet_id="subnet-0123456789abcdef0",
+        security_group_id="sg-0123456789abcdef0",
+        vpc_id="vpc-0123456789abcdef0",
+        hourly_usd=0.1785,
+        vcpus=4,
+        client_token="daybreak-0123456789abcdef0123456789abcdef",
+        name="daybreak-kvm-20261214t120000z",
+    )
+
+
+class _DryRunClient:
+    def __init__(self, code="DryRunOperation"):
+        self.code = code
+        self.params = None
+
+    def ec2_query(self, action, params):
+        self.params = (action, dict(params))
+        raise AWSError(412, f"{self.code}: rejected", code=self.code)
+
+
+class AWSKVMWorkflowTests(unittest.TestCase):
+    def test_user_data_is_bounded_secret_free_and_runs_real_kvm_control(self):
+        encoded = AWS_KVM_USER_DATA.encode("utf-8")
+        self.assertLess(len(encoded), MAX_USER_DATA_BYTES)
+        self.assertIn("shutdown -h +12", AWS_KVM_USER_DATA)
+        self.assertIn("trap finish EXIT", AWS_KVM_USER_DATA)
+        self.assertIn("KVM_CREATE_VM", AWS_KVM_USER_DATA)
+        self.assertIn("KVM_CREATE_VCPU", AWS_KVM_USER_DATA)
+        self.assertIn("KVM_EXIT_HLT", AWS_KVM_USER_DATA)
+        self.assertIn("DAYBREAK_KVM_CONTROL=PASS", AWS_KVM_USER_DATA)
+        self.assertNotIn("AWS_ACCESS_KEY", AWS_KVM_USER_DATA)
+        self.assertNotIn("AWS_SECRET", AWS_KVM_USER_DATA)
+        self.assertNotIn("BEGIN PRIVATE KEY", AWS_KVM_USER_DATA)
+
+    def test_plan_is_exactly_one_zero_ingress_console_only_node(self):
+        plan = _plan()
+        actual = plan.query_params()
+        dry_run = plan.query_params(dry_run=True)
+        self.assertEqual(dry_run.pop("DryRun"), "true")
+        self.assertEqual(dry_run, actual)
+        self.assertEqual(actual["MinCount"], "1")
+        self.assertEqual(actual["MaxCount"], "1")
+        self.assertEqual(actual["InstanceInitiatedShutdownBehavior"], "terminate")
+        self.assertEqual(actual["MetadataOptions.HttpTokens"], "required")
+        self.assertEqual(actual["CpuOptions.NestedVirtualization"], "enabled")
+        self.assertEqual(actual["BlockDeviceMapping.1.Ebs.Encrypted"], "true")
+        self.assertEqual(actual["NetworkInterface.1.AssociatePublicIpAddress"], "true")
+        self.assertNotIn("KeyName", actual)
+        self.assertFalse(any(key.startswith("IamInstanceProfile") for key in actual))
+        self.assertEqual(
+            base64.b64decode(actual["UserData"]).decode("utf-8"),
+            AWS_KVM_USER_DATA,
+        )
+        self.assertEqual(_request_hash(actual), _request_hash(plan.query_params(dry_run=True)))
+
+    def test_dry_run_accepts_only_aws_dry_run_operation(self):
+        allowed = _DryRunClient()
+        result = exact_dry_run(allowed, _plan())
+        self.assertTrue(result["passed"])
+        self.assertEqual(allowed.params[0], "RunInstances")
+        self.assertEqual(allowed.params[1]["DryRun"], "true")
+
+        denied = _DryRunClient("UnauthorizedOperation")
+        result = exact_dry_run(denied, _plan())
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["aws_code"], "UnauthorizedOperation")
+
+    def test_price_parser_selects_hourly_linux_on_demand_dimension(self):
+        product = {
+            "product": {"attributes": {"instanceType": "c7i.xlarge"}},
+            "terms": {"OnDemand": {"sku.term": {"priceDimensions": {
+                "sku.term.dim": {
+                    "unit": "Hrs", "beginRange": "0",
+                    "pricePerUnit": {"USD": "0.1785000000"},
+                },
+                "ignored": {
+                    "unit": "Quantity", "beginRange": "0",
+                    "pricePerUnit": {"USD": "1.00"},
+                },
+            }}}},
+        }
+        value = _hourly_linux_price({"PriceList": [json.dumps(product)]}, "c7i.xlarge")
+        self.assertEqual(value, 0.1785)
+
+
+if __name__ == "__main__":
+    unittest.main()

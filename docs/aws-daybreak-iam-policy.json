@@ -16,17 +16,28 @@
       }
     },
     {
-      "Sid": "LaunchOnlyTaggedResearchBareMetal",
+      "Sid": "ReadAppliedQuotaAndCurrentPrice",
+      "Effect": "Allow",
+      "Action": [
+        "pricing:GetProducts",
+        "servicequotas:GetServiceQuota"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    },
+    {
+      "Sid": "LaunchOnlyTaggedNestedKvmNode",
       "Effect": "Allow",
       "Action": "ec2:RunInstances",
       "Resource": "*",
       "Condition": {
         "StringEquals": {
           "aws:RequestedRegion": "us-east-1",
-          "ec2:InstanceType": [
-            "m5zn.metal",
-            "c5n.metal"
-          ],
+          "ec2:InstanceType": "c7i.xlarge",
           "aws:RequestTag/ManagedBy": "Daybreak",
           "aws:RequestTag/Purpose": "Authorized-KVM-Research"
         },
@@ -36,6 +47,39 @@
             "Purpose",
             "Name"
           ]
+        }
+      }
+    },
+    {
+      "Sid": "CreateTaggedTemporaryZeroIngressGroup",
+      "Effect": "Allow",
+      "Action": "ec2:CreateSecurityGroup",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1",
+          "aws:RequestTag/ManagedBy": "Daybreak",
+          "aws:RequestTag/Purpose": "Authorized-KVM-Research"
+        },
+        "ForAllValues:StringEquals": {
+          "aws:TagKeys": [
+            "ManagedBy",
+            "Purpose",
+            "Name"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "TagTemporaryGroupOnlyAtCreation",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "arn:aws:ec2:us-east-1:*:security-group/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:CreateAction": "CreateSecurityGroup",
+          "aws:RequestTag/ManagedBy": "Daybreak",
+          "aws:RequestTag/Purpose": "Authorized-KVM-Research"
         }
       }
     },
@@ -67,6 +111,19 @@
       "Resource": "arn:aws:ec2:us-east-1:*:instance/*",
       "Condition": {
         "StringEquals": {
+          "ec2:ResourceTag/ManagedBy": "Daybreak",
+          "ec2:ResourceTag/Purpose": "Authorized-KVM-Research"
+        }
+      }
+    },
+    {
+      "Sid": "DeleteOnlyDaybreakTemporaryGroups",
+      "Effect": "Allow",
+      "Action": "ec2:DeleteSecurityGroup",
+      "Resource": "arn:aws:ec2:us-east-1:*:security-group/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1",
           "ec2:ResourceTag/ManagedBy": "Daybreak",
           "ec2:ResourceTag/Purpose": "Authorized-KVM-Research"
         }

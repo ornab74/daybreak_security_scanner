@@ -62,8 +62,9 @@ class DigitalOceanError(RuntimeError):
 class AWSError(RuntimeError):
     """Safe AWS API failure that never includes signing credentials."""
 
-    def __init__(self, status: int | None, message: str):
+    def __init__(self, status: int | None, message: str, *, code: str = ""):
         self.status = status
+        self.code = code[:160]
         super().__init__(f"AWS HTTP {status}: {message}" if status else message)
 
 
@@ -126,23 +127,52 @@ class HackerOneClient(_ReadOnlyProgramClient):
         super().__init__({"Authorization": f"Basic {basic}", "Accept": "application/json"},
                          http_client=http_client)
 
-    def open_reports(self) -> list[dict[str, str]]:
-        document = self._get("/v1/hackers/me/reports", params={"page[size]": "100"})
-        open_reports = []
-        for item in document.get("data", [])[:1000]:
-            if not isinstance(item, dict):
-                continue
-            attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
-            state = str(attributes.get("state", "unknown"))
-            if state.casefold() in {"closed", "duplicate", "informative", "not-applicable", "spam"}:
-                continue
-            open_reports.append({
-                "id": str(item.get("id", "")),
-                "title": str(attributes.get("title", ""))[:500],
-                "state": state[:80],
-                "severity": str(attributes.get("severity_rating", "unknown"))[:80],
-            })
-        return open_reports
+    def reports(self) -> list[dict[str, Any]]:
+        result = []
+        page = 1
+        closed_states = {"resolved", "duplicate", "informative", "not-applicable", "spam"}
+        while len(result) < 1000:
+            document = self._get(
+                "/v1/hackers/me/reports",
+                params={"page[size]": "100", "page[number]": str(page)},
+            )
+            rows = document.get("data", [])
+            if not isinstance(rows, list):
+                raise ProgramPlatformError("HackerOne returned an incompatible reports list.")
+            for item in rows[:1000 - len(result)]:
+                if not isinstance(item, dict):
+                    continue
+                attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+                relationships = item.get("relationships") if isinstance(item.get("relationships"), dict) else {}
+                severity_data = relationships.get("severity", {}).get("data") if isinstance(relationships.get("severity"), dict) else {}
+                severity_attrs = severity_data.get("attributes", {}) if isinstance(severity_data, dict) else {}
+                state = str(attributes.get("state", "unknown"))[:80]
+                lifecycle = str(attributes.get("main_state", "")).casefold()
+                if lifecycle not in {"open", "closed", "draft"}:
+                    lifecycle = "closed" if state.casefold() in closed_states else "open"
+                waiting_on = "none" if lifecycle == "closed" else "me" if state.casefold() == "needs-more-info" else "program"
+                first_program = str(attributes.get("first_program_activity_at") or "")[:80]
+                result.append({
+                    "id": str(item.get("id", ""))[:200],
+                    "title": str(attributes.get("title", ""))[:500],
+                    "state": state,
+                    "severity": str(attributes.get("severity_rating") or severity_attrs.get("rating") or "unknown")[:80],
+                    "lifecycle": lifecycle,
+                    "opened_at": str(attributes.get("submitted_at") or attributes.get("created_at") or "")[:80],
+                    "closed_at": str(attributes.get("closed_at") or "")[:80],
+                    "last_activity_at": str(attributes.get("last_public_activity_at") or attributes.get("last_activity_at") or "")[:80],
+                    "last_reporter_activity_at": str(attributes.get("last_reporter_activity_at") or "")[:80],
+                    "last_program_activity_at": str(attributes.get("last_program_activity_at") or "")[:80],
+                    "waiting_on": waiting_on,
+                    "response_state": "received" if first_program else "none",
+                })
+            if len(rows) < 100:
+                break
+            page += 1
+        return result
+
+    def open_reports(self) -> list[dict[str, Any]]:
+        return [row for row in self.reports() if row["lifecycle"] != "closed"]
 
     def programs(self) -> list[dict[str, str]]:
         document = self._get("/v1/hackers/programs", params={"page[size]": "100"})
@@ -170,36 +200,102 @@ class HackerOneClient(_ReadOnlyProgramClient):
 
 
 class BugcrowdClient(_ReadOnlyProgramClient):
-    BASE_URL = "https://api.bugcrowd.com"
+    BASE_URL = "https://hacker-api.bugcrowd.com"
+    ALLOWED_BASE_URLS = {
+        "https://hacker-api.bugcrowd.com",
+        "https://hacker-api.eu.bugcrowd.net",
+    }
 
-    def __init__(self, token: str | None = None, *, http_client: httpx.Client | None = None):
+    def __init__(
+        self,
+        token: str | None = None,
+        *,
+        base_url: str | None = None,
+        http_client: httpx.Client | None = None,
+    ):
         if not token:
             saved = load_bugcrowd_credentials() or {}
             token = os.getenv("BUGCROWD_API_TOKEN", "") or saved.get("token", "")
         if not token:
             raise ProgramPlatformError("Bugcrowd API credentials are not configured.")
+        token = token.strip()
+        if any(ord(char) < 32 for char in token) or len(token) > 8192:
+            raise ProgramPlatformError("Bugcrowd API credential has an invalid format.")
+        authorization = token if token.casefold().startswith("token ") else f"Token {token}"
+        selected_base = (base_url or os.getenv("BUGCROWD_API_BASE", "") or self.BASE_URL).rstrip("/")
+        if selected_base not in self.ALLOWED_BASE_URLS:
+            raise ProgramPlatformError("Bugcrowd API base must be the US or EU Hacker API endpoint.")
+        self.BASE_URL = selected_base
         super().__init__({
-            "Authorization": f"Token {token}",
-            "Accept": "application/vnd.bugcrowd.v4+json",
+            "Authorization": authorization,
+            "Accept": "application/json",
         }, http_client=http_client)
 
-    def open_submissions(self) -> list[dict[str, str]]:
-        """Fetch submissions when the account's Bugcrowd API grant exposes them."""
-        document = self._get("/submissions")
+    def submissions(self) -> list[dict[str, Any]]:
+        """Fetch at most 1,000 owned submissions through the read-only Hacker API."""
         result = []
-        for item in document.get("data", [])[:1000]:
-            if not isinstance(item, dict):
-                continue
-            attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
-            state = str(attributes.get("state", attributes.get("status", "unknown")))
-            if state.casefold() in {"closed", "duplicate", "not_applicable", "not applicable"}:
-                continue
-            result.append({
-                "id": str(item.get("id", "")),
-                "title": str(attributes.get("title", attributes.get("name", "")))[:500],
-                "state": state[:80],
-            })
+        offset = 0
+        while len(result) < 1000:
+            document = self._get("/v1/submissions", params={"limit": "100", "offset": str(offset)})
+            rows = document.get("data", [])
+            if not isinstance(rows, list):
+                raise ProgramPlatformError("Bugcrowd returned an incompatible submissions list.")
+            for item in rows[:1000 - len(result)]:
+                if not isinstance(item, dict):
+                    continue
+                attributes = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+                values = dict(attributes)
+                values.update({key: value for key, value in item.items() if key not in {"attributes", "links"}})
+                details = {}
+                included = []
+                links = item.get("links") if isinstance(item.get("links"), dict) else {}
+                if values.get("id") and links.get("self"):
+                    try:
+                        detail_document = self._get(
+                            f"/v1/submissions/{urllib.parse.quote(str(values['id']), safe='')}",
+                            params={"include": "activities"},
+                        )
+                        detail_data = detail_document.get("data")
+                        if isinstance(detail_data, dict):
+                            detail_attributes = detail_data.get("attributes")
+                            if isinstance(detail_attributes, dict):
+                                details.update(detail_attributes)
+                            details.update({
+                                key: value for key, value in detail_data.items()
+                                if key not in {"attributes", "links", "relationships"}
+                            })
+                        if isinstance(detail_document.get("included"), list):
+                            included = detail_document["included"]
+                    except ProgramPlatformError:
+                        pass
+                values = {**values, **details}
+                state = str(values.get("state", values.get("status", "unknown")))[:80]
+                terminal = {"resolved", "informational", "out_of_scope", "not_applicable", "not_reproducible", "closed", "duplicate"}
+                lifecycle = "closed" if state.casefold() in terminal else "open"
+                needs_action = values.get("needs_action") is True
+                result.append({
+                    "id": str(values.get("id", item.get("id", "")))[:200],
+                    "title": str(values.get("title", values.get("name", "")))[:500],
+                    "state": state,
+                    "severity": str(values.get("severity", "unknown"))[:80],
+                    "engagement_id": str(values.get("engagement_id", ""))[:200],
+                    "needs_action": needs_action,
+                    "lifecycle": lifecycle,
+                    "opened_at": str(values.get("submitted_at") or values.get("created_at") or "")[:80],
+                    "closed_at": str(values.get("closed_at") or "")[:80],
+                    "last_activity_at": str(values.get("last_activity_at", ""))[:80],
+                    "waiting_on": "none" if lifecycle == "closed" else "me" if needs_action else "program",
+                    "response_state": "activity seen" if included or values.get("last_activity_at") else "none",
+                })
+            pagination = document.get("pagination")
+            if not rows or not isinstance(pagination, dict) or pagination.get("has_more") is not True:
+                break
+            offset += len(rows)
         return result
+
+    def open_submissions(self) -> list[dict[str, Any]]:
+        terminal = {"resolved", "informational", "out_of_scope", "not_applicable", "not_reproducible", "closed", "duplicate"}
+        return [row for row in self.submissions() if row["state"].casefold() not in terminal]
 
 
 def _atomic_private_json(path: Path, document: dict[str, Any]) -> Path:
@@ -416,11 +512,11 @@ def credential_status() -> dict[str, bool]:
 
 
 class AWSClient:
-    """Minimal SigV4 STS client for read-only identity verification.
+    """Bounded SigV4 transport for Daybreak's reviewed AWS operations.
 
-    Resource creation is intentionally absent. Daybreak must establish the
-    caller identity and the operator's AWS testing boundary before adding any
-    billable EC2 workflow.
+    The client deliberately uses ``httpx`` rather than an AWS SDK. Endpoints,
+    services, response sizes, redirects, and operation names stay constrained
+    here; lifecycle policy remains the responsibility of the KVM workflow.
     """
 
     def __init__(
@@ -458,6 +554,107 @@ class AWSClient:
     def _sign(key: bytes, value: str) -> bytes:
         return hmac.new(key, value.encode("utf-8"), hashlib.sha256).digest()
 
+    @staticmethod
+    def _error_detail(response: httpx.Response) -> tuple[str, str]:
+        """Return a bounded AWS error code/message without request material."""
+        code = ""
+        message = ""
+        try:
+            document = response.json()
+            if isinstance(document, dict):
+                code = str(document.get("__type") or document.get("code") or "").split("#")[-1]
+                message = str(document.get("message") or document.get("Message") or "")
+        except ValueError:
+            try:
+                root = ET.fromstring(response.content[:8192])
+                code = next(
+                    (str(node.text or "") for node in root.iter() if node.tag.endswith("Code")),
+                    "",
+                )
+                message = next(
+                    (str(node.text or "") for node in root.iter() if node.tag.endswith("Message")),
+                    "",
+                )
+            except ET.ParseError:
+                pass
+        code = re.sub(r"[^A-Za-z0-9._-]", "", code)[:160]
+        message = " ".join(message.split())[:500]
+        return code, message or "request rejected"
+
+    def _signed_post(
+        self,
+        service: str,
+        host: str,
+        payload: bytes,
+        headers: dict[str, str],
+        *,
+        signing_region: str,
+        now: datetime | None = None,
+    ) -> bytes:
+        """Sign and send one POST to an allow-listed AWS endpoint."""
+        allowed = {
+            ("sts", f"sts.{self.region}.amazonaws.com", self.region),
+            ("ec2", f"ec2.{self.region}.amazonaws.com", self.region),
+            (
+                "servicequotas",
+                f"servicequotas.{self.region}.amazonaws.com",
+                self.region,
+            ),
+            ("pricing", "api.pricing.us-east-1.amazonaws.com", "us-east-1"),
+        }
+        if (service, host, signing_region) not in allowed:
+            raise ValueError("Unsupported AWS signing endpoint.")
+        if len(payload) > 512 * 1024:
+            raise ValueError("AWS request exceeded the 512 KiB safety limit.")
+
+        moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        amz_date = moment.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = moment.strftime("%Y%m%d")
+        signed = {key.casefold(): str(value).strip() for key, value in headers.items()}
+        signed.update({"host": host, "x-amz-date": amz_date})
+        if self.session_token:
+            signed["x-amz-security-token"] = self.session_token
+        signed_headers = ";".join(sorted(signed))
+        canonical_headers = "".join(f"{key}:{signed[key]}\n" for key in sorted(signed))
+        canonical_request = "\n".join((
+            "POST", "/", "", canonical_headers, signed_headers,
+            hashlib.sha256(payload).hexdigest(),
+        ))
+        scope = f"{date_stamp}/{signing_region}/{service}/aws4_request"
+        string_to_sign = "\n".join((
+            "AWS4-HMAC-SHA256", amz_date, scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ))
+        key = self._sign(("AWS4" + self.secret_access_key).encode("utf-8"), date_stamp)
+        key = self._sign(key, signing_region)
+        key = self._sign(key, service)
+        key = self._sign(key, "aws4_request")
+        signature = hmac.new(key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        signed["authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={self.access_key_id}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        )
+        client = self.http_client or httpx.Client(
+            timeout=self.timeout,
+            follow_redirects=False,
+            trust_env=True,
+        )
+        owns_client = self.http_client is None
+        try:
+            response = client.post(f"https://{host}/", content=payload, headers=signed)
+        except httpx.HTTPError as exc:
+            raise AWSError(None, f"AWS connection failed: {exc}") from exc
+        finally:
+            if owns_client:
+                client.close()
+        if len(response.content) > 5 * 1024 * 1024:
+            raise AWSError(None, "AWS response exceeded the 5 MiB safety limit.")
+        if response.status_code >= 400:
+            code, detail = self._error_detail(response)
+            rendered = ": ".join(part for part in (code, detail) if part)
+            raise AWSError(response.status_code, rendered, code=code)
+        return response.content
+
     def _query(
         self,
         service: str,
@@ -477,68 +674,66 @@ class AWSClient:
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", action):
             raise ValueError("Invalid AWS action.")
         host = f"{service}.{self.region}.amazonaws.com"
-        endpoint = f"https://{host}/"
-        moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        amz_date = moment.strftime("%Y%m%dT%H%M%SZ")
-        date_stamp = moment.strftime("%Y%m%d")
         body = {"Action": action, "Version": version}
         body.update(params or {})
-        payload = urllib.parse.urlencode(body)
-        headers = {
-            "content-type": "application/x-www-form-urlencoded; charset=utf-8",
-            "host": host,
-            "x-amz-date": amz_date,
-        }
-        if self.session_token:
-            headers["x-amz-security-token"] = self.session_token
-        signed_headers = ";".join(sorted(headers))
-        canonical_headers = "".join(f"{key}:{headers[key].strip()}\n" for key in sorted(headers))
-        canonical_request = "\n".join((
-            "POST", "/", "", canonical_headers, signed_headers,
-            hashlib.sha256(payload.encode("utf-8")).hexdigest(),
-        ))
-        scope = f"{date_stamp}/{self.region}/{service}/aws4_request"
-        string_to_sign = "\n".join((
-            "AWS4-HMAC-SHA256", amz_date, scope,
-            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-        ))
-        key = self._sign(("AWS4" + self.secret_access_key).encode("utf-8"), date_stamp)
-        key = self._sign(key, self.region)
-        key = self._sign(key, service)
-        key = self._sign(key, "aws4_request")
-        signature = hmac.new(key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
-        headers["authorization"] = (
-            f"AWS4-HMAC-SHA256 Credential={self.access_key_id}/{scope}, "
-            f"SignedHeaders={signed_headers}, Signature={signature}"
+        payload = urllib.parse.urlencode(body).encode("utf-8")
+        raw = self._signed_post(
+            service,
+            host,
+            payload,
+            {"content-type": "application/x-www-form-urlencoded; charset=utf-8"},
+            signing_region=self.region,
+            now=now,
         )
-        client = self.http_client or httpx.Client(
-            timeout=self.timeout,
-            follow_redirects=False,
-            trust_env=True,
-        )
-        owns_client = self.http_client is None
         try:
-            response = client.post(endpoint, content=payload.encode("utf-8"), headers=headers)
-        except httpx.HTTPError as exc:
-            raise AWSError(None, f"AWS connection failed: {exc}") from exc
-        finally:
-            if owns_client:
-                client.close()
-        if response.status_code >= 400:
-            try:
-                root = ET.fromstring(response.content[:8192])
-                code = next((node.text for node in root.iter() if node.tag.endswith("Code")), None)
-                message = next((node.text for node in root.iter() if node.tag.endswith("Message")), None)
-                detail = ": ".join(part for part in (code, message) if part) or "request rejected"
-            except Exception:
-                detail = "request rejected"
-            raise AWSError(response.status_code, detail[:500])
-        if len(response.content) > 5 * 1024 * 1024:
-            raise AWSError(None, "AWS response exceeded the 5 MiB safety limit.")
-        try:
-            return ET.fromstring(response.content)
+            return ET.fromstring(raw)
         except ET.ParseError as exc:
             raise AWSError(None, "AWS returned malformed XML data.") from exc
+
+    def json_api(
+        self,
+        service: str,
+        action: str,
+        document: dict[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Call one allow-listed AWS JSON 1.1 read operation."""
+        operations = {
+            ("servicequotas", "GetServiceQuota"): (
+                f"servicequotas.{self.region}.amazonaws.com",
+                self.region,
+                "ServiceQuotasV20190624.GetServiceQuota",
+            ),
+            ("pricing", "GetProducts"): (
+                "api.pricing.us-east-1.amazonaws.com",
+                "us-east-1",
+                "AWSPriceListService.GetProducts",
+            ),
+        }
+        try:
+            host, signing_region, target = operations[(service, action)]
+        except KeyError as exc:
+            raise ValueError("Unsupported AWS JSON operation.") from exc
+        payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        raw = self._signed_post(
+            service,
+            host,
+            payload,
+            {
+                "content-type": "application/x-amz-json-1.1",
+                "x-amz-target": target,
+            },
+            signing_region=signing_region,
+            now=now,
+        )
+        try:
+            result = json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise AWSError(None, "AWS returned malformed JSON data.") from exc
+        if not isinstance(result, dict):
+            raise AWSError(None, "AWS returned an incompatible JSON document.")
+        return result
 
     def identity(self, *, now: datetime | None = None) -> dict[str, str]:
         root = self._query(

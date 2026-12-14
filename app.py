@@ -649,9 +649,10 @@ class AppView(ctk.CTkFrame):
         ).pack(fill="x", padx=12, pady=(0, 7))
         ctk.CTkButton(
             actions,
-            text="Authorized programs  →  Scope desk",
+            text="Authorized programs  →  BountySubmission",
             anchor="w",
-            command=self._open_program_dashboard,
+            command=(lambda: self._studio_navigate("BountySubmission"))
+                    if self._studio_navigate is not None else self._open_program_dashboard,
         ).pack(fill="x", padx=12, pady=(0, 7))
         for label, target in (
             ("Vector Workbench", "Vector Workbench"),
@@ -778,6 +779,11 @@ class AppView(ctk.CTkFrame):
                 json.dumps(snapshot, separators=(",", ":")).encode("utf-8"),
                 media_type="application/json",
             )
+            try:
+                from bounty_workspace import BountyStore
+                BountyStore().ingest_platform_snapshot(snapshot)
+            except Exception as exc:
+                lines.append("Bounty workspace cache failed · " + clean_for_ui(exc, 300))
             lines.append("\nEncrypted snapshot saved locally; plaintext API payloads were not written.")
         self.events.put(("program_output", "\n".join(lines) + "\n"))
 
@@ -1382,7 +1388,8 @@ class AppView(ctk.CTkFrame):
         ctk.CTkLabel(
             window,
             text=("Leave a field blank to preserve its current value. Environment-bound secrets take "
-                  "precedence; saved values are AES-GCM encrypted with an OS-vault-backed master key."),
+                  "precedence; saved values are AES-GCM encrypted with an owner-only local master key. "
+                  "The optional desktop keyring is disabled by default and can be enabled in Settings."),
             wraplength=660, justify="left", anchor="w",
         ).grid(row=1, column=0, padx=24, pady=(0, 16), sticky="ew")
 

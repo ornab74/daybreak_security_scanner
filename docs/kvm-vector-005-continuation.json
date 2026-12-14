@@ -1,0 +1,22 @@
+{
+  "schema": "daybreak.kvm-vector-result.v1",
+  "vector": "KVM-VECTOR-005",
+  "title": "Nested PML index boundary",
+  "disposition": "closed-negative",
+  "source": "Recovered continuation log supplied by the operator",
+  "evidence_status": "summary-only; raw cloud artifacts are not present in this container",
+  "observations": {
+    "pml_callbacks": 4,
+    "pml_full_exits": 1,
+    "retry_logged_gpa_once": true,
+    "l2_readback": 3,
+    "backing_memory": 3,
+    "ept_dirty_bit_committed": true,
+    "stderr_empty": true,
+    "leaked_aws_resources": 0
+  },
+  "root_cause_of_apparent_mismatch": "The generic selftest VMRESUME helper did not preserve the L2 RSI operand across the synthetic PML-full exit. Restoring the operand and updating the stale retry oracle produced the expected architectural result.",
+  "security_conclusion": "No KVM vulnerability was demonstrated. The 0-to-65535 PML index boundary produced the expected PML-full exit and successful retry.",
+  "promotion": "defer",
+  "next_step": "Preserve as a negative control and select a new independently discriminating vector. Do not rerun cloud infrastructure solely to reconfirm this closed result."
+}

@@ -30,6 +30,8 @@ _MASTER_KEY_FILE = _DATA_DIR / "master_key.bin"
 DEFAULT_VAULT_DB = _DATA_DIR / "daybreak-vault.sqlite3"
 _VAULT_DB = DEFAULT_VAULT_DB
 _VAULT_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,199}$")
+_SETTING_KEY_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,99}$")
+OS_KEYRING_SETTING = "security.os_keyring_enabled"
 
 
 class SecureStoreError(RuntimeError):
@@ -64,6 +66,15 @@ class SecureVault:
             "ciphertext BLOB NOT NULL, media_type TEXT NOT NULL, "
             "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
             "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS app_settings ("
+            "setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, "
+            "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        db.execute(
+            "INSERT OR IGNORE INTO app_settings(setting_key,setting_value) VALUES(?,?)",
+            (OS_KEYRING_SETTING, "0"),
         )
         try:
             os.chmod(self.path, 0o600)
@@ -137,9 +148,72 @@ class SecureVault:
         self.put(record_key, raw, media_type="application/json")
         return {"record_key": self._key(record_key), "bytes": len(raw), "source_preserved": True}
 
+    @staticmethod
+    def _setting_key(value: str) -> str:
+        value = value.strip().lower()
+        if not _SETTING_KEY_RE.fullmatch(value):
+            raise SecureStoreError("Application setting key has an invalid format.")
+        return value
+
+    def get_setting(self, setting_key: str, default: str | None = None) -> str | None:
+        key = self._setting_key(setting_key)
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)
+            ).fetchone()
+        return default if row is None else str(row[0])
+
+    def set_setting(self, setting_key: str, setting_value: str) -> None:
+        key = self._setting_key(setting_key)
+        value = str(setting_value)
+        if len(value) > 4096 or "\x00" in value or any(ord(char) < 32 for char in value):
+            raise SecureStoreError("Application setting value has an invalid format.")
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO app_settings(setting_key,setting_value) VALUES(?,?) "
+                "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,"
+                "updated_at=CURRENT_TIMESTAMP",
+                (key, value),
+            )
+
+    def list_settings(self) -> dict[str, str]:
+        with self._connect() as db:
+            return {
+                str(key): str(value)
+                for key, value in db.execute(
+                    "SELECT setting_key,setting_value FROM app_settings ORDER BY setting_key"
+                )
+            }
+
 
 def _vault() -> SecureVault:
     return SecureVault(_VAULT_DB)
+
+
+def get_app_setting(setting_key: str, default: str | None = None) -> str | None:
+    """Read a non-secret application preference from the shared SQLite vault."""
+    return _vault().get_setting(setting_key, default)
+
+
+def set_app_setting(setting_key: str, setting_value: str) -> None:
+    """Persist a non-secret application preference for GUI and CLI consumers."""
+    _vault().set_setting(setting_key, setting_value)
+
+
+def list_app_settings() -> dict[str, str]:
+    return _vault().list_settings()
+
+
+def os_keyring_enabled() -> bool:
+    """Fail closed to the local file vault; OS keyring access is opt-in only."""
+    try:
+        return get_app_setting(OS_KEYRING_SETTING, "0") == "1"
+    except (OSError, sqlite3.Error, SecureStoreError):
+        return False
+
+
+def set_os_keyring_enabled(enabled: bool) -> None:
+    set_app_setting(OS_KEYRING_SETTING, "1" if enabled else "0")
 
 
 def _record_key(path: Path) -> str:
@@ -205,6 +279,23 @@ def _create_file_vault_key() -> bytes:
 
 
 def _get_or_create_master_key() -> bytes:
+    file_key = _load_file_vault_key()
+    if not os_keyring_enabled():
+        return file_key if file_key is not None else _create_file_vault_key()
+
+    # The owner-only file is authoritative once present so toggling this
+    # preference can never switch existing ciphertext to a different key.
+    if file_key is not None:
+        try:
+            keyring.set_password(
+                KEYRING_SERVICE,
+                KEYRING_ACCOUNT,
+                base64.urlsafe_b64encode(file_key).decode("ascii"),
+            )
+        except Exception:
+            pass
+        return file_key
+
     keyring_available = True
     try:
         encoded = keyring.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
@@ -220,19 +311,6 @@ def _get_or_create_master_key() -> bytes:
         if len(key) != 32:
             raise SecureStoreError("Stored master key has an invalid length.")
         return key
-
-    file_key = _load_file_vault_key()
-    if file_key is not None:
-        if keyring_available:
-            try:
-                keyring.set_password(
-                    KEYRING_SERVICE,
-                    KEYRING_ACCOUNT,
-                    base64.urlsafe_b64encode(file_key).decode("ascii"),
-                )
-            except Exception:
-                pass
-        return file_key
 
     key = AESGCM.generate_key(bit_length=256)
     if keyring_available:
@@ -461,3 +539,30 @@ def forget_bugcrowd_credentials() -> None:
 
 def has_saved_bugcrowd_credentials() -> bool:
     return _vault().exists("credential/bugcrowd")
+
+
+def save_platform_snapshot(platform: str, payload: object) -> str:
+    """Seal a read-only platform response; raw API data never enters LanceDB."""
+    platform = platform.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", platform):
+        raise SecureStoreError("Platform snapshot name has an invalid format.")
+    try:
+        raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise SecureStoreError("Platform snapshot is not JSON serializable.") from exc
+    record_key = f"snapshot/{platform}/latest"
+    _vault().put(record_key, raw, media_type="application/json")
+    return record_key
+
+
+def load_platform_snapshot(platform: str) -> object | None:
+    platform = platform.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", platform):
+        raise SecureStoreError("Platform snapshot name has an invalid format.")
+    raw = _vault().get(f"snapshot/{platform}/latest")
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise SecureStoreError("Encrypted platform snapshot is corrupted.") from exc

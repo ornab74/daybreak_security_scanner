@@ -1,0 +1,29 @@
+{
+  "schema": "daybreak.orchestra-offline-input.v1",
+  "objective": "Review the closed Vector 005 nested PML result, challenge any unsupported vulnerability claim, and choose a conservative continuation for the authorized KVMCTF research program.",
+  "context": "Vector 005 produced four PML callbacks, one PML-full exit, a successful retry, L2 readback and backing memory value 3, and a committed EPT dirty bit. The earlier mismatch was caused by the selftest VMRESUME helper not preserving RSI. Raw cloud artifacts are not available in this container.",
+  "stages": [
+    {
+      "stage": "local_codex_scout",
+      "role": "Scout",
+      "model": "local-codex",
+      "effort": "high",
+      "output": "EVIDENCE: The supplied receipt records four PML callbacks, one PML-full exit, successful retry, L2 readback 3, backing memory 3, and a committed EPT dirty bit. INFERENCE: The corrected harness matches expected architectural behavior, so Vector 005 is a negative control rather than a vulnerability candidate. UNKNOWN: The raw AWS evidence archive and Atlas v6 artifact are absent from this container, so hashes cannot be independently rechecked here. NEXT CHECK: Preserve the secret-free receipt, recover raw artifacts only if available without reprovisioning, and select a new vector with an independent guest-reachable discriminator."
+    },
+    {
+      "stage": "local_codex_challenger",
+      "role": "Challenger",
+      "model": "local-codex",
+      "effort": "high",
+      "output": "EVIDENCE: The apparent lost store disappeared after preserving RSI across VMRESUME and updating the stale retry oracle. INFERENCE: REJECT promotion of Vector 005 because the root cause is in the harness and the corrected run commits both data and dirty state. UNKNOWN: The continuation log is summary evidence, not a substitute for the missing raw tarball and binary hashes. NEXT CHECK: Treat Vector 005 as a regression control and require any next candidate to survive harness-state validation before cloud execution."
+    },
+    {
+      "stage": "local_codex_revision",
+      "role": "Scout",
+      "model": "local-codex",
+      "effort": "high",
+      "output": "EVIDENCE: Control mappings passed; PML-full occurred once; retry logged the GPA once; L2 and backing memory agree; EPT dirty state committed; cleanup reported zero leaked resources. INFERENCE: The strongest supported conclusion is closed-negative. UNKNOWN: Atlas v6 and raw receipts remain unavailable locally. NEXT CHECK: Record the result in BountySubmission and Orchestra memory, do not spend cloud budget reconfirming it, and begin Vector 006 only after defining a falsifiable boundary, control, stop condition, and required receipt set."
+    }
+  ],
+  "conclusion": "Vector 005 remains closed-negative. Continue with a new bounded vector; no vulnerability or submission readiness is claimed."
+}
