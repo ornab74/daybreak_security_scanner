@@ -7,6 +7,7 @@ from aws_kvm_workflow import (
     AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
     AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA,
     AWS_KVM_EXPLORATORY_VMX_USER_DATA,
+    AWS_KVM_EXPLORATORY_XSAVE_USER_DATA,
     AWS_KVM_USER_DATA,
     KVMCTF_ARCHIVE_BYTES,
     KVMCTF_ARCHIVE_URL,
@@ -117,9 +118,17 @@ class AWSKVMWorkflowTests(unittest.TestCase):
         self.assertIn("kvm-unit-tests", script)
         self.assertIn("ea91ac1763561b23e7eba3f7c1fa3d45f29b89be", script)
         self.assertIn("git -C /tmp/kvm-unit-tests fetch --depth 1", script)
-        self.assertIn("-g vmx", script)
+        self.assertIn("EPT_A/D_disabled vmx_nmi_window_test vmx_guest_state_area_test", script)
         self.assertIn("DAYBREAK_EXPLORATORY_UNAME=", script)
         self.assertIn("DAYBREAK_EXPLORATORY_VMX=PASS", script)
+
+    def test_exploratory_xsave_is_distinct_bounded_workload(self):
+        script = AWS_KVM_EXPLORATORY_XSAVE_USER_DATA
+        self.assertLess(len(script.encode("utf-8")), MAX_USER_DATA_BYTES)
+        self.assertIn("DAYBREAK_STAGE=exploratory-xsave", script)
+        self.assertIn("./x86/run ./x86/xsave.flat", script)
+        self.assertIn("DAYBREAK_EXPLORATORY_XSAVE=PASS", script)
+        self.assertNotIn("DAYBREAK_EXPLORATORY_VMX=PASS", script)
 
     def test_plan_is_exactly_one_zero_ingress_console_only_node(self):
         plan = _plan()

@@ -34,6 +34,8 @@ class ValidationPlannerTests(unittest.TestCase):
             self.assertLessEqual(metrics["root_cause_clusters"], 2)
             self.assertEqual(metrics["confirmed_vulnerabilities"], 0)
             self.assertEqual(metrics["executed_cases"], 0)
+            self.assertEqual(metrics["decisive_cases"], 0)
+            self.assertEqual(metrics["invalid_candidates"], 0)
             self.assertEqual(metrics["validation_rate"], 0)
 
             source = Path(directory) / "linux"
@@ -53,6 +55,7 @@ class ValidationPlannerTests(unittest.TestCase):
                 method="non-target-control", evidence={"proves": "control executed"},
             )
             self.assertEqual(planner.metrics()["executed_cases"], 1)
+            self.assertEqual(planner.metrics()["decisive_cases"], 0)
             self.assertEqual(planner.chainable_cases(), [])
 
 

@@ -338,7 +338,9 @@ runner=/tmp/kvm-unit-tests/run_tests.sh
 test -x "${runner}"
 echo "DAYBREAK_KUT_RUNNER=${runner}"
 set +e
-(cd /tmp/kvm-unit-tests && timeout 240 ./run_tests.sh -g vmx) 2>&1 | tee /tmp/daybreak-vmx-tests.log
+(cd /tmp/kvm-unit-tests && ACCEL=kvm timeout 180 ./x86/run ./x86/vmx.flat \
+  -cpu host -append 'EPT_A/D_disabled vmx_nmi_window_test vmx_guest_state_area_test') \
+  2>&1 | tee /tmp/daybreak-vmx-tests.log
 test_rc=${PIPESTATUS[0]}
 set -e
 tail -n 120 /tmp/daybreak-vmx-tests.log | sed 's/^/DAYBREAK_VMX_TEST_LOG=/'
@@ -348,11 +350,35 @@ echo 'DAYBREAK_EXPLORATORY_VMX=PASS'
 result=PASS
 '''
 
+AWS_KVM_EXPLORATORY_XSAVE_USER_DATA = AWS_KVM_EXPLORATORY_VMX_USER_DATA.replace(
+    "DAYBREAK_STAGE=exploratory-vmx", "DAYBREAK_STAGE=exploratory-xsave"
+).replace(
+    "DAYBREAK_EXPLORATORY_UNAME=", "DAYBREAK_XSAVE_UNAME="
+).replace(
+    "(cd /tmp/kvm-unit-tests && ACCEL=kvm timeout 180 ./x86/run ./x86/vmx.flat \\\n  -append 'EPT_A/D_disabled vmx_nmi_window_test vmx_guest_state_area_test')",
+    "(cd /tmp/kvm-unit-tests && ACCEL=kvm timeout 180 ./x86/run ./x86/xsave.flat)",
+).replace(
+    "/tmp/daybreak-vmx-tests.log", "/tmp/daybreak-xsave-tests.log"
+).replace(
+    "DAYBREAK_VMX_TEST_LOG=", "DAYBREAK_XSAVE_TEST_LOG="
+).replace(
+    "DAYBREAK_VMX_TEST_RC=", "DAYBREAK_XSAVE_TEST_RC="
+).replace(
+    "DAYBREAK_EXPLORATORY_VMX=PASS", "DAYBREAK_EXPLORATORY_XSAVE=PASS"
+)
+AWS_KVM_EXPLORATORY_XSAVE_USER_DATA = AWS_KVM_EXPLORATORY_XSAVE_USER_DATA.replace(
+    "./x86/vmx.flat", "./x86/xsave.flat"
+).replace(
+    "-cpu host -append 'EPT_A/D_disabled vmx_nmi_window_test vmx_guest_state_area_test'",
+    "-cpu host",
+)
+
 WORKLOAD_USER_DATA = {
     "control": AWS_KVM_USER_DATA,
     "archive-preflight": AWS_KVM_ARCHIVE_PREFLIGHT_USER_DATA,
     "target-boot-control": AWS_KVM_TARGET_BOOT_CONTROL_USER_DATA,
     "exploratory-vmx": AWS_KVM_EXPLORATORY_VMX_USER_DATA,
+    "exploratory-xsave": AWS_KVM_EXPLORATORY_XSAVE_USER_DATA,
 }
 
 
@@ -752,7 +778,7 @@ def _create_temporary_security_group(
 ) -> dict[str, Any]:
     """Create one tagged SG; new groups have no ingress and default all egress."""
     _validate_id("vpc", vpc_id)
-    if not re.fullmatch(r"daybreak-kvm-[0-9]{8}t[0-9]{6}z-sg", name):
+    if not re.fullmatch(r"daybreak-kvm-[0-9]{8}t[0-9]{6}z(?:-[0-9a-f]{6})?-sg", name):
         raise WorkflowBlocked("Temporary security-group name is invalid.")
     params = {
         "GroupName": name,
@@ -1298,7 +1324,12 @@ def launch_control(
     deadline = started + max_runtime_minutes * 60
     shutdown_seen_at: float | None = None
     operator_stopped = False
-    live_file = control_file.with_name("live.json") if control_file is not None else None
+    live_file = (
+        control_file.with_name(
+            "live-" + hashlib.sha256(plan.client_token.encode()).hexdigest()[:16] + ".json"
+        )
+        if control_file is not None else None
+    )
 
     def publish_live(state: str, **extra: Any) -> None:
         if live_file is None:
@@ -1363,6 +1394,7 @@ def launch_control(
                 candidate = _console_output(client, instance_id)
                 if candidate:
                     output = candidate
+                    publish_live(state, console_tail="\n".join(output.splitlines()[-40:]))
                 if "DAYBREAK_COMPLETE=1" in output:
                     break
             if state in {"shutting-down", "terminated"}:
@@ -1371,6 +1403,7 @@ def launch_control(
                 candidate = _console_output(client, instance_id)
                 if candidate:
                     output = candidate
+                    publish_live(state, console_tail="\n".join(output.splitlines()[-40:]))
                 if "DAYBREAK_COMPLETE=1" in output:
                     break
                 # EC2 console output commonly lags shutdown. Preserve the
@@ -1410,6 +1443,8 @@ def launch_control(
         ))
     elif plan.workload == "exploratory-vmx":
         workload_passed = "DAYBREAK_EXPLORATORY_VMX=PASS" in output
+    elif plan.workload == "exploratory-xsave":
+        workload_passed = "DAYBREAK_EXPLORATORY_XSAVE=PASS" in output
     else:
         workload_passed = all(marker in output for marker in (
             f"DAYBREAK_ARCHIVE_ACTUAL_BYTES={KVMCTF_ARCHIVE_BYTES}",
@@ -1443,6 +1478,7 @@ def launch_control(
             "target_kvm_api": "DAYBREAK_TARGET_KVM_API=12" in output,
             "target_create_vm": "DAYBREAK_TARGET_CREATE_VM=PASS" in output,
             "exploratory_vmx": "DAYBREAK_EXPLORATORY_VMX=PASS" in output,
+            "exploratory_xsave": "DAYBREAK_EXPLORATORY_XSAVE=PASS" in output,
             "script_pass": "DAYBREAK_RESULT=PASS" in output,
             "complete": "DAYBREAK_COMPLETE=1" in output,
             "operator_stopped": operator_stopped,
@@ -1527,6 +1563,10 @@ def run_cli(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Required for launch and for temporary security-group preparation",
     )
+    parser.add_argument(
+        "--isolated-network", action="store_true",
+        help="Create and delete a dedicated zero-ingress security group for this run",
+    )
     args = parser.parse_args(argv)
 
     client = AWSClient()
@@ -1544,7 +1584,28 @@ def run_cli(argv: list[str] | None = None) -> int:
         exit_code = 2
     try:
         if args.stage in {"dry-run", "launch"} and exit_code == 0:
-            if plan is None and receipt.get("preparable"):
+            if args.isolated_network:
+                if not args.execute:
+                    receipt["blockers"].append("Isolated network preparation requires --execute.")
+                    receipt["ready"] = False
+                    exit_code = 2
+                else:
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dt%H%M%Sz")
+                    temporary_group = _create_temporary_security_group(
+                        client, str(receipt["checks"]["default_vpc"]),
+                        name=f"daybreak-kvm-{stamp}-{secrets.token_hex(3)}-sg",
+                    )
+                    receipt, plan = discover(
+                        client, max_hourly_usd=args.max_hourly_usd,
+                        preferred_security_group_id=temporary_group["group_id"],
+                    )
+                    receipt["stage"] = args.stage
+                    receipt["workload"] = args.workload
+                    receipt["network_preparation"] = temporary_group
+                    if plan is not None:
+                        plan = replace(plan, workload=args.workload).validate()
+                        receipt["selected_plan"] = plan.safe_summary()
+            elif plan is None and receipt.get("preparable"):
                 if not args.execute:
                     receipt["blockers"].append(
                         "Temporary zero-ingress network preparation requires --execute."

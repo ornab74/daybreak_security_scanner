@@ -150,6 +150,13 @@ class ValidationPlanner:
             executed = db.execute(
                 "SELECT COUNT(*) FROM validation_cases WHERE state LIKE 'runtime_%'"
             ).fetchone()[0]
+            invalid = db.execute(
+                "SELECT COUNT(*) FROM validation_cases WHERE state='runtime_rejected' "
+                "AND disposition IN ('suppressed','not_applicable')"
+            ).fetchone()[0]
+            blocked = db.execute(
+                "SELECT COUNT(*) FROM validation_cases WHERE state='runtime_inconclusive'"
+            ).fetchone()[0]
             token_cost = db.execute("SELECT COALESCE(SUM(token_cost_usd),0) FROM validation_cases").fetchone()[0]
             states = {row["state"]: row["count"] for row in db.execute(
                 "SELECT state,COUNT(*) count FROM validation_cases GROUP BY state"
@@ -159,6 +166,10 @@ class ValidationPlanner:
             "hypothesis_overlap_rate": round(1 - cases / max(1, candidates), 4),
             "confirmed_vulnerabilities": int(confirmed),
             "executed_cases": int(executed),
+            "decisive_cases": int(confirmed + invalid),
+            "invalid_candidates": int(invalid),
+            "blocked_candidates": int(blocked),
+            "in_progress_cases": int(max(0, cases - confirmed - invalid - blocked)),
             "validation_rate": round(confirmed / max(1, cases), 4),
             "token_cost_usd": round(float(token_cost), 6),
             "token_cost_per_confirmed": None if not confirmed else round(float(token_cost) / confirmed, 6),
