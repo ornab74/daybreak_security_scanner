@@ -3264,6 +3264,23 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.ACCENTS[2], 10, True,
             )
             self.aws_validation_workers.pack(anchor="w", pady=(3, 0))
+            worker_surface = tk.Frame(
+                frame, bg="#0d1623", highlightthickness=1,
+                highlightbackground=self.EDGE, padx=8, pady=6,
+            )
+            worker_surface.pack(fill="x", pady=(6, 1))
+            self._label(
+                worker_surface, "CODEX VALIDATION LANES · LOCAL AGENTS / AWS-PAIRED",
+                self.ACCENTS[2], 10, True,
+            ).pack(anchor="w", pady=(0, 4))
+            self.aws_validation_lane_labels = {}
+            for lane in ("lane-a", "lane-b"):
+                row = tk.Frame(worker_surface, bg=worker_surface["bg"])
+                row.pack(fill="x", pady=2)
+                self._label(row, lane.upper(), self.ACCENTS[0], 10, True).pack(side="left", padx=(0, 8))
+                label = self._label(row, "STANDBY · awaiting priority case", self.MUTED, 10)
+                label.pack(side="left")
+                self.aws_validation_lane_labels[lane] = label
             queue = tk.Frame(frame, bg=frame["bg"])
             queue.pack(fill="x", pady=(5, 0))
             self.aws_validation_canvas = tk.Canvas(
@@ -3387,15 +3404,30 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 )
                 metrics = planner.metrics()
                 lease_by_owner = {str(item.get("owner")): item for item in queue_leases}
+                recent_by_owner = {}
+                for event in queue_state["events"]:
+                    recent_by_owner.setdefault(str(event.get("owner", "")), event)
                 worker_parts = []
                 for lane in ("lane-a", "lane-b"):
                     lease = lease_by_owner.get(lane)
                     if lease:
+                        recent = recent_by_owner.get(lane, {})
+                        phase = str(lease.get("phase", "working")).replace("_", " ").upper()
+                        detail = str(recent.get("detail") or "awaiting worker output").replace("\n", " ")
+                        self.aws_validation_lane_labels[lane].configure(
+                            text=(
+                                f"{phase} · {lease.get('representative_id', '')} · "
+                                f"{str(lease.get('title', ''))[:72]} · {detail[:220]}"
+                            ), fg=self.ACCENTS[2],
+                        )
                         worker_parts.append(
                             f"{lane.upper()} {lease.get('phase', 'working')} · "
                             f"{lease.get('representative_id', '')}"
                         )
                     else:
+                        self.aws_validation_lane_labels[lane].configure(
+                            text="STANDBY · awaiting priority case", fg=self.MUTED,
+                        )
                         worker_parts.append(f"{lane.upper()} standby")
                 self.aws_validation_workers.configure(text=(
                     "CODEX · gpt-5.6-luna · reasoning low · Daybreak Blue · "
