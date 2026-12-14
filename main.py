@@ -3411,9 +3411,46 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             ).pack(anchor="w", pady=(4, 7))
             self.aws_validation_summary = self._label(frame, "Loading validation queue…", self.FG, 10)
             self.aws_validation_summary.pack(anchor="w")
-            self.aws_validation_rows = tk.Frame(frame, bg=frame["bg"])
-            self.aws_validation_rows.pack(fill="x", pady=(5, 0))
+            queue = tk.Frame(frame, bg=frame["bg"])
+            queue.pack(fill="x", pady=(5, 0))
+            self.aws_validation_canvas = tk.Canvas(
+                queue, height=155, bg=frame["bg"], bd=0, highlightthickness=0,
+            )
+            scrollbar = tk.Scrollbar(
+                queue, orient="vertical", command=self.aws_validation_canvas.yview,
+            )
+            self.aws_validation_canvas.configure(yscrollcommand=scrollbar.set)
+            scrollbar.pack(side="right", fill="y")
+            self.aws_validation_canvas.pack(side="left", fill="both", expand=True)
+            self.aws_validation_rows = tk.Frame(self.aws_validation_canvas, bg=frame["bg"])
+            self._aws_validation_window = self.aws_validation_canvas.create_window(
+                (0, 0), window=self.aws_validation_rows, anchor="nw",
+            )
+            self.aws_validation_rows.bind(
+                "<Configure>",
+                lambda _event: self.aws_validation_canvas.configure(
+                    scrollregion=self.aws_validation_canvas.bbox("all")
+                ),
+            )
+            self.aws_validation_canvas.bind(
+                "<Configure>",
+                lambda event: self.aws_validation_canvas.itemconfigure(
+                    self._aws_validation_window, width=event.width
+                ),
+            )
+            self.aws_validation_canvas.bind(
+                "<Enter>", lambda _event: self.aws_validation_canvas.bind_all(
+                    "<MouseWheel>", self._aws_validation_mousewheel
+                )
+            )
+            self.aws_validation_canvas.bind(
+                "<Leave>", lambda _event: self.aws_validation_canvas.unbind_all("<MouseWheel>")
+            )
             self.after(500, self._poll_aws_validation_live)
+
+        def _aws_validation_mousewheel(self, event):
+            direction = -1 if event.delta > 0 else 1
+            self.aws_validation_canvas.yview_scroll(direction, "units")
 
         def _aws_validation_stop(self):
             try:
@@ -3450,7 +3487,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 from poc_validation import ValidationPlanner
                 data_dir = BountyStore().data_dir
                 planner = ValidationPlanner(FleetStore(data_dir / "poc-fleet.sqlite3"))
-                cases = planner.top_cases(5)
+                cases = planner.top_cases(50)
                 receipt_dir = data_dir / "aws-kvm"
                 live_state = {}
                 live_path = receipt_dir / "live.json"

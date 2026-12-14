@@ -204,7 +204,13 @@ actual=$(stat -c %s "${{archive}}")
 echo "DAYBREAK_ARCHIVE_ACTUAL_BYTES=${{actual}}"
 test "${{actual}}" -eq {KVMCTF_ARCHIVE_BYTES}
 sha256sum "${{archive}}" | sed 's/^/DAYBREAK_ARCHIVE_SHA256=/'
-timeout 600 tar -tzf "${{archive}}" | sed -n '1,120p' | sed 's/^/DAYBREAK_ARCHIVE_ENTRY=/'
+timeout 600 tar -tzf "${{archive}}" | awk '
+  BEGIN {{ count=0 }}
+  /(^|\/)(bzImage|vmlinuz|vmlinux|\.config|config|qemu[^\/]*|[^\/]*patch|gcc_version|binutils_version)$/ {{
+    if (count < 160) {{ print "DAYBREAK_TARGET_ENTRY=" $0; count++ }}
+  }}
+  END {{ print "DAYBREAK_TARGET_ENTRY_COUNT=" count }}
+'
 echo 'DAYBREAK_ARCHIVE_GZIP=PASS'
 rm -f "${{archive}}"
 echo 'DAYBREAK_ARCHIVE_REMOVED=1'
