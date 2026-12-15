@@ -9,11 +9,15 @@ import json
 import os
 import hashlib
 import math
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
 from agent_context import tool_contract
+
+
+_RGB_RE = re.compile(r"rgb=\((\d{1,3}),(\d{1,3}),(\d{1,3})\)")
 
 
 def _bounded(value: object, limit: int, fallback: str) -> str:
@@ -111,6 +115,64 @@ def advanced_pennylane_rgb_quantum_state(objective: str, scope: str, boundary: s
         rgb = tuple(digest[index] for index in (0, 2, 4))
         return (f"fallback/hash; wires=0; layers=0; surface={surface_key[:80]}; "
                 f"rgb=({rgb[0]},{rgb[1]},{rgb[2]}); deterministic-non-evidentiary")
+
+
+@dataclass(frozen=True)
+class RGBEntropyProfile:
+    """Bounded scheduling metadata derived from an RGB circuit descriptor.
+
+    ``normalized_entropy`` describes only the balance between the three RGB
+    channels. ``focus_slot`` and ``tie_breaker`` are deterministic diversity
+    controls. None of the values is security evidence or a confidence score.
+    """
+
+    descriptor: str
+    rgb: tuple[int, int, int]
+    normalized_entropy: float
+    channel_spread: float
+    focus_slot: int
+    tie_breaker: float
+    backend: str
+
+
+@lru_cache(maxsize=256)
+def advanced_rgb_entropy_profile(objective: str, scope: str, boundary: str,
+                                 surface_key: str, focus_slots: int = 1) -> RGBEntropyProfile:
+    """Turn the six-wire PennyLane RGB output into reproducible diversity metadata."""
+    slots = max(1, min(int(focus_slots), 256))
+    descriptor = advanced_pennylane_rgb_quantum_state(
+        objective, scope, boundary, _bounded(surface_key, 120, "default"))
+    match = _RGB_RE.search(descriptor)
+    if match is None:
+        raise ValueError("RGB circuit descriptor omitted its bounded channel values.")
+    rgb = tuple(max(0, min(255, int(value))) for value in match.groups())
+    # Laplace smoothing keeps black and single-channel outputs finite. This is
+    # an entropy of scheduling colors, not quantum randomness or claim evidence.
+    total = sum(rgb) + 3
+    probabilities = tuple((value + 1) / total for value in rgb)
+    entropy = -sum(value * math.log(value) for value in probabilities) / math.log(3)
+    spread = (max(rgb) - min(rgb)) / 255
+    seed = hashlib.blake2b(
+        (descriptor + "\n" + surface_key).encode("utf-8", "replace"), digest_size=16,
+    ).digest()
+    return RGBEntropyProfile(
+        descriptor=descriptor,
+        rgb=rgb,
+        normalized_entropy=round(float(entropy), 6),
+        channel_spread=round(float(spread), 6),
+        focus_slot=int.from_bytes(seed[:4], "big") % slots,
+        tie_breaker=round(int.from_bytes(seed[4:12], "big") / 2**64, 12),
+        backend="pennylane" if descriptor.startswith("pennylane/") else "hash-fallback",
+    )
+
+
+def rgb_entropy_profile_for_surface(context: "MissionContext", surface_key: str,
+                                    *, focus_slots: int = 1) -> RGBEntropyProfile:
+    """Derive advanced RGB scheduling metadata for one prompt or queue surface."""
+    return advanced_rgb_entropy_profile(
+        context.objective, context.authorized_scope, context.execution_boundary,
+        _bounded(surface_key, 120, "default"), focus_slots,
+    )
 
 
 @dataclass(frozen=True)

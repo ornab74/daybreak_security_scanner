@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from poc_fleet import FleetStore, cosine
+from poc_fleet import FleetStore, candidate_priority, cosine
 from prompt_surfaces import MissionContext, quantum_state_for_surface
 from validation_state import validate_runtime_result
 from validation_queue import ValidationQueueLeaseManager
@@ -201,9 +201,11 @@ def cluster_candidates(rows: list[dict[str, Any]]) -> list[ValidationCluster]:
     for members in groups.values():
         def quality(item: dict[str, Any]) -> float:
             doc = item["document"]
-            specificity = sum(min(300, len(str(doc.get(key, "")))) for key in (
-                "mechanism", "source_anchor", "observable", "negative_control", "stop_condition"
-            ))
+            ranked = candidate_priority(
+                doc, nearest_score=float(item["row"].get("nearest_score", 0.0)),
+                rating=int(item["row"].get("rating", 0)), review_state="approved",
+            )
+            specificity = ranked["priority_score"] * 20
             target_bonus = 250 if any(term in (str(doc).casefold()) for term in (
                 "nested vmx", "vm-entry failure", "vmfail", "vmcs12", "ept"
             )) else 0

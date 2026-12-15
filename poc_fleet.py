@@ -26,7 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from prompt_surfaces import MissionContext, render_mission_overlay
+from prompt_surfaces import (MissionContext, render_mission_overlay,
+                             rgb_entropy_profile_for_surface)
 from agent_context import codex_exec_command, render_context_pack, tool_contract
 from fleet_encryption import ensure_fleet_encrypted, open_fleet_connection
 
@@ -40,6 +41,24 @@ VECTOR_DIM = 192
 REQUIRED_FIELDS = (
     "title", "mechanism", "source_anchor", "guest_trigger", "observable",
     "negative_control", "stop_condition", "novelty_key",
+)
+ROOT_CONTROL_FOCUSES = (
+    "nested VM-entry validation and rollback",
+    "nested exit metadata and reinjection",
+    "interruptibility and event priority",
+    "MMU invalidation and combined translations",
+    "emulator exception precedence",
+    "MSR load/store transactional behavior",
+    "XSAVE/XFD permission transitions",
+    "timekeeping and deadline timer ordering",
+    "APIC state migration and posted interrupts",
+    "dirty logging and memory-slot generation changes",
+    "paravirtualized state and shared-memory lifetime",
+    "device assignment and IOMMU invalidation",
+    "confidential-guest state transitions",
+    "vCPU migration, reset, and teardown",
+    "ioctl copy, validation, and partial failure",
+    "architecture-specific nested virtualization controls",
 )
 
 
@@ -121,6 +140,52 @@ def candidate_review(document: dict[str, Any]) -> dict[str, Any]:
         "approved": passed,
         "basis": reasons or ["complete, scoped, falsifiable, controlled, and bounded"],
         "scope": "structural-validation-eligibility-not-vulnerability-truth",
+    }
+
+
+def candidate_priority(document: dict[str, Any], *, nearest_score: float = 0.0,
+                       rating: int = 0, review_state: str = "pending") -> dict[str, Any]:
+    """Rank a theory by falsifiability and specificity, never by RGB metadata.
+
+    The advanced circuit supplies a separate deterministic tie-breaker so it
+    cannot lift a weaker or unapproved theory above a stronger eligible one.
+    """
+    values = {key: str(document.get(key, "")).strip() for key in REQUIRED_FIELDS}
+    review = candidate_review(document)
+    mechanism_tokens = set(_tokens(values["mechanism"]))
+    trigger_tokens = set(_tokens(values["guest_trigger"]))
+    control_tokens = set(_tokens(values["negative_control"]))
+    overlap = len(trigger_tokens & control_tokens) / max(1, len(trigger_tokens | control_tokens))
+    anchor_markers = sum(values["source_anchor"].count(marker) for marker in ("/", ":", "#", "@"))
+    bound_terms = sum(term in values["stop_condition"].casefold() for term in (
+        "stop", "abort", "terminate", "limit", "second", "warning", "oops", "iteration",
+    ))
+    observable_terms = len(set(_tokens(values["observable"])))
+    score = (
+        25.0 * float(review["approved"])
+        + min(20.0, len(mechanism_tokens) / 2.5)
+        + min(15.0, len(values["source_anchor"]) / 24 + anchor_markers * 2)
+        + 15.0 * max(0.0, 1.0 - overlap)
+        + min(10.0, observable_terms / 2)
+        + min(10.0, bound_terms * 2.5)
+        + 5.0 * max(0.0, 1.0 - min(1.0, float(nearest_score)))
+    )
+    context = MissionContext.active()
+    fingerprint_key = fingerprint(document)
+    entropy = rgb_entropy_profile_for_surface(
+        context, f"poc-rank:{fingerprint_key}", focus_slots=len(ROOT_CONTROL_FOCUSES))
+    eligible = review_state == "approved" and rating > 0
+    return {
+        "priority_score": round(score, 3),
+        "eligible_for_validation": eligible,
+        "structural_review": review,
+        "novelty_score": round(max(0.0, 1.0 - min(1.0, float(nearest_score))), 6),
+        "rgb_entropy": entropy.normalized_entropy,
+        "rgb_tie_breaker": entropy.tie_breaker,
+        "rgb_backend": entropy.backend,
+        "focus": ROOT_CONTROL_FOCUSES[entropy.focus_slot],
+        "rating": int(rating),
+        "review_state": review_state,
     }
 
 
@@ -465,6 +530,32 @@ class FleetStore:
                 (max(1, min(int(limit), 200)), max(0, int(offset))),
             )]
 
+    def ranked_candidates(self, *, limit: int = 40,
+                          eligible_only: bool = False) -> list[dict[str, Any]]:
+        """Return theories in evidence-first order with RGB used only for exact ties."""
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                "SELECT c.*,r.document_sha256 approval_sha256 FROM candidates c "
+                "LEFT JOIN approval_receipts r ON r.candidate_id=c.id"
+            )]
+        ranked = []
+        for row in rows:
+            document = json.loads(row["document_json"])
+            current_approval = bool(row.get("approval_sha256")) and row["approval_sha256"] == (
+                hashlib.sha256(row["document_json"].encode("utf-8")).hexdigest())
+            metrics = candidate_priority(
+                document, nearest_score=row["nearest_score"], rating=row["rating"],
+                review_state=row["review_state"] if current_approval else "unapproved",
+            )
+            if eligible_only and not metrics["eligible_for_validation"]:
+                continue
+            ranked.append({**row, "document": document, **metrics})
+        ranked.sort(key=lambda row: (
+            -int(row["eligible_for_validation"]), -row["priority_score"],
+            -row["rgb_tie_breaker"], row["id"],
+        ))
+        return ranked[:max(1, min(int(limit), 500))]
+
     def campaigns(self, limit: int = 20) -> list[dict[str, Any]]:
         with self.connect() as db:
             return [dict(row) for row in db.execute(
@@ -560,7 +651,11 @@ class OpenAIStreamProvider:
             input=prompt[:24_000],
             reasoning={"effort": "low"},
             max_output_tokens=max_output_tokens,
-            access_programs={"cyber": self.cyber_access_program},
+            # OpenAI Python 3.2 exposes forward-compatible request fields via
+            # extra_body. Newer clients type access_programs directly, but the
+            # wire representation is the same and this keeps the locked floor
+            # usable without silently dropping the required program selection.
+            extra_body={"access_programs": {"cyber": self.cyber_access_program}},
             stream=True,
         )
         chunks: list[str] = []
@@ -578,6 +673,9 @@ class OpenAIStreamProvider:
                     completed = True
                     response = getattr(event, "response", None)
                     selected = getattr(response, "access_programs", None)
+                    if selected is None:
+                        extra = getattr(response, "model_extra", None)
+                        selected = extra.get("access_programs") if isinstance(extra, dict) else None
                     selected_cyber = (
                         selected.get("cyber") if isinstance(selected, dict)
                         else getattr(selected, "cyber", None)
@@ -718,6 +816,9 @@ class FleetRunner:
     def prompt(ordinal: int, existing_keys: list[str]) -> str:
         lane_seed = hashlib.sha256(f"daybreak-fleet:{ordinal}".encode()).hexdigest()[:12]
         context = MissionContext.active()
+        entropy = rgb_entropy_profile_for_surface(
+            context, f"poc-fleet:lane-{ordinal}", focus_slots=len(ROOT_CONTROL_FOCUSES))
+        focus = ROOT_CONTROL_FOCUSES[entropy.focus_slot]
         return (
             render_mission_overlay(role="POC hypothesis generator", context=context,
                                    output_contract="Exactly one candidate JSON object with required fields.") + "\n\n"
@@ -732,6 +833,11 @@ class FleetRunner:
             "- Do not repeat or paraphrase a listed novelty key; choose a different root-control hypothesis.\n"
             "- The diversity seed is non-evidentiary and may only break ties among equally safe ideas.\n[/invariants]\n\n"
             f"[tuning]\nlane={ordinal}\ndiversity_seed={lane_seed}\n"
+            f"advanced_rgb_descriptor={entropy.descriptor}\n"
+            f"rgb_channel_entropy={entropy.normalized_entropy:.6f}\n"
+            f"diversity_focus={focus}\n"
+            "The RGB descriptor, channel entropy, and focus are deterministic scheduling metadata only. "
+            "Use them to diversify root-control selection; never use them as evidence, confidence, or severity.\n"
             f"prior_novelty_keys={json.dumps(existing_keys[-80:])[:8000]}\n[/tuning]\n\n"
             "[procedure]\n1. Select one mission-relevant control boundary not represented by prior keys.\n"
             "2. State one bounded mechanism and a measurable observation.\n"
