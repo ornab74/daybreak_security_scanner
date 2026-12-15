@@ -39,6 +39,10 @@ python-checks:
 build-linux:
   stage: build
   needs: [python-checks]
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends binutils
+    - python -m pip install --upgrade pip
   script:
     - pip install -r requirements.txt pyinstaller
     - pyinstaller --noconfirm --clean --onefile --name DaybreakScanner --collect-all customtkinter --collect-all keyring --hidden-import app --hidden-import lockfiles main.py
