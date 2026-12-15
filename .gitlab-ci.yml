@@ -21,7 +21,9 @@ variables:
 
 publication-guard:
   stage: guard
-  before_script: []
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git
   script:
     - python public_repo_guard.py
     - git diff --check
