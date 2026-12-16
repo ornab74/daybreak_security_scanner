@@ -25,7 +25,9 @@ LOGICAL_PATH = "orchestra/past.json"
 MAX_ENTRIES = 32
 DEFAULT_DATA_DIR = Path(user_data_dir("DaybreakSecurityScanner", "Local"))
 CONFIG_FIELDS = ("scout_model", "scout_effort", "challenger_model",
-                 "challenger_effort", "objective", "max_turns")
+                 "challenger_effort", "objective", "max_turns", "swarm_mode",
+                 "pause_policy", "focused_context_tokens", "checkpoint_reserve_tokens",
+                 "focus_candidate_id")
 GITLAB_LEADS = (
     {"namespace": "gitlab-registry-protected-tags",
      "title": "GitLab protected registry tag push bypass",
@@ -45,6 +47,9 @@ def _config(value: object) -> dict[str, Any]:
         item = source.get(key)
         if key == "max_turns":
             if type(item) is int and item in {3, 5, 7, 9}:
+                result[key] = item
+        elif key in {"focused_context_tokens", "checkpoint_reserve_tokens"}:
+            if type(item) is int and 512 <= item <= 48_000:
                 result[key] = item
         elif isinstance(item, str) and item.strip():
             result[key] = item.strip()[:4_000 if key == "objective" else 120]

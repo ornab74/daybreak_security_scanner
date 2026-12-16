@@ -113,6 +113,23 @@ checks, and challenge language; it is explicitly not a truth or severity
 score. Exchange JSON includes per-stage hashes and always remains
 `submission_ready: false` until independent runtime evidence exists.
 
+Orchestra also exposes a deterministic swarm conductor with `SINGLE_1`,
+`CELL_4`, `FOCUSED_16`, `DEEP_64`, and `FULL_128` modes. At the larger modes,
+workers are arranged as eight stable cells of sixteen lanes; the root conductor
+is code, not another model conversation. Three controller contracts implement a
+progressive focus funnel, evidence set-cover compression, and selective resume
+by one proof gap. A configured `focus` or `validated` gate can stop admission,
+cancel compatible in-flight streams, checkpoint the remaining lanes, and hand a
+bounded packet to one Scout. Resumption requeues only exact checkpoint IDs and
+never starts a provider by itself.
+
+The existing NumPy locality surface supplies duplicate repulsion,
+contradiction charge, and cross-locality diversity only for scheduling and tie
+breaking. PennyLane RGB remains prompt feedback only. Neither surface changes a
+proof obligation, validates a candidate, authorizes a run, or becomes finding
+evidence. Focus and resume receipts bind the deterministic decision, evidence
+packet, prompt-contract hashes, token reserve, and encrypted SQLite state.
+
 ### Gradient Atlas
 
 The [sample chart](docs/review-atlas.png) groups files by two percentages.

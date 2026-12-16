@@ -34,6 +34,7 @@ SENSITIVE_COLUMNS = {
     "harness_family_preflights": ("receipt_path", "details_json"),
     "harness_template_tasks": ("label", "spec_json"),
     "mission_harness_families": ("label", "keywords_json", "vector_json"),
+    "swarm_focus_sessions": ("decision_json", "packet_json", "resume_json"),
 }
 _ROW_REF = re.compile(r"vault1:([0-9a-f]{32}):([0-9a-f]{64})\Z")
 _BUNDLE_REF = re.compile(r"vaultbundle1:([0-9a-f]{32}):([0-9a-f]{64}):([0-9]+)\Z")

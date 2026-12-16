@@ -11,6 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -29,11 +30,24 @@ from typing import Any, Callable, Protocol
 from prompt_surfaces import MissionContext, render_mission_overlay
 from agent_context import codex_exec_command, render_context_pack, tool_contract
 from fleet_encryption import ensure_fleet_encrypted, open_fleet_connection
+from orchestra_swarm import (
+    MODE_CAPACITY,
+    PAUSE_POLICIES,
+    SWARM_MODES,
+    branch_descriptor,
+    candidate_entropy_signals,
+    compress_evidence_packet,
+    focus_evidence_catalog,
+    focus_receipt,
+    normalize_candidate,
+    progressive_focus_funnel,
+    resume_by_proof_gap,
+)
 
 
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{2,}")
-MAX_WORKERS = 40
+MAX_WORKERS = 128
 MAX_DURATION_SECONDS = 120
 MAX_BUDGET_USD = 20.0
 VECTOR_DIM = 192
@@ -45,6 +59,10 @@ REQUIRED_FIELDS = (
 
 class ProviderRateLimited(RuntimeError):
     """Provider asked the fleet to stop admitting work."""
+
+
+class FleetPaused(RuntimeError):
+    """A reversible conductor pause interrupted an in-flight generation."""
 
 
 def _now() -> float:
@@ -127,7 +145,7 @@ def candidate_review(document: dict[str, Any]) -> dict[str, Any]:
 @dataclass(frozen=True)
 class FleetConfig:
     models: tuple[str, ...]
-    workers: int = 40
+    workers: int = 16
     duration_seconds: int = 90
     budget_usd: float = 15.0
     max_output_tokens: int = 1200
@@ -137,6 +155,10 @@ class FleetConfig:
     cyber_access_program: str = "daybreak_blue"
     input_reserve_tokens: int = 16_000
     request_interval_seconds: float = 5.0
+    swarm_mode: str = ""
+    pause_policy: str = "manual"
+    focused_context_tokens: int = 12_000
+    checkpoint_reserve_tokens: int = 4_000
 
     def validate(self) -> "FleetConfig":
         models = tuple(dict.fromkeys(item.strip() for item in self.models if item.strip()))
@@ -160,6 +182,18 @@ class FleetConfig:
             raise ValueError("Input reservation must be between 512 and 100,000 tokens per request.")
         if not 0.01 <= self.request_interval_seconds <= 60:
             raise ValueError("Request interval must be between 0.01 and 60 seconds.")
+        mode = str(self.swarm_mode or "").strip().upper()
+        if not mode:
+            mode = next(name for name in SWARM_MODES if self.workers <= MODE_CAPACITY[name])
+        if mode not in MODE_CAPACITY:
+            raise ValueError("Swarm mode is invalid.")
+        if self.workers > MODE_CAPACITY[mode]:
+            raise ValueError(f"{mode} permits at most {MODE_CAPACITY[mode]} workers.")
+        policy = str(self.pause_policy).strip().casefold()
+        if policy not in PAUSE_POLICIES:
+            raise ValueError("Pause policy must be manual, focus, or validated.")
+        focused_context = max(2_000, min(48_000, int(self.focused_context_tokens)))
+        checkpoint_reserve = max(512, min(focused_context, int(self.checkpoint_reserve_tokens)))
         return FleetConfig(
             models, self.workers, self.duration_seconds, self.budget_usd,
             self.max_output_tokens, self.input_usd_per_million,
@@ -167,6 +201,10 @@ class FleetConfig:
             self.cyber_access_program,
             self.input_reserve_tokens,
             self.request_interval_seconds,
+            mode,
+            policy,
+            focused_context,
+            checkpoint_reserve,
         )
 
 
@@ -211,8 +249,15 @@ CREATE TABLE IF NOT EXISTS duplicates (
  created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS fleet_control (
  key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS swarm_focus_sessions (
+ id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL REFERENCES campaigns(id),
+ candidate_id TEXT NOT NULL REFERENCES candidates(id), state TEXT NOT NULL DEFAULT 'focused',
+ mode TEXT NOT NULL, decision_json TEXT NOT NULL, packet_json TEXT NOT NULL,
+ resume_json TEXT NOT NULL DEFAULT '{}', receipt_sha256 TEXT NOT NULL,
+ created_at REAL NOT NULL, updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(campaign_id,state,lease_until);
 CREATE INDEX IF NOT EXISTS idx_candidates_review ON candidates(review_state,created_at);
+CREATE INDEX IF NOT EXISTS idx_swarm_focus_campaign ON swarm_focus_sessions(campaign_id,created_at DESC);
 """
 
 
@@ -268,6 +313,11 @@ class FleetStore:
             "stop_reason": rows.get("stop_reason", ""),
             "cooldown_until": float(rows.get("cooldown_until", "0") or 0),
             "rate_limit_strikes": int(rows.get("rate_limit_strikes", "0") or 0),
+            "focus_active": rows.get("focus_active", "0") == "1",
+            "focus_session_id": rows.get("focus_session_id", ""),
+            "focus_campaign_id": rows.get("focus_campaign_id", ""),
+            "focus_candidate_id": rows.get("focus_candidate_id", ""),
+            "focus_mode": rows.get("focus_mode", ""),
         }
 
     def request_stop(self, reason: str) -> None:
@@ -285,10 +335,357 @@ class FleetStore:
     def clear_stop(self) -> None:
         now = _now()
         with self.connect() as db:
-            db.execute(
-                "INSERT INTO fleet_control(key,value,updated_at) VALUES('stop_requested','0',?) "
-                "ON CONFLICT(key) DO UPDATE SET value='0',updated_at=excluded.updated_at", (now,)
+            db.execute("BEGIN IMMEDIATE")
+            active = db.execute(
+                "SELECT value FROM fleet_control WHERE key='focus_session_id'"
+            ).fetchone()
+            if active is not None and active["value"]:
+                db.execute(
+                    "UPDATE swarm_focus_sessions SET state='cleared',updated_at=? "
+                    "WHERE id=? AND state='focused'", (now, active["value"]),
+                )
+            for key, value in (
+                ("stop_requested", "0"), ("stop_reason", ""), ("focus_active", "0"),
+                ("focus_session_id", ""), ("focus_campaign_id", ""),
+                ("focus_candidate_id", ""), ("focus_mode", ""),
+            ):
+                db.execute(
+                    "INSERT INTO fleet_control(key,value,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (key, value, now),
+                )
+            db.commit()
+
+    def campaign_config(self, campaign_id: str) -> FleetConfig:
+        with self.connect() as db:
+            row = db.execute("SELECT config_json FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+        if row is None:
+            raise KeyError(campaign_id)
+        value = json.loads(row["config_json"])
+        if not isinstance(value, dict):
+            raise ValueError("Campaign configuration is invalid.")
+        if isinstance(value.get("models"), list):
+            value["models"] = tuple(value["models"])
+        return FleetConfig(**value).validate()
+
+    def focus_candidate(self, candidate_id: str) -> dict[str, Any]:
+        """Return a bounded candidate joined to authenticated review/validation state."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT c.*,r.document_sha256 approval_sha256 FROM candidates c "
+                "LEFT JOIN approval_receipts r ON r.candidate_id=c.id WHERE c.id=?",
+                (candidate_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(candidate_id)
+            result = dict(row)
+            expected = hashlib.sha256(result["document_json"].encode("utf-8")).hexdigest()
+            result["operator_approved"] = (
+                result.get("review_state") == "approved"
+                and result.get("approval_sha256") == expected
             )
+            result["document"] = json.loads(result["document_json"])
+            table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='validation_cases'"
+            ).fetchone()
+            validation = None
+            if table is not None:
+                validation = db.execute(
+                    "SELECT state,disposition,evidence_json,updated_at FROM validation_cases "
+                    "WHERE representative_id=? ORDER BY updated_at DESC LIMIT 1", (candidate_id,),
+                ).fetchone()
+        if validation is not None:
+            result["validation_state"] = validation["state"]
+            result["disposition"] = validation["disposition"]
+            result["validation_updated_at"] = validation["updated_at"]
+            try:
+                evidence = json.loads(validation["evidence_json"] or "{}")
+            except json.JSONDecodeError:
+                evidence = {}
+            result["validation_evidence"] = evidence if isinstance(evidence, dict) else {}
+            proof = result["validation_evidence"].get("proof_obligations")
+            if isinstance(proof, dict):
+                result["proof_obligations"] = proof
+            records = result["validation_evidence"].get("records")
+            if isinstance(records, list):
+                result["evidence_lineage_ids"] = sorted({
+                    str(item.get("lineage_id") or item.get("sha256") or "")[:180]
+                    for item in records if isinstance(item, dict)
+                    and (item.get("lineage_id") or item.get("sha256"))
+                })
+            contradictions = result["validation_evidence"].get("contradictions")
+            if isinstance(contradictions, list):
+                result["contradiction_ids"] = [
+                    str(item.get("evidence_id") or item.get("id") or "")[:180]
+                    for item in contradictions if isinstance(item, dict)
+                ]
+        return result
+
+    def focus_candidates(self, campaign_id: str, *, limit: int = 256) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            ids = [row["id"] for row in db.execute(
+                "SELECT id FROM candidates WHERE campaign_id=? ORDER BY created_at DESC LIMIT ?",
+                (campaign_id, max(1, min(int(limit), 256))),
+            )]
+        return [self.focus_candidate(candidate_id) for candidate_id in ids]
+
+    def branch_snapshots(self, campaign_id: str) -> list[dict[str, Any]]:
+        config = self.campaign_config(campaign_id)
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                "SELECT j.id,j.ordinal,j.state,j.attempts,j.lease_until,c.id candidate_id "
+                "FROM jobs j LEFT JOIN candidates c ON c.job_id=j.id WHERE j.campaign_id=? "
+                "ORDER BY j.ordinal", (campaign_id,),
+            )]
+        result = []
+        for row in rows:
+            descriptor = branch_descriptor(row["ordinal"], config.workers)
+            result.append({
+                "branch_id": row["id"],
+                "topology_id": descriptor["branch_id"],
+                "role": descriptor["role"],
+                "capabilities": descriptor["capabilities"],
+                "state": row["state"],
+                "candidate_ids": [row["candidate_id"]] if row.get("candidate_id") else [],
+                "checkpoint_complete": row["state"] in {
+                    "paused", "complete", "duplicate", "failed", "cancelled"
+                },
+                "stale": False,
+                "independent_lineage": True,
+                "context_affinity": 1.0 if row.get("candidate_id") else 0.35,
+                "maximum_tokens": config.max_output_tokens,
+                "unique_evidence": bool(row.get("candidate_id")),
+                "contradiction": False,
+            })
+        return result
+
+    def request_focus_pause(self, campaign_id: str, decision: dict[str, Any],
+                            packet: dict[str, Any]) -> dict[str, Any]:
+        """Atomically stop admission and persist a reversible focus receipt."""
+        candidate_id = str(decision.get("selected_candidate_id") or "")[:120]
+        if decision.get("decision") not in {"NARROW", "HOLD"} or not candidate_id:
+            raise ValueError("A schema-valid focus decision with one candidate is required.")
+        if not packet.get("ready_for_single_thread"):
+            raise ValueError("Focused evidence packet is incomplete or exceeds its token cap.")
+        candidate = self.focus_candidate(candidate_id)
+        if candidate.get("campaign_id") != campaign_id or not candidate.get("operator_approved"):
+            raise PermissionError("Focus pause requires a current per-candidate operator approval receipt.")
+        session_id, now = _id("focus"), _now()
+        candidates = self.focus_candidates(campaign_id)
+        branches = self.branch_snapshots(campaign_id)
+        branch_revision = hashlib.sha256(json.dumps([
+            (item["branch_id"], item["state"], item["candidate_ids"])
+            for item in branches
+        ], sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        expected_decision = progressive_focus_funnel(
+            current_mode=str(decision.get("current_mode") or ""),
+            pause_policy="manual",
+            candidates=candidates,
+            branches=branches,
+            entropy_signals=candidate_entropy_signals(candidates),
+            manual_candidate_id=candidate_id,
+        )
+        if (decision.get("sha256") != expected_decision.get("sha256")
+                or decision.get("gate") != normalize_candidate(candidate)["gate"]):
+            raise ValueError("Focus decision is stale or does not match authenticated fleet state.")
+        evidence, contradictions, negatives = focus_evidence_catalog(candidate)
+        expected_packet = compress_evidence_packet(
+            candidate=candidate,
+            evidence_catalog=evidence,
+            contradictions=contradictions,
+            negative_results=negatives,
+            token_cap=packet.get("token_cap", 12_000),
+        )
+        if (packet.get("candidate_id") != candidate_id
+                or packet.get("sha256") != expected_packet.get("sha256")):
+            raise ValueError("Focused evidence packet is stale or does not match authenticated evidence.")
+        if (decision.get("recommended_mode") == "SINGLE_1"
+                and decision.get("checkpoint_required_branch_ids")):
+            raise ValueError("Single-agent collapse requires complete branch checkpoints.")
+        receipt = focus_receipt(decision=decision, packet=packet, created_at=now)
+        mode = str(decision.get("recommended_mode") or "SINGLE_1")
+        reason = f"focus conductor selected {candidate_id} for {mode}"
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            campaign = db.execute("SELECT state FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+            if campaign is None or campaign["state"] not in {"running", "ready", "focused"}:
+                db.rollback()
+                raise ValueError("Campaign is not focusable.")
+            current_rows = [dict(row) for row in db.execute(
+                "SELECT j.id,j.state,c.id candidate_id FROM jobs j "
+                "LEFT JOIN candidates c ON c.job_id=j.id WHERE j.campaign_id=? ORDER BY j.ordinal",
+                (campaign_id,),
+            )]
+            current_revision = hashlib.sha256(json.dumps([
+                (item["id"], item["state"], [item["candidate_id"]] if item.get("candidate_id") else [])
+                for item in current_rows
+            ], sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            if current_revision != branch_revision:
+                db.rollback()
+                raise ValueError("Fleet state changed during focus evaluation; evaluate again.")
+            current_candidate = db.execute(
+                "SELECT c.review_state,c.document_json,r.document_sha256 approval_sha256 "
+                "FROM candidates c LEFT JOIN approval_receipts r ON r.candidate_id=c.id "
+                "WHERE c.id=? AND c.campaign_id=?", (candidate_id, campaign_id),
+            ).fetchone()
+            if (current_candidate is None or current_candidate["review_state"] != "approved"
+                    or current_candidate["approval_sha256"] != hashlib.sha256(
+                        current_candidate["document_json"].encode("utf-8")).hexdigest()):
+                db.rollback()
+                raise PermissionError("Candidate approval changed during focus evaluation.")
+            validation_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='validation_cases'"
+            ).fetchone()
+            current_validation_revision = None
+            if validation_table is not None:
+                validation_row = db.execute(
+                    "SELECT updated_at FROM validation_cases WHERE representative_id=? "
+                    "ORDER BY updated_at DESC LIMIT 1", (candidate_id,),
+                ).fetchone()
+                current_validation_revision = validation_row["updated_at"] if validation_row else None
+            if current_validation_revision != candidate.get("validation_updated_at"):
+                db.rollback()
+                raise ValueError("Validation evidence changed during focus evaluation; evaluate again.")
+            active_focus = db.execute(
+                "SELECT value FROM fleet_control WHERE key='focus_active'"
+            ).fetchone()
+            active_campaign = db.execute(
+                "SELECT value FROM fleet_control WHERE key='focus_campaign_id'"
+            ).fetchone()
+            if (active_focus is not None and active_focus["value"] == "1"
+                    and active_campaign is not None and active_campaign["value"] != campaign_id):
+                db.rollback()
+                raise ValueError("Another campaign already owns the active focus lease.")
+            existing = db.execute(
+                "SELECT * FROM swarm_focus_sessions WHERE campaign_id=? AND candidate_id=? "
+                "AND state='focused' ORDER BY created_at DESC LIMIT 1", (campaign_id, candidate_id),
+            ).fetchone()
+            if existing is not None:
+                db.rollback()
+                return self.latest_focus_session(campaign_id) or {}
+            db.execute(
+                "INSERT INTO swarm_focus_sessions(id,campaign_id,candidate_id,state,mode,decision_json,"
+                "packet_json,resume_json,receipt_sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (session_id, campaign_id, candidate_id, "focused", mode,
+                 json.dumps(decision, sort_keys=True), json.dumps(packet, sort_keys=True), "{}",
+                 receipt["sha256"], now, now),
+            )
+            db.execute("UPDATE campaigns SET state='focused',stop_reason=? WHERE id=?",
+                       (reason[:200], campaign_id))
+            db.execute("UPDATE jobs SET state='paused',lease_owner='',lease_until=0,error=?,updated_at=? "
+                       "WHERE campaign_id=? AND state='queued'",
+                       ("checkpointed by focus conductor", now, campaign_id))
+            for key, value in (
+                ("stop_requested", "1"), ("stop_reason", reason), ("focus_active", "1"),
+                ("focus_session_id", session_id), ("focus_campaign_id", campaign_id),
+                ("focus_candidate_id", candidate_id), ("focus_mode", mode),
+            ):
+                db.execute(
+                    "INSERT INTO fleet_control(key,value,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (key, value, now),
+                )
+            db.commit()
+        return self.latest_focus_session(campaign_id) or {}
+
+    def pause_job(self, job_id: str, reason: str = "focus conductor pause") -> None:
+        with self.connect() as db:
+            db.execute("UPDATE jobs SET state='paused',lease_owner='',lease_until=0,error=?,updated_at=? "
+                       "WHERE id=? AND state='leased'", (reason[:2000], _now(), job_id))
+
+    def latest_focus_session(self, campaign_id: str | None = None) -> dict[str, Any] | None:
+        query = "SELECT * FROM swarm_focus_sessions"
+        parameters: tuple[Any, ...] = ()
+        if campaign_id:
+            query += " WHERE campaign_id=?"
+            parameters = (campaign_id,)
+        query += " ORDER BY created_at DESC LIMIT 1"
+        with self.connect() as db:
+            row = db.execute(query, parameters).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        for source, target in (("decision_json", "decision"), ("packet_json", "packet"),
+                               ("resume_json", "resume_plan")):
+            try:
+                value = json.loads(result.pop(source) or "{}")
+            except json.JSONDecodeError:
+                value = {}
+            result[target] = value if isinstance(value, dict) else {}
+        expected_receipt = focus_receipt(
+            decision=result["decision"], packet=result["packet"], created_at=result["created_at"])
+        if expected_receipt["sha256"] != result["receipt_sha256"]:
+            raise ValueError("Focused swarm receipt failed integrity verification.")
+        return result
+
+    def save_resume_plan(self, session_id: str, plan: dict[str, Any]) -> None:
+        if plan.get("schema") != "daybreak.orchestra-resume-plan.v1":
+            raise ValueError("Resume plan schema is invalid.")
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM swarm_focus_sessions WHERE id=?", (session_id,)).fetchone()
+        if row is None or row["state"] != "focused":
+            raise KeyError(session_id)
+        decision = json.loads(row["decision_json"] or "{}")
+        packet = json.loads(row["packet_json"] or "{}")
+        coverage = packet.get("coverage") if isinstance(packet, dict) else []
+        available = [item.get("obligation") for item in coverage or []
+                     if isinstance(item, dict) and item.get("status") == "MET"
+                     and item.get("evidence_ids")]
+        supplied_budget = plan.get("budget") if isinstance(plan.get("budget"), dict) else {}
+        expected = resume_by_proof_gap(
+            focus_session={"candidate_id": row["candidate_id"],
+                           "proof_obligations": decision.get("proof_obligations") or {}},
+            paused_branches=self.branch_snapshots(row["campaign_id"]),
+            available_context_obligations=available,
+            remaining_tokens=supplied_budget.get("supplied_remaining", 0),
+            reserve_tokens=supplied_budget.get("supplied_reserve", 0),
+        )
+        if plan.get("sha256") != expected.get("sha256"):
+            raise ValueError("Resume plan is stale or does not match checkpoint state.")
+        with self.connect() as db:
+            changed = db.execute(
+                "UPDATE swarm_focus_sessions SET resume_json=?,updated_at=? WHERE id=?",
+                (json.dumps(plan, sort_keys=True), _now(), session_id),
+            ).rowcount
+        if changed != 1:
+            raise KeyError(session_id)
+
+    def apply_resume_plan(self, session_id: str) -> dict[str, Any]:
+        """Requeue exact planned branches; this does not launch a provider."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM swarm_focus_sessions WHERE id=?", (session_id,)).fetchone()
+            if row is None or row["state"] != "focused":
+                db.rollback()
+                raise ValueError("Focused session is unavailable.")
+            plan = json.loads(row["resume_json"] or "{}")
+            branch_ids = plan.get("selected_branch_ids") if isinstance(plan, dict) else None
+            if plan.get("decision") != "THAW_SELECTED" or not isinstance(branch_ids, list) or not branch_ids:
+                db.rollback()
+                raise ValueError("No bounded branch resumption is approved by this plan.")
+            clean_ids = list(dict.fromkeys(str(item) for item in branch_ids))[:4]
+            placeholders = ",".join("?" for _ in clean_ids)
+            changed = db.execute(
+                f"UPDATE jobs SET state='queued',error=?,updated_at=? WHERE campaign_id=? "
+                f"AND state='paused' AND id IN ({placeholders})",
+                ("", _now(), row["campaign_id"], *clean_ids),
+            ).rowcount
+            if changed != len(clean_ids):
+                db.rollback()
+                raise ValueError("One or more selected checkpoints are stale.")
+            db.execute("UPDATE campaigns SET state='ready',stop_reason=? WHERE id=?",
+                       ("", row["campaign_id"]))
+            db.execute("UPDATE swarm_focus_sessions SET state='resuming',updated_at=? WHERE id=?",
+                       (_now(), session_id))
+            for key, value in (("stop_requested", "0"), ("stop_reason", ""), ("focus_active", "0")):
+                db.execute(
+                    "INSERT INTO fleet_control(key,value,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    (key, value, _now()),
+                )
+            db.commit()
+        return {"session_id": session_id, "campaign_id": row["campaign_id"],
+                "requeued_branch_ids": clean_ids, "provider_started": False}
 
     def record_rate_limit(self, reason: str) -> dict[str, Any]:
         state = self.control_status()
@@ -524,7 +921,8 @@ class FleetStore:
 
 class StreamProvider(Protocol):
     def generate(self, *, model: str, prompt: str, max_output_tokens: int,
-                 emit: Callable[[str], None]) -> tuple[dict[str, Any], int, int]: ...
+                 emit: Callable[[str], None],
+                 should_stop: Callable[[], bool] | None = None) -> tuple[dict[str, Any], int, int]: ...
 
 
 class OpenAIStreamProvider:
@@ -550,7 +948,8 @@ class OpenAIStreamProvider:
         self.http.close()
 
     def generate(self, *, model: str, prompt: str, max_output_tokens: int,
-                 emit: Callable[[str], None]) -> tuple[dict[str, Any], int, int]:
+                 emit: Callable[[str], None],
+                 should_stop: Callable[[], bool] | None = None) -> tuple[dict[str, Any], int, int]:
         stream = self.client.responses.create(
             model=model,
             instructions=(
@@ -568,6 +967,8 @@ class OpenAIStreamProvider:
         input_tokens = output_tokens = 0
         try:
             for event in stream:
+                if should_stop is not None and should_stop():
+                    raise FleetPaused("stream interrupted after a reversible fleet focus pause")
                 kind = str(getattr(event, "type", ""))
                 if kind == "response.output_text.delta":
                     delta = str(getattr(event, "delta", "") or "")
@@ -629,7 +1030,8 @@ class CodexCLIProvider:
         return None
 
     def generate(self, *, model: str, prompt: str, max_output_tokens: int,
-                 emit: Callable[[str], None]) -> tuple[dict[str, Any], int, int]:
+                 emit: Callable[[str], None],
+                 should_stop: Callable[[], bool] | None = None) -> tuple[dict[str, Any], int, int]:
         del max_output_tokens  # Fleet admission still reserves the configured token ceiling.
         process = subprocess.Popen(
             codex_exec_command(self.executable, model=model),
@@ -656,30 +1058,69 @@ class CodexCLIProvider:
         watchdog = threading.Timer(self.timeout_seconds, terminate_group)
         watchdog.daemon = True
         watchdog.start()
+        cancelled = threading.Event()
+        watcher_done = threading.Event()
+
+        def watch_focus_pause() -> None:
+            if should_stop is None:
+                return
+            while not watcher_done.wait(0.10):
+                if should_stop():
+                    cancelled.set()
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    return
+
+        watcher = threading.Thread(target=watch_focus_pause, daemon=True,
+                                   name="daybreak-codex-pause-watch")
+        watcher.start()
         text = ""
         input_tokens = output_tokens = 0
-        for line in process.stdout:
+        stderr = ""
+        code = -1
+        try:
+            for line in process.stdout:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                kind = str(event.get("type", ""))
+                item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                if kind in {"item.completed", "item.updated"} and item.get("type") == "agent_message":
+                    candidate_text = str(item.get("text", "") or "")
+                    if candidate_text:
+                        text = candidate_text
+                        emit(candidate_text)
+                elif kind == "turn.completed":
+                    usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
+                    input_tokens = int(usage.get("input_tokens", 0) or 0)
+                    output_tokens = int(usage.get("output_tokens", 0) or 0)
+            stderr = process.stderr.read(4000) if process.stderr is not None else ""
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            kind = str(event.get("type", ""))
-            item = event.get("item") if isinstance(event.get("item"), dict) else {}
-            if kind in {"item.completed", "item.updated"} and item.get("type") == "agent_message":
-                candidate_text = str(item.get("text", "") or "")
-                if candidate_text:
-                    text = candidate_text
-                    emit(candidate_text)
-            elif kind == "turn.completed":
-                usage = event.get("usage") if isinstance(event.get("usage"), dict) else {}
-                input_tokens = int(usage.get("input_tokens", 0) or 0)
-                output_tokens = int(usage.get("output_tokens", 0) or 0)
-        stderr = process.stderr.read(4000) if process.stderr is not None else ""
-        code = process.wait(timeout=10)
-        watchdog.cancel()
-        process.stdout.close()
-        if process.stderr is not None:
-            process.stderr.close()
+                code = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                code = process.wait(timeout=5)
+        finally:
+            watcher_done.set()
+            watchdog.cancel()
+            watcher.join(timeout=1)
+            process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        if cancelled.is_set():
+            raise FleetPaused("Codex CLI interrupted after a reversible fleet focus pause")
         if timed_out.is_set():
             raise TimeoutError(f"Codex CLI worker exceeded {self.timeout_seconds} seconds.")
         if code != 0:
@@ -715,8 +1156,10 @@ class FleetRunner:
         self._reserved_usd = 0.0
 
     @staticmethod
-    def prompt(ordinal: int, existing_keys: list[str]) -> str:
+    def prompt(ordinal: int, existing_keys: list[str], *, workers: int = 1,
+               swarm_mode: str = "SINGLE_1") -> str:
         lane_seed = hashlib.sha256(f"daybreak-fleet:{ordinal}".encode()).hexdigest()[:12]
+        branch = branch_descriptor(ordinal, workers)
         context = MissionContext.active()
         return (
             render_mission_overlay(role="POC hypothesis generator", context=context,
@@ -731,7 +1174,10 @@ class FleetRunner:
             "- The claim must name a guest trigger, observable, matched negative control, and strict stop condition.\n"
             "- Do not repeat or paraphrase a listed novelty key; choose a different root-control hypothesis.\n"
             "- The diversity seed is non-evidentiary and may only break ties among equally safe ideas.\n[/invariants]\n\n"
-            f"[tuning]\nlane={ordinal}\ndiversity_seed={lane_seed}\n"
+            f"[tuning]\nmode={swarm_mode}\nlane={ordinal}\n"
+            f"branch={branch['branch_id']}\nparent={branch['parent_id']}\nrole={branch['role']}\n"
+            f"proof_capabilities={json.dumps(branch['capabilities'])}\n"
+            f"diversity_seed={lane_seed}\n"
             f"prior_novelty_keys={json.dumps(existing_keys[-80:])[:8000]}\n[/tuning]\n\n"
             "[procedure]\n1. Select one mission-relevant control boundary not represented by prior keys.\n"
             "2. State one bounded mechanism and a measurable observation.\n"
@@ -753,6 +1199,68 @@ class FleetRunner:
         config = config.validate()
         self.store.start(campaign_id)
         started, deadline = time.monotonic(), time.monotonic() + config.duration_seconds
+        conductor_done = threading.Event()
+        focus_triggered = threading.Event()
+
+        def conductor() -> None:
+            """Poll authenticated state; models never own this pause decision."""
+            if config.pause_policy == "manual" or config.swarm_mode == "SINGLE_1":
+                return
+            last_error = ""
+            while not conductor_done.wait(0.20):
+                try:
+                    control = self.store.control_status()
+                    if control["stop_requested"]:
+                        return
+                    candidates = self.store.focus_candidates(campaign_id)
+                    if not candidates:
+                        continue
+                    branches = self.store.branch_snapshots(campaign_id)
+                    decision = progressive_focus_funnel(
+                        current_mode=config.swarm_mode,
+                        pause_policy=config.pause_policy,
+                        candidates=candidates,
+                        branches=branches,
+                        entropy_signals=candidate_entropy_signals(candidates),
+                    )
+                    candidate_id = decision.get("selected_candidate_id")
+                    if (decision.get("decision") != "NARROW" or not candidate_id
+                            or decision.get("recommended_mode") == config.swarm_mode):
+                        continue
+                    candidate = next((item for item in candidates
+                                      if item.get("id") == candidate_id), None)
+                    if candidate is None:
+                        continue
+                    evidence, contradictions, negatives = focus_evidence_catalog(candidate)
+                    packet = compress_evidence_packet(
+                        candidate=candidate,
+                        evidence_catalog=evidence,
+                        contradictions=contradictions,
+                        negative_results=negatives,
+                        token_cap=config.focused_context_tokens,
+                    )
+                    if not packet.get("ready_for_single_thread"):
+                        continue
+                    session = self.store.request_focus_pause(campaign_id, decision, packet)
+                    focus_triggered.set()
+                    self._stop.set()
+                    self.emit(candidate_id, "focus", json.dumps({
+                        "session_id": session.get("id"),
+                        "mode": decision.get("recommended_mode"),
+                        "gate": decision.get("gate"),
+                        "entropy_scope": decision.get("entropy", {}).get("scope"),
+                    }, sort_keys=True))
+                    return
+                except (KeyError, PermissionError, ValueError, sqlite3.Error) as exc:
+                    message = str(exc)[:300]
+                    if message != last_error:
+                        last_error = message
+                        self.emit("conductor", "hold", message)
+
+        conductor_thread = threading.Thread(
+            target=conductor, daemon=True, name="daybreak-swarm-conductor"
+        )
+        conductor_thread.start()
 
         def worker(index: int) -> None:
             owner = f"worker-{index}-{uuid.uuid4().hex[:8]}"
@@ -767,7 +1275,8 @@ class FleetRunner:
                     return
                 existing = [json.loads(row["document_json"])["novelty_key"]
                             for row in self.store.candidates(campaign_id)[-80:]]
-                prompt = self.prompt(job["ordinal"], existing)
+                prompt = self.prompt(job["ordinal"], existing, workers=config.workers,
+                                     swarm_mode=config.swarm_mode)
                 reserve = self.worst_case_cost(config, prompt)
                 with self._cost_lock:
                     if self._reserved_usd + reserve > config.budget_usd:
@@ -776,16 +1285,33 @@ class FleetRunner:
                         return
                     self._reserved_usd += reserve
                 sequence = 0
+                stop_cache = {"checked": 0.0, "stop": False}
                 try:
                     def on_delta(delta: str) -> None:
                         nonlocal sequence
                         sequence += 1
                         self.store.append_event(campaign_id, job["id"], sequence, "token", delta)
                         self.emit(job["id"], "token", delta)
-                    document, _input_tokens, _output_tokens = self.provider.generate(
-                        model=job["model"], prompt=prompt,
-                        max_output_tokens=config.max_output_tokens, emit=on_delta,
-                    )
+
+                    def should_stop() -> bool:
+                        if self._stop.is_set():
+                            return True
+                        now = time.monotonic()
+                        if now - stop_cache["checked"] >= 0.10:
+                            stop_cache["checked"] = now
+                            stop_cache["stop"] = self.store.control_status()["stop_requested"]
+                        return bool(stop_cache["stop"])
+
+                    provider_args = {
+                        "model": job["model"], "prompt": prompt,
+                        "max_output_tokens": config.max_output_tokens, "emit": on_delta,
+                    }
+                    generate_parameters = inspect.signature(self.provider.generate).parameters
+                    if ("should_stop" in generate_parameters or any(
+                            value.kind == inspect.Parameter.VAR_KEYWORD
+                            for value in generate_parameters.values())):
+                        provider_args["should_stop"] = should_stop
+                    document, _input_tokens, _output_tokens = self.provider.generate(**provider_args)
                     accepted, ref, score = self.store.accept_candidate(
                         campaign_id, job["id"], document, config.similarity_threshold)
                     self.emit(job["id"], "accepted" if accepted else "duplicate",
@@ -795,6 +1321,10 @@ class FleetRunner:
                     self.store.record_rate_limit("provider 429/usage limit; waiting for reset")
                     self._stop.set()
                     self.emit(job["id"], "rate_limit", str(exc)[:1000])
+                    return
+                except FleetPaused as exc:
+                    self.store.pause_job(job["id"], str(exc))
+                    self.emit(job["id"], "paused", str(exc)[:1000])
                     return
                 except Exception as exc:
                     self.store.fail_job(job["id"], str(exc))
@@ -807,8 +1337,23 @@ class FleetRunner:
             futures = [pool.submit(worker, index) for index in range(active_workers)]
             concurrent.futures.wait(futures, timeout=config.duration_seconds + 10)
             self._stop.set()
-        reason = "budget ceiling" if self._reserved_usd >= config.budget_usd else "time ceiling"
+        conductor_done.set()
+        conductor_thread.join(timeout=1)
+        control = self.store.control_status()
+        reason = (
+            "focus gate" if focus_triggered.is_set() or control["focus_active"] else
+            "operator stop" if control["stop_requested"] else
+            "budget ceiling" if self._reserved_usd >= config.budget_usd else "time ceiling"
+        )
         self.store.finish(campaign_id, reason)
+        focus = self.store.latest_focus_session(campaign_id)
+        focus_summary = ({
+            "id": focus.get("id"),
+            "candidate_id": focus.get("candidate_id"),
+            "mode": focus.get("mode"),
+            "state": focus.get("state"),
+            "receipt_sha256": focus.get("receipt_sha256"),
+        } if focus else {})
         return {
             "campaign_id": campaign_id,
             "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -817,6 +1362,10 @@ class FleetRunner:
             "reserved_usd_upper_bound": round(self._reserved_usd, 6),
             "candidate_count": len(self.store.candidates(campaign_id)),
             "stop_reason": reason,
+            "swarm_mode": config.swarm_mode,
+            "pause_policy": config.pause_policy,
+            "focus_session": focus_summary,
+            "topology": "deterministic-root/8-cell/16-lane",
             "generation_only": True,
         }
 

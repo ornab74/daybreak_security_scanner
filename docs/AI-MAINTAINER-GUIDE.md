@@ -107,6 +107,15 @@ The continuation anchor decides whether to stop, continue, or send an unverified
 surface to Atlas. It must prefer falsification and bounded next experiments over
 additional prose.
 
+`orchestra_swarm.py` is the deterministic control plane for swarm focus. Keep
+the five capacities (`1/4/16/64/128`) and the separation between the three
+controller prompts and their state-mutating code. Model JSON is advice only;
+`progressive_focus_funnel`, `compress_evidence_packet`, and
+`resume_by_proof_gap` recompute every decision from bounded records. NumPy
+entropy may schedule or break ties but must remain
+`scheduling-diversity-not-finding-truth`. Candidate prose never satisfies a
+proof obligation. Only authenticated validation state can do that.
+
 ### 07 · Muse
 
 Muse plans and compares documentation/review work. It can inspect local files
@@ -242,7 +251,7 @@ feature vectors and stable fingerprints reject cross-worker duplicates before
 review. The model output is untrusted and cannot mark itself approved.
 
 Fleet runs require exact model IDs, verified input/output prices, a duration of
-at most 120 seconds, no more than 40 workers, and a budget ceiling of at most
+at most 120 seconds, no more than 128 workers, and a budget ceiling of at most
 $20. Each request reserves its worst-case cost before it starts. A campaign can
 generate hundreds of queued jobs, but it stops admitting requests at its time
 or cost ceiling.
@@ -260,11 +269,21 @@ uses an ephemeral session, explicitly passes
 `--cyber-access-program daybreak_blue`, and sets the sandbox read-only. Launch the Studio
 from the signed-in VS Code terminal or set `DAYBREAK_CODEX_CLI` to the same
 executable. The two transports never silently fall back to one another.
-Forty workers are logical research lanes; the GUI caps Codex CLI subprocesses at
-eight concurrently because each process carries a full agent runtime. This cap
-prevents a burst from exhausting the VS Code extension host while the leases
-continue feeding all 40 lanes. API transport may use the configured concurrency
-directly, subject to its own rate and spend limits.
+Workers are logical research lanes. The mode presets are one, four, sixteen,
+sixty-four, and 128 lanes. A stable root/cell/lane descriptor assigns eight
+proof roles without recursive model chatter. The GUI caps Codex CLI subprocesses
+at eight concurrently because each process carries a full agent runtime. This
+prevents a burst from exhausting the VS Code extension host while leases feed
+the logical lanes. API transport may use configured concurrency directly,
+subject to its own rate and spend limits.
+
+The pause policy defaults to `manual`. `focus` requires a current per-candidate
+operator approval receipt and a complete structural handoff; `validated`
+requires authenticated validation proof. Focus sessions, decisions, packets,
+and resume plans are encrypted through the fleet field vault. A pause stops new
+leases and compatible API/CLI streams check for cancellation during generation.
+Selective resume only changes paused jobs back to queued; starting a provider
+remains a separate operator action.
 
 Each Codex CLI child has a 45-second process-group watchdog. Orchestra polls the
 SQLite stream ledger rather than relying only on in-process queues, so it can

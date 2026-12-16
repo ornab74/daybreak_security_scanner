@@ -269,4 +269,5 @@ def collect_fleet() -> dict[str, Any]:
         "rows": store.activity(campaigns[0]["id"], 12) if campaigns else [],
         "summary": store.summary(),
         "control": store.control_status(),
+        "focus": store.latest_focus_session(campaigns[0]["id"]) if campaigns else None,
     }

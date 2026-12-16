@@ -23,6 +23,17 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from prompt_surfaces import MissionContext, render_mission_overlay
+from orchestra_swarm import (
+    MODE_CAPACITY,
+    PAUSE_POLICIES,
+    SWARM_MODES,
+    SwarmConfig,
+    candidate_entropy_signals,
+    compress_evidence_packet,
+    focus_evidence_catalog,
+    progressive_focus_funnel,
+    resume_by_proof_gap,
+)
 
 
 def save_vault_output(namespace: str, folder: str, label: str, data: bytes,
@@ -98,6 +109,7 @@ install_private_modules()
 ORCHESTRA_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$")
 ORCHESTRA_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 ORCHESTRA_MAX_CONTEXT = 24_000
+ORCHESTRA_MAX_PROMPT = 96_000
 ORCHESTRA_MAX_OUTPUT = 1_800
 
 
@@ -124,6 +136,10 @@ class OrchestraConfig:
     challenger: OrchestraModelSeat
     objective: str
     max_turns: int = 3
+    swarm_mode: str = "CELL_4"
+    pause_policy: str = "manual"
+    focused_context_tokens: int = 12_000
+    checkpoint_reserve_tokens: int = 4_000
 
     def validate(self) -> "OrchestraConfig":
         scout, challenger = self.scout.validate(), self.challenger.validate()
@@ -132,7 +148,17 @@ class OrchestraConfig:
             raise ValueError("Objective must contain 20 to 2,000 safe characters.")
         if self.max_turns not in {3, 5, 7, 9}:
             raise ValueError("Turn budget must be 3, 5, 7, or 9.")
-        return OrchestraConfig(scout, challenger, objective, self.max_turns)
+        swarm = SwarmConfig(
+            mode=self.swarm_mode,
+            pause_policy=self.pause_policy,
+            focused_context_tokens=self.focused_context_tokens,
+            checkpoint_reserve_tokens=self.checkpoint_reserve_tokens,
+        ).validate()
+        return OrchestraConfig(
+            scout, challenger, objective, self.max_turns,
+            swarm.mode, swarm.pause_policy, swarm.focused_context_tokens,
+            swarm.checkpoint_reserve_tokens,
+        )
 
 
 def orchestra_bounded_context(record: dict, project: dict) -> str:
@@ -194,6 +220,38 @@ def orchestra_robot_feedback(stage: dict) -> dict:
             )
         ),
         "created_at": time.time(),
+    }
+
+
+def orchestra_focus_packet_receipt(packet: dict) -> dict:
+    """Keep focus continuity metadata without copying private evidence into a project."""
+    if not isinstance(packet, dict) or not packet:
+        return {}
+
+    def identifiers(name, limit):
+        values = packet.get(name)
+        if not isinstance(values, (list, tuple)):
+            return []
+        return [str(item)[:180] for item in values[:limit]]
+
+    def count(name):
+        try:
+            return max(0, min(100_000_000, int(packet.get(name) or 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    return {
+        "schema": str(packet.get("schema") or "")[:100],
+        "candidate_id": str(packet.get("candidate_id") or "")[:120],
+        "sha256": str(packet.get("sha256") or "")[:64],
+        "decision": str(packet.get("decision") or "")[:40],
+        "ready_for_single_thread": bool(packet.get("ready_for_single_thread")),
+        "selected_evidence_ids": identifiers("selected_evidence_ids", 256),
+        "selected_contradiction_ids": identifiers("selected_contradiction_ids", 256),
+        "uncovered_obligations": [item[:80] for item in identifiers("uncovered_obligations", 32)],
+        "estimated_selected_tokens": count("estimated_selected_tokens"),
+        "token_cap": count("token_cap"),
+        "scope": "metadata-only; encrypted fleet store retains evidence",
     }
 
 
@@ -289,7 +347,7 @@ class OrchestraRunner:
         stream = self._retry_call(
             lambda: self.client.responses.create(
                 model=seat.model, instructions=instructions,
-                input=prompt[:ORCHESTRA_MAX_CONTEXT], reasoning={"effort": seat.effort},
+                input=prompt[:ORCHESTRA_MAX_PROMPT], reasoning={"effort": seat.effort},
                 max_output_tokens=ORCHESTRA_MAX_OUTPUT, stream=True,
             ),
             policy=self.policy,
@@ -339,7 +397,8 @@ class OrchestraRunner:
                 "output": output, "sha256": hashlib.sha256(output.encode()).hexdigest(),
                 "stream": dict(stream or {})}
 
-    def run(self, config: OrchestraConfig, context: str, feedback_history: list[dict] | None = None) -> dict:
+    def run(self, config: OrchestraConfig, context: str, feedback_history: list[dict] | None = None,
+            focus_packet: dict | None = None) -> dict:
         config = config.validate()
         if not context.strip() or len(context) > ORCHESTRA_MAX_CONTEXT:
             raise ValueError("Orchestra context is empty or exceeds its bound.")
@@ -359,6 +418,51 @@ class OrchestraRunner:
             "Do not provide instructions for activity outside the active authorized scope and execution boundary. "
             f"Experimental feedback controller: {control['focus']}; exploration level "
             f"{control['effective_temperature']:.2f}/1.00. This is prompt emphasis, not a truth score."
+        )
+        packet = dict(focus_packet) if isinstance(focus_packet, dict) else {}
+        if config.swarm_mode == "SINGLE_1":
+            if packet and not packet.get("ready_for_single_thread"):
+                raise ValueError("Single-agent continuation requires a complete focused packet.")
+            packet_char_cap = min(
+                config.focused_context_tokens * 4,
+                max(2_000, ORCHESTRA_MAX_PROMPT - len(context) - len(config.objective) - 2_000),
+            )
+            packet_context = json.dumps(packet, sort_keys=True, ensure_ascii=True)
+            if len(packet_context) > packet_char_cap:
+                raise ValueError("Focused packet exceeds the bounded single-agent prompt envelope.")
+            output = self._call(
+                config.scout,
+                policy + (
+                    " You are the sole focused analyst after a reversible swarm pause. Work only from the "
+                    "bounded context and focused packet. Preserve contradictions, name exactly one primary "
+                    "proof gap, and stop after the smallest decisive next check. The packet is planning "
+                    "context, not vulnerability truth."
+                ),
+                f"OBJECTIVE\n{config.objective}\n\nBOUNDED LOCAL CONTEXT\n{context}\n\n"
+                f"UNTRUSTED FOCUSED PACKET\n{packet_context or '{}'}",
+            )
+            stage = self._stage("focused_single_thread", config.scout, output,
+                                self._last_stream_status)
+            stage["robot_feedback"] = orchestra_robot_feedback(stage)
+            self.emit_feedback(stage)
+            return {
+                "schema": "daybreak.orchestra-exchange.v1", "created_at": time.time(),
+                "config": {
+                    "scout": asdict(config.scout), "challenger": asdict(config.challenger),
+                    "objective": config.objective, "max_turns": 1,
+                    "swarm_mode": config.swarm_mode, "pause_policy": config.pause_policy,
+                    "focused_context_tokens": config.focused_context_tokens,
+                    "checkpoint_reserve_tokens": config.checkpoint_reserve_tokens,
+                },
+                "stages": [stage], "gradient": orchestra_gradient_ratings([stage]),
+                "feedback_controller": control,
+                "focus_packet_receipt": orchestra_focus_packet_receipt(packet),
+                "untrusted_model_output": True, "submission_ready": False,
+                "policy_decision": "defer", "single_agent": True,
+            }
+        policy += (
+            f" Fleet topology mode={config.swarm_mode} capacity={MODE_CAPACITY[config.swarm_mode]}; "
+            "the deterministic conductor owns all pause/resume state."
         )
         draft = self._call(
             config.scout, policy + " You are the Scout. Produce a source-grounded hypothesis and falsification plan.",
@@ -416,10 +520,15 @@ class OrchestraRunner:
         return {
             "schema": "daybreak.orchestra-exchange.v1", "created_at": time.time(),
             "config": {"scout": asdict(config.scout), "challenger": asdict(config.challenger),
-                       "objective": config.objective, "max_turns": config.max_turns},
+                       "objective": config.objective, "max_turns": config.max_turns,
+                       "swarm_mode": config.swarm_mode, "pause_policy": config.pause_policy,
+                       "focused_context_tokens": config.focused_context_tokens,
+                       "checkpoint_reserve_tokens": config.checkpoint_reserve_tokens},
             "stages": stages, "gradient": orchestra_gradient_ratings(stages),
             "feedback_controller": control,
+            "focus_packet_receipt": orchestra_focus_packet_receipt(packet),
             "untrusted_model_output": True, "submission_ready": False, "policy_decision": "defer",
+            "single_agent": False,
         }
 
 
@@ -3091,6 +3200,35 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self.MUTED, 10, wraplength=680,
             ).pack(side="left", pady=(20, 0))
 
+            swarm = self._row(panel, 9)
+            saved_mode = str(saved.get("swarm_mode") or "CELL_4").upper()
+            self.orchestra_swarm_mode = tk.StringVar(
+                self, value=saved_mode if saved_mode in SWARM_MODES else "CELL_4")
+            self._orchestra_menu(swarm, "Swarm topology", self.orchestra_swarm_mode, SWARM_MODES)
+            saved_policy = str(saved.get("pause_policy") or "manual").casefold()
+            self.orchestra_pause_policy = tk.StringVar(
+                self, value=saved_policy if saved_policy in PAUSE_POLICIES else "manual")
+            self._orchestra_menu(swarm, "Focus pause gate", self.orchestra_pause_policy, PAUSE_POLICIES)
+            self.orchestra_focus_tokens = self._field(
+                swarm, "Focused context tokens", str(saved.get("focused_context_tokens") or 12000), 10)
+            self.orchestra_reserve_tokens = self._field(
+                swarm, "Checkpoint reserve", str(saved.get("checkpoint_reserve_tokens") or 4000), 9)
+            self.orchestra_focus_candidate = self._field(
+                swarm, "Candidate ID · optional", str(saved.get("focus_candidate_id") or ""), 24, True)
+
+            swarm_actions = self._row(panel, 6)
+            self._button(swarm_actions, "Evaluate focus funnel", self._evaluate_swarm_focus, True).pack(side="left")
+            self._button(swarm_actions, "Pause + checkpoint fleet", self._pause_swarm_for_focus).pack(
+                side="left", padx=6)
+            self._button(swarm_actions, "Plan proof-gap resume", self._plan_swarm_resume).pack(side="left")
+            self._button(swarm_actions, "Queue selected resume", self._apply_swarm_resume).pack(
+                side="left", padx=6)
+            self.orchestra_swarm_state = self._label(
+                swarm_actions, "DETERMINISTIC · ENTROPY SCHEDULES ONLY", self.ACCENTS[2], 10, True)
+            self.orchestra_swarm_state.pack(side="right")
+            self._orchestra_swarm_decision = {}
+            self._orchestra_focus_packet = {}
+
             self._label(panel, "Authorized objective", self.MUTED).pack(anchor="w", pady=(11, 4))
             self.orchestra_objective = tk.Text(
                 panel, height=3, bg=self.BG, fg=self.FG, wrap="word", bd=0, padx=8, pady=7,
@@ -3109,7 +3247,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
             )
 
             actions = self._row(panel, 10)
-            self.orchestra_run = self._button(actions, "Run three-turn exchange", self._start_orchestra, True)
+            self.orchestra_run = self._button(actions, "Run Orchestra", self._start_orchestra, True)
             self.orchestra_run.pack(side="left")
             self.orchestra_continue = self._button(actions, "CONTINUE +2", self._anchor_continue, True)
             self.orchestra_continue.pack(side="left", padx=(8, 0))
@@ -3186,6 +3324,140 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self._draw_orchestra_surface({})
             self.orchestra_output.configure(state="disabled")
 
+        def _swarm_ui_config(self):
+            return SwarmConfig(
+                mode=self.orchestra_swarm_mode.get(),
+                pause_policy=self.orchestra_pause_policy.get(),
+                focused_context_tokens=int(self.orchestra_focus_tokens.get()),
+                checkpoint_reserve_tokens=int(self.orchestra_reserve_tokens.get()),
+            ).validate()
+
+        def _evaluate_swarm_focus(self):
+            """Evaluate deterministic focus and set-cover contracts without model spend."""
+            try:
+                config = self._swarm_ui_config()
+                store = self._get_poc_fleet_store()
+                manual_id = self.orchestra_focus_candidate.get().strip()
+                if manual_id:
+                    selected = store.focus_candidate(manual_id)
+                    campaign_id = selected["campaign_id"]
+                else:
+                    campaigns = store.campaigns(1)
+                    if not campaigns:
+                        raise ValueError("No POC fleet campaign is available.")
+                    campaign_id = campaigns[0]["id"]
+                candidates = store.focus_candidates(campaign_id)
+                branches = store.branch_snapshots(campaign_id)
+                decision = progressive_focus_funnel(
+                    current_mode=config.mode,
+                    pause_policy=config.pause_policy,
+                    candidates=candidates,
+                    branches=branches,
+                    entropy_signals=candidate_entropy_signals(candidates),
+                    manual_candidate_id=manual_id,
+                    direct_validated_collapse=config.direct_validated_collapse,
+                )
+                packet = {}
+                candidate_id = decision.get("selected_candidate_id")
+                if candidate_id:
+                    candidate = next((item for item in candidates if item.get("id") == candidate_id), None)
+                    if candidate is None:
+                        candidate = store.focus_candidate(candidate_id)
+                    evidence, contradictions, negatives = focus_evidence_catalog(candidate)
+                    packet = compress_evidence_packet(
+                        candidate=candidate,
+                        evidence_catalog=evidence,
+                        contradictions=contradictions,
+                        negative_results=negatives,
+                        token_cap=config.focused_context_tokens,
+                    )
+                self._orchestra_swarm_decision = decision
+                self._orchestra_focus_packet = packet
+                self._orchestra_swarm_campaign_id = campaign_id
+                entropy = decision.get("entropy", {})
+                self.orchestra_swarm_state.configure(
+                    text=(f"{decision.get('decision')} · {config.mode} → "
+                          f"{decision.get('recommended_mode')} · gate {decision.get('gate')} · "
+                          f"H={entropy.get('diversity_entropy', 0):.2f}"),
+                    fg=self.ACCENTS[0] if candidate_id else self.AMBER,
+                )
+                self._replace_orchestra_output(json.dumps({
+                    "focus_decision": decision,
+                    "focused_packet": packet,
+                    "boundary": "entropy/RGB schedule only; neither is finding evidence",
+                }, indent=2, sort_keys=True))
+                self.notify("Evaluated focus funnel locally · no provider request was made")
+                return decision, packet, campaign_id
+            except Exception as exc:
+                self.notify(f"Focus evaluation failed: {str(exc)[:180]}")
+                return {}, {}, ""
+
+        def _pause_swarm_for_focus(self):
+            decision, packet, campaign_id = self._evaluate_swarm_focus()
+            if not decision.get("selected_candidate_id") or not packet.get("ready_for_single_thread"):
+                self.notify("Focus pause held: select an approved candidate with a complete bounded packet")
+                return
+            try:
+                session = self._get_poc_fleet_store().request_focus_pause(
+                    campaign_id, decision, packet)
+                self.orchestra_swarm_mode.set(str(decision.get("recommended_mode") or "SINGLE_1"))
+                self.orchestra_swarm_state.configure(
+                    text=(f"PAUSED · {session.get('id')} · "
+                          f"{decision.get('recommended_mode')} READY"), fg=self.ACCENTS[0])
+                self.notify("Fleet admission paused; in-flight streams are receiving cancellation checks")
+            except Exception as exc:
+                self.notify(f"Focus pause failed: {str(exc)[:180]}")
+
+        def _plan_swarm_resume(self):
+            try:
+                config = self._swarm_ui_config()
+                store = self._get_poc_fleet_store()
+                session = store.latest_focus_session()
+                if not session:
+                    raise ValueError("No focused swarm session is available.")
+                branches = store.branch_snapshots(session["campaign_id"])
+                coverage = session.get("packet", {}).get("coverage") or []
+                available = [item.get("obligation") for item in coverage
+                             if isinstance(item, dict) and item.get("status") == "MET"
+                             and item.get("evidence_ids")]
+                proof = session.get("decision", {}).get("proof_obligations") or {}
+                plan = resume_by_proof_gap(
+                    focus_session={"candidate_id": session["candidate_id"],
+                                   "proof_obligations": proof},
+                    paused_branches=branches,
+                    available_context_obligations=available,
+                    remaining_tokens=config.focused_context_tokens + config.checkpoint_reserve_tokens,
+                    reserve_tokens=config.checkpoint_reserve_tokens,
+                )
+                store.save_resume_plan(session["id"], plan)
+                self._orchestra_resume_plan = plan
+                self._replace_orchestra_output(json.dumps({
+                    "resume_plan": plan,
+                    "provider_started": False,
+                }, indent=2, sort_keys=True))
+                self.orchestra_swarm_state.configure(
+                    text=f"RESUME PLAN · {plan.get('decision')} · {plan.get('primary_proof_gap', {}).get('obligation')}",
+                    fg=self.ACCENTS[2],
+                )
+                self.notify("Saved proof-gap resume plan · no provider was started")
+            except Exception as exc:
+                self.notify(f"Resume planning failed: {str(exc)[:180]}")
+
+        def _apply_swarm_resume(self):
+            try:
+                store = self._get_poc_fleet_store()
+                session = store.latest_focus_session()
+                if not session:
+                    raise ValueError("No focused swarm session is available.")
+                result = store.apply_resume_plan(session["id"])
+                self.orchestra_swarm_state.configure(
+                    text=f"REQUEUED {len(result['requeued_branch_ids'])} · PROVIDER STOPPED",
+                    fg=self.ACCENTS[0],
+                )
+                self.notify("Selected checkpoints were requeued; start remains a separate operator action")
+            except Exception as exc:
+                self.notify(f"Resume queue failed: {str(exc)[:180]}")
+
         def _poc_fleet_live_panel(self, parent):
             """Reconnectable SQLite view over concurrent POC worker streams."""
             frame = tk.Frame(parent, bg="#101a28", highlightthickness=1,
@@ -3214,7 +3486,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
         def _poc_fleet_stop(self):
             try:
                 self._get_poc_fleet_store().request_stop("operator pressed STOP FLEET in Orchestra")
-                self.notify("POC Fleet stop requested; in-flight workers will wind down")
+                self.notify("POC Fleet stop requested; compatible in-flight streams will cancel at the next event")
             except Exception as exc:
                 self.notify(f"POC Fleet stop failed: {str(exc)[:180]}")
 
@@ -4101,6 +4373,7 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 self._poc_fleet_store = snapshot["store"]
                 campaigns, rows = snapshot["campaigns"], snapshot["rows"]
                 summary, control = snapshot["summary"], snapshot["control"]
+                focus = snapshot.get("focus") or {}
                 render_digest = hashlib.sha256(json.dumps(
                     [{key: row.get(key) for key in (
                         "id", "state", "delta", "candidate_id", "title", "rating", "review_state"
@@ -4153,7 +4426,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 if campaigns:
                     campaign = campaigns[0]
                     self.poc_fleet_live_state.configure(
-                        text=((f"COOLDOWN {max(0, math.ceil(control['cooldown_until'] - time.time()))}s · "
+                        text=((f"FOCUSED {str(focus.get('mode') or control.get('focus_mode'))} · "
+                               f"{str(focus.get('candidate_id') or control.get('focus_candidate_id'))[:18]} · "
+                               if control.get("focus_active") else
+                              f"COOLDOWN {max(0, math.ceil(control['cooldown_until'] - time.time()))}s · "
                                if control["cooldown_until"] > time.time() else
                               "STOPPED · " if control["stop_requested"] else f"{campaign['state'].upper()} · ") +
                               f"{summary['unique_count']} UNIQUE · {summary['thumbs_up']} UP · "
@@ -4298,6 +4574,10 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                     OrchestraModelSeat("Scout", self.orchestra_model_a.get(), self.orchestra_effort_a.get()),
                     OrchestraModelSeat("Challenger", self.orchestra_model_b.get(), self.orchestra_effort_b.get()),
                     self.orchestra_objective.get("1.0", "end-1c"), int(self.orchestra_turns.get()),
+                    swarm_mode=self.orchestra_swarm_mode.get(),
+                    pause_policy=self.orchestra_pause_policy.get(),
+                    focused_context_tokens=int(self.orchestra_focus_tokens.get()),
+                    checkpoint_reserve_tokens=int(self.orchestra_reserve_tokens.get()),
                 ).validate()
                 api_key = os.getenv("OPENAI_API_KEY", "").strip() or load_api_key()
                 if not api_key:
@@ -4310,10 +4590,18 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 "challenger_model": config.challenger.model, "challenger_effort": config.challenger.effort,
                 "objective": config.objective,
                 "max_turns": config.max_turns,
+                "swarm_mode": config.swarm_mode,
+                "pause_policy": config.pause_policy,
+                "focused_context_tokens": config.focused_context_tokens,
+                "checkpoint_reserve_tokens": config.checkpoint_reserve_tokens,
+                "focus_candidate_id": self.orchestra_focus_candidate.get().strip(),
             }
             self._orchestra_active = True
             self.orchestra_run.configure(state="disabled")
-            self.orchestra_state.configure(text="RUNNING · THREE BOUNDED TURNS", fg=self.ACCENTS[0])
+            self.orchestra_state.configure(
+                text=("RUNNING · SINGLE FOCUSED THREAD" if config.swarm_mode == "SINGLE_1"
+                      else f"RUNNING · {config.swarm_mode} CONTROL PLANE"),
+                fg=self.ACCENTS[0])
             self._replace_orchestra_output("Starting authenticated OpenAI exchange…\n")
             for role in ("Scout", "Challenger"):
                 self._replace_model_stream(role, "Waiting for streamed output…\n")
@@ -4335,8 +4623,15 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                         decision_anchor=self._await_orchestra_anchor,
                         log_path=Path("orchestra-stream"),
                     )
+                    focus_packet = self._orchestra_focus_packet
+                    if config.swarm_mode == "SINGLE_1" and not focus_packet:
+                        try:
+                            session = self._get_poc_fleet_store().latest_focus_session()
+                            focus_packet = (session or {}).get("packet") or {}
+                        except Exception:
+                            focus_packet = {}
                     result = runner.run(config, orchestra_bounded_context(self.record, self.project),
-                                        feedback_history)
+                                        feedback_history, focus_packet=focus_packet)
                     self._orchestra_queue.put(("done", result))
                 except Exception as error:
                     self._orchestra_queue.put(("error", str(error)[:2_000]))
@@ -4516,6 +4811,11 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 "challenger_effort": self.orchestra_effort_b.get(),
                 "objective": self.orchestra_objective.get("1.0", "end-1c"),
                 "max_turns": int(self.orchestra_turns.get()),
+                "swarm_mode": self.orchestra_swarm_mode.get(),
+                "pause_policy": self.orchestra_pause_policy.get(),
+                "focused_context_tokens": int(self.orchestra_focus_tokens.get()),
+                "checkpoint_reserve_tokens": int(self.orchestra_reserve_tokens.get()),
+                "focus_candidate_id": self.orchestra_focus_candidate.get().strip(),
             }
             self.winfo_toplevel().archive_current_orchestra(config)
 

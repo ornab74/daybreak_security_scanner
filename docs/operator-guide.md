@@ -31,7 +31,9 @@ runtime records.
 4. **Context** — select only the files and evidence required for the question.
 5. **Capture** — preserve exact observations, hashes, commands, and uncertainty.
 6. **Orchestra** — run bounded Scout/Challenger exchanges. Treat output as
-   untrusted analysis until independently verified.
+   untrusted analysis until independently verified. Choose a swarm mode and
+   leave the focus pause gate on **manual** unless you intentionally want an
+   approved or validated candidate to checkpoint the fleet.
 7. **Muse** — plan a focused review and compare evidence.
 8. **Infinity Loop** — use explicit turn limits, stop conditions, and operator
    continuation decisions.
@@ -66,6 +68,21 @@ git diff --check
 
 Run the application self-scan after meaningful changes. Review every result;
 entropy and pattern matches are leads, not confirmed vulnerabilities.
+
+### Focused swarm handoff
+
+Use **Evaluate focus funnel** before pausing. It is a local calculation and
+makes no provider request. **Pause + checkpoint fleet** requires an exact,
+currently approved candidate and a packet that fits the focused token cap. A
+`validated` gate can collapse to `SINGLE_1`; an earlier focus gate normally
+narrows in stages so unique evidence and a falsifier are not lost.
+
+Use **Plan proof-gap resume** after the focused Scout identifies a missing proof
+obligation. The plan prefers existing context, otherwise one checkpointed lane
+and, for runtime/control gaps, at most one independent falsifier. **Queue
+selected resume** only requeues those saved lane IDs. It does not start a model,
+AWS, or any external test. NumPy entropy and PennyLane RGB are visible tuning
+surfaces only and cannot validate or authorize a candidate.
 
 ## Recovery
 

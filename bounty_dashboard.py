@@ -18,6 +18,7 @@ import tkinter as tk
 
 from bounty_workspace import BountyStore, INTEGRATIONS
 from poc_fleet import CodexCLIProvider, FleetConfig, FleetRunner, FleetStore, OpenAIStreamProvider
+from orchestra_swarm import MODE_CAPACITY, PAUSE_POLICIES, SWARM_MODES
 
 
 DEFAULT_COLORS = {
@@ -280,12 +281,14 @@ class BountyDashboard(tk.Frame):
                     9, self.colors["muted"], wraplength=1050).pack(anchor="w", pady=(0, 6))
         controls = tk.Frame(setup, bg=setup["bg"]); controls.pack(fill="x")
         self.fleet_model = tk.StringVar(value="gpt-6-sol")
-        self.fleet_workers = tk.StringVar(value="40")
+        self.fleet_workers = tk.StringVar(value="16")
         self.fleet_seconds = tk.StringVar(value="90")
         self.fleet_budget = tk.StringVar(value="15")
         self.fleet_input_price = tk.StringVar(value="")
         self.fleet_output_price = tk.StringVar(value="")
         self.fleet_transport = tk.StringVar(value="Codex CLI")
+        self.fleet_mode = tk.StringVar(value="FOCUSED_16")
+        self.fleet_pause_policy = tk.StringVar(value="manual")
         for title, variable, width in (
             ("Exact model", self.fleet_model, 22), ("Workers", self.fleet_workers, 6),
             ("Seconds", self.fleet_seconds, 6), ("Budget $", self.fleet_budget, 7),
@@ -304,6 +307,17 @@ class BountyDashboard(tk.Frame):
                             activebackground=self.colors["edge"], activeforeground=self.colors["fg"])
         transport["menu"].configure(bg=self.colors["panel"], fg=self.colors["fg"])
         transport.pack(side="left", padx=7, pady=(12, 0))
+        mode = tk.OptionMenu(controls, self.fleet_mode, *SWARM_MODES,
+                             command=self._fleet_mode_changed)
+        mode.configure(bg=self.colors["deep"], fg=self.colors["fg"], relief="flat", bd=0,
+                       activebackground=self.colors["edge"], activeforeground=self.colors["fg"])
+        mode["menu"].configure(bg=self.colors["panel"], fg=self.colors["fg"])
+        mode.pack(side="left", padx=4, pady=(12, 0))
+        policy = tk.OptionMenu(controls, self.fleet_pause_policy, *PAUSE_POLICIES)
+        policy.configure(bg=self.colors["deep"], fg=self.colors["fg"], relief="flat", bd=0,
+                         activebackground=self.colors["edge"], activeforeground=self.colors["fg"])
+        policy["menu"].configure(bg=self.colors["panel"], fg=self.colors["fg"])
+        policy.pack(side="left", padx=4, pady=(12, 0))
         self.fleet_status = self._label(setup, "IDLE · no paid request prepared", 10, self.colors["cyan"], True)
         self.fleet_status.pack(anchor="w", pady=(8, 0))
         self._label(setup, "AUTH · choose signed-in Codex CLI or API-project Daybreak Blue",
@@ -328,6 +342,10 @@ class BountyDashboard(tk.Frame):
         scrollbar.pack(side="right", fill="y")
         self._refresh_fleet()
 
+    def _fleet_mode_changed(self, mode):
+        if mode in MODE_CAPACITY:
+            self.fleet_workers.set(str(MODE_CAPACITY[mode]))
+
     def _fleet_config(self):
         return FleetConfig(
             models=tuple(item.strip() for item in self.fleet_model.get().split(",") if item.strip()),
@@ -335,6 +353,7 @@ class BountyDashboard(tk.Frame):
             budget_usd=float(self.fleet_budget.get()), max_output_tokens=1200,
             input_usd_per_million=float(self.fleet_input_price.get()),
             output_usd_per_million=float(self.fleet_output_price.get()),
+            swarm_mode=self.fleet_mode.get(), pause_policy=self.fleet_pause_policy.get(),
         ).validate()
 
     def _start_fleet(self):
