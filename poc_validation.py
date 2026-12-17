@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from poc_fleet import FleetStore, cosine
+from poc_fleet import FleetStore, candidate_priority, cosine
 from prompt_surfaces import MissionContext, quantum_state_for_surface
-from validation_state import validate_runtime_result
+from validation_state import validate_runtime_result, validate_source_result
 from validation_queue import ValidationQueueLeaseManager
 from validation_persistence import ValidationRepository, VALIDATION_SCHEMA
 
@@ -201,9 +201,11 @@ def cluster_candidates(rows: list[dict[str, Any]]) -> list[ValidationCluster]:
     for members in groups.values():
         def quality(item: dict[str, Any]) -> float:
             doc = item["document"]
-            specificity = sum(min(300, len(str(doc.get(key, "")))) for key in (
-                "mechanism", "source_anchor", "observable", "negative_control", "stop_condition"
-            ))
+            ranked = candidate_priority(
+                doc, nearest_score=float(item["row"].get("nearest_score", 0.0)),
+                rating=int(item["row"].get("rating", 0)), review_state="approved",
+            )
+            specificity = ranked["priority_score"] * 20
             target_bonus = 250 if any(term in (str(doc).casefold()) for term in (
                 "nested vmx", "vm-entry failure", "vmfail", "vmcs12", "ept"
             )) else 0
@@ -262,7 +264,8 @@ class ValidationPlanner:
                 "SELECT COUNT(*) FROM validation_cases WHERE state LIKE 'runtime_%'"
             ).fetchone()[0]
             invalid = db.execute(
-                "SELECT COUNT(*) FROM validation_cases WHERE state='runtime_rejected' "
+                "SELECT COUNT(*) FROM validation_cases "
+                "WHERE state IN ('source_rejected','runtime_rejected') "
                 "AND disposition IN ('suppressed','not_applicable')"
             ).fetchone()[0]
             blocked = db.execute(
@@ -518,6 +521,25 @@ class ValidationPlanner:
             ).rowcount
             if changed != 1:
                 raise KeyError(case_id)
+
+    def record_source_result(
+        self, case_id: str, *, state: str, disposition: str,
+        method: str, evidence: dict[str, Any],
+    ) -> None:
+        """Record a decisive source audit without mislabeling it as a runtime result."""
+        validate_source_result(state, disposition)
+        if not method.strip() or not evidence:
+            raise ValueError("Source validation requires a method and evidence.")
+        with self.persistence.connect() as db:
+            changed = db.execute(
+                "UPDATE validation_cases SET state=?,disposition=?,method=?,evidence_json=?,"
+                "updated_at=? WHERE id=?",
+                (state, disposition, method.strip()[:120],
+                 json.dumps(evidence, sort_keys=True), time.time(), case_id),
+            ).rowcount
+            if changed != 1:
+                raise KeyError(case_id)
+            db.commit()
 
     def claim_next(self, owner: str, *, phase: str = "harness_preparation",
                    lease_seconds: int = 900) -> dict[str, Any] | None:

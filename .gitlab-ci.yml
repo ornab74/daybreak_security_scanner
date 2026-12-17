@@ -1,0 +1,53 @@
+stages:
+  - guard
+  - test
+  - build
+
+default:
+  image: python:3.12-slim
+  interruptible: true
+  cache:
+    key:
+      files:
+        - requirements.lock.txt
+    paths:
+      - .cache/pip
+  before_script:
+    - python -m pip install --upgrade pip
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+publication-guard:
+  stage: guard
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git
+  script:
+    - python public_repo_guard.py
+    - git diff --check
+
+python-checks:
+  stage: test
+  needs: [publication-guard]
+  script:
+    - pip install -r requirements.txt
+    - python -m py_compile main.py app.py prompt_surfaces.py poc_fleet.py poc_validation.py validation_queue.py validation_ui_controller.py secure_store.py provider_store.py workflow_vault.py
+    - python -c "from poc_fleet import FleetRunner; p=FleetRunner.prompt(7, []); assert 'wires=6' in p and 'rgb_channel_entropy=' in p"
+
+build-linux:
+  stage: build
+  needs: [python-checks]
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends binutils
+    - python -m pip install --upgrade pip
+  script:
+    - pip install -r requirements.txt pyinstaller
+    - pyinstaller --noconfirm --clean --onefile --name DaybreakScanner --collect-all customtkinter --collect-all keyring --hidden-import app --hidden-import lockfiles main.py
+  artifacts:
+    name: "DaybreakScanner-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - dist/DaybreakScanner
+    expire_in: 14 days

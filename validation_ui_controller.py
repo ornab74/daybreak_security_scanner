@@ -25,6 +25,12 @@ class ValidationUIController:
 
     def start(self, lane_count: int) -> list[str]:
         self.receipt_dir.mkdir(parents=True, exist_ok=True)
+        # STOP ACTIVE AWS sets both global controls. A later explicit start
+        # must clear them before any lane can safely resume bounded work.
+        for name in ("control-all.json", "control.json"):
+            self.repository.write_json(self.receipt_dir / name, {
+                "stop_requested": False, "reason": "operator started queue",
+                "updated_at": time.time()})
         executable = self.project_root / ".venv" / "bin" / "python"
         if not executable.is_file():
             executable = Path(sys.executable)
