@@ -118,6 +118,17 @@ class SandboxTests(unittest.TestCase):
             self.assertEqual((root/'bin/tool').read_bytes(),b'test')
             self.assertEqual((root/'bin').resolve(),root/'usr/bin')
 
+    def test_image_cannot_supply_runner_metadata_or_implicit_work_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'root';root.mkdir();archive=Path(directory)/'input.tar'
+            for name in ('./.daybreak-rootfs.json','__daybreak__/inputs/fixture.txt'):
+                with self.subTest(name=name):
+                    with tarfile.open(archive,'w') as tar:
+                        info=tarfile.TarInfo(name);info.size=4;tar.addfile(info,io.BytesIO(b'test'))
+                    with self.assertRaisesRegex(ValueError,'reserved'):
+                        extract_rootfs(archive,root)
+            self.assertEqual(list(root.iterdir()),[])
+
     def test_import_preserves_directory_traversal_under_private_umask(self):
         with tempfile.TemporaryDirectory() as directory:
             archive=Path(directory)/'input.tar'; root=Path(directory)/'root';root.mkdir()

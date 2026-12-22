@@ -321,7 +321,8 @@ def extract_rootfs(archive, root, cancel=None):
                 raise ValueError('Rootfs import exceeds the supported bound.')
             if member.isdev() or member.isfifo():
                 continue
-            if member.name.lstrip('./') in {'.daybreak-rootfs.json', RESERVED}:
+            components = [part for part in Path(member.name).parts if part not in {'.', '/'}]
+            if components and components[0] in {'.daybreak-rootfs.json', RESERVED}:
                 raise ValueError('The image contains a reserved application path.')
             if member.issym() and member.linkname.startswith('/'):
                 parent = Path(member.name).parent
