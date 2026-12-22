@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -164,6 +165,23 @@ class SandboxTests(unittest.TestCase):
                         with second._lease(): pass
                     raise RuntimeError('synthetic failure')
             with second._lease(): pass
+
+    def test_failed_preflight_prevents_application_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _,_,plan=self.fixture_plan(directory)
+            runtime=Path(directory)/'sandbox-rootfs/runtime'
+            shutil.copytree(plan.rootfs,runtime)
+            plan=SandboxPlan(**{**plan.__dict__,'rootfs':str(runtime),'allow_cgroup_free':True,
+                'cases':({'name':'preflight','argv':['/bin/false']},
+                         {'name':'probe','argv':['/bin/true']})})
+            failed={'exit_code':1,'stop_reason':'','elapsed_seconds':0,'output':'synthetic setup failure'}
+            with patch('sandbox_surface.shutil.which',return_value='/synthetic/runsc'), \
+                 patch('sandbox_surface.bounded_process',return_value=failed) as execute, \
+                 patch('sandbox_surface.SecureVault'):
+                receipt=SandboxRunner(directory).run(plan)
+            self.assertEqual(receipt['verdict'],'inconclusive')
+            self.assertEqual([case['name'] for case in receipt['cases']],['preflight'])
+            self.assertEqual(execute.call_count,1)
 
     def test_docker_readiness_requires_daemon_resource_enforcement(self):
         for limits,ready in [(True,True),(False,False)]:

@@ -72,6 +72,7 @@ being tested. Declare `test_kind` as `synthetic`, `source_contract`, or
 `original_application`. Passing synthetic and source-contract checks produces
 `test_only`, not a reproduced finding. Missing prerequisites, failed controls,
 timeouts and setup failures are inconclusive.
+A failed `preflight` stops the remaining cases before application execution.
 
 A reviewed original-application suite may print one JSON line prefixed with
 `DAYBREAK_TEST_RESULT=`. It must contain the bound `revision`,

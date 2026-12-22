@@ -500,7 +500,8 @@ class SandboxRunner:
                                      'unset TMPDIR; cd /__daybreak__/source && exec "$@"', 'daybreak-test', *case['argv']]
                     result = bounded_process(argv, seconds=max(0.1, deadline - time.monotonic()), env=env, cancel=self.cancel)
                     results.append({'name': case['name'], **result})
-                    if result['stop_reason'] or self.cancel.is_set(): break
+                    if (result['stop_reason'] or self.cancel.is_set()
+                            or (case['name'] == 'preflight' and result['exit_code'] != 0)): break
             else:
                 self._docker_cases(plan, directory, results, deadline, receipt)
             assert_source(plan.repository, plan.revision)
@@ -559,7 +560,7 @@ class SandboxRunner:
                                  'unset TMPDIR; cd /__daybreak__/source && exec "$@"','daybreak-test',*case['argv']]
                 result = bounded_process(argv,seconds=max(.1,deadline-time.monotonic()),env=env,cancel=self.cancel)
                 results.append({'name':case['name'],**result})
-                if result['stop_reason']: break
+                if result['stop_reason'] or (case['name'] == 'preflight' and result['exit_code'] != 0): break
         finally:
             try:
                 self._cleanup_gvisor(directory)
@@ -632,6 +633,6 @@ class SandboxRunner:
                                            capture_output=True, text=True, timeout=10, env=env)
                     result['exit_code'] = int(state.stdout.strip()) if state.returncode == 0 else -1
                 results.append({'name': case['name'], **result})
-                if result['stop_reason']: break
+                if result['stop_reason'] or (case['name'] == 'preflight' and result['exit_code'] != 0): break
             finally:
                 subprocess.run(prefix + ['rm', '--force', name], capture_output=True, timeout=15, env=env, check=True)
