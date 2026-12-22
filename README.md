@@ -1401,6 +1401,7 @@ python3 main.py --studio --poc-fleet
 | Shared memory | Campaign-scoped encrypted peer hypotheses and negative results, opaque identifiers and keyed 192-dimensional vectors in LanceDB; peer agreement remains unverified |
 | Source integrity | Clean tracked checkout and fixed commit required; drift checks before and after each request stop admission and hold affected results as inconclusive |
 | Review receipts | Encrypted assignment manifest, token counts, unresolved questions, model-reported paths and separately observed simple-read command paths; inspect with **Review receipts** |
+| Follow-up planning | **Gaps / next pass** separates missing model reports from missing command observations by directory; select a gap to prepare a revision-checked pass without starting it |
 | Admission integrity | A transaction prevents overlapping running campaigns; leases outlast the campaign to avoid reassigning a slow job |
 | Publication | Code/docs/tests pass the public-path guard; credentials, databases, receipts and runtime workspaces stay local |
 
@@ -1412,6 +1413,10 @@ coverage. Untracked files and changes reverted between checks are outside the
 tracked-source drift checks. An insufficient review is `inconclusive`, rather
 than a negative security finding. Assignments retain all eligible paths in the
 encrypted manifest; oversized prompt hints explicitly report omitted paths.
+The gap planner checks the original repository and clean revision again before
+setting a new source focus, incrementing the pass seed, and adding bounded path
+hints. Missing records do not establish unread code or a vulnerability. Prior
+worker questions are displayed as unverified text and are not instructions.
 
 **Observed run, 22 December 2026:** a GitLab source-review campaign completed 77
 real jobs with 77 model attempts, zero worker failures, and zero supported

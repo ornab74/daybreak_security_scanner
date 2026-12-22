@@ -80,7 +80,48 @@ class CoordinationTests(unittest.TestCase):
             self.assertEqual(read_paths('rg -g api/route.py allowed .', root), [])
             self.assertEqual(read_paths('cat /etc/passwd', root), [])
             self.assertEqual(read_paths('cat api/route.py ; false', root), [])
+            self.assertEqual(read_paths('cat api/route.py;true', root), [])
+            self.assertEqual(read_paths(f'cd {root} && cat api/route.py', root), ['api/route.py'])
+            self.assertEqual(read_paths('cd . && cat api/route.py', root), ['api/route.py'])
+            self.assertEqual(read_paths('cat --help api/route.py', root), [])
+            self.assertEqual(read_paths('cat # api/route.py', root), [])
+            self.assertEqual(read_paths(f'cd / && cat {root}/api/route.py', root), [])
+            self.assertEqual(read_paths(f'cd {root} && cat api/route.py && true', root), [])
             self.assertEqual(read_paths('python3 -c "print(1)"', root), [])
+
+    def test_gap_planner_separates_reported_observed_and_outside_paths(self):
+        from fleet_review import coverage_gaps
+        manifest = {'eligible_paths': ['api/a.py', 'api/b.py', 'service/c.py', '../outside.py', '/absolute.py']}
+        records = [{'reported_paths': ['api/a.py', 'outside/extra.py'],
+                    'observed_paths': ['api/b.py'], 'unresolved_questions': ['Check caller', 'Check caller']},
+                   {'reported_paths': ['api/a.py'], 'observed_paths': [], 'unresolved_questions': 'bad shape'}]
+        gaps = coverage_gaps(manifest, records)
+        self.assertEqual(gaps['eligible'], 3)
+        self.assertEqual(gaps['reported_eligible'], 1)
+        self.assertEqual(gaps['observed_eligible'], 1)
+        self.assertEqual(gaps['paths_without_report'], ['api/b.py', 'service/c.py'])
+        self.assertEqual(gaps['paths_without_observation'], ['api/a.py', 'service/c.py'])
+        self.assertEqual(gaps['unresolved_questions'], ['Check caller'])
+        self.assertEqual(sum(row['eligible'] for row in gaps['directories']), 3)
+
+    def test_followup_requires_same_clean_revision_and_missing_report(self):
+        from fleet_review import coverage_gaps, prepare_followup, source_identity, SourceChanged
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = source_fixture(directory)
+            manifest = {'task': {'repository_path': str(root), 'revision': source_identity(root)},
+                        'eligible_paths': ['api/route.py', 'service/guard.py']}
+            records = [{'reported_paths': ['api/route.py']}]
+            plan = prepare_followup(manifest, records, root, 'service', 7)
+            self.assertEqual(plan['source_scopes'], ('service',))
+            self.assertEqual(plan['assignment_seed'], 8)
+            self.assertIn('service/guard.py', plan['objective'])
+            with self.assertRaises(ValueError):
+                prepare_followup(manifest, records, root, 'api', 7)
+            with self.assertRaises(ValueError):
+                prepare_followup(manifest, records, Path(directory), 'service', 7)
+            (root / 'service/guard.py').write_text('changed = True\n')
+            with self.assertRaises(SourceChanged):
+                prepare_followup(manifest, records, root, 'service', 7)
 
     def test_review_ledger_keeps_private_text_out_of_plaintext_index(self):
         from fleet_review import ReviewLedger

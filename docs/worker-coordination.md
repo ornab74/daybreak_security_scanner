@@ -85,6 +85,24 @@ usage. The GUI's **Review receipts** opens the local records. Source command
 output is not copied into these receipts. Negative results enter the same
 campaign-scoped untrusted peer memory as candidate hypotheses.
 
+**Gaps / next pass** compares eligible paths against model reports and command
+observations separately, groups missing provenance by directory, and displays
+bounded unresolved questions. Choose a directory with missing model path
+reports and press **Prepare selected directory** to set its source focus,
+increment the pass seed, and build a fresh High/Critical review objective with
+up to sixteen path hints. This action does not launch a provider. Preparation
+requires the same target repository and clean captured revision; it rejects
+directories without missing model reports. The normal Run action starts the
+bounded campaign. A missing path record is not evidence that a file was unread
+or that the source has a security defect. Questions remain untrusted display
+data; they are not copied into executable actions or model instructions.
+
+Observation parsing accepts one simple read after an exact target-directory
+change, including a relative `cd .`. It rejects other compound commands,
+expansions, help/version invocations and shell comments used as apparent paths.
+Ambiguous commands stay uncounted; these counts still do not establish complete
+reads or semantic coverage.
+
 Workers may report `no_finding`. That result completes a job without creating a
 candidate. Claimed repository candidates must name an existing in-repository
 source line, provide evidence, and claim High/Critical severity. They remain

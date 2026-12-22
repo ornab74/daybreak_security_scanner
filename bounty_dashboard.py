@@ -359,6 +359,7 @@ class BountyDashboard(tk.Frame):
         self._button(actions, "Refresh", self._refresh_fleet).pack(side="left")
         self._button(actions, 'Stop fleet', self._stop_fleet).pack(side='left', padx=5)
         self._button(actions, 'Review receipts', self._show_review_receipts).pack(side='left', padx=5)
+        self._button(actions, 'Gaps / next pass', self._show_review_gaps).pack(side='left', padx=5)
         self._button(actions, "Apply checkbox reviews", self._apply_fleet_reviews, True).pack(side="left", padx=7)
         self._button(actions, "Older", lambda: self._change_fleet_page(1)).pack(side="right", padx=3)
         self._button(actions, "Newer", lambda: self._change_fleet_page(-1)).pack(side="right", padx=3)
@@ -424,6 +425,53 @@ class BountyDashboard(tk.Frame):
             f"{counts.get('complete', 0)} unverified candidates · "
             f"{counts.get('failed', 0)} failed · {previous['state']}"))
         return previous['state'] in {'stopped', 'failed'}
+
+    def _show_review_gaps(self):
+        if not self._fleet_campaign_id:
+            return self.notify('No fleet campaign is available.')
+        from fleet_review import ReviewLedger, coverage_gaps, prepare_followup
+        ledger = ReviewLedger(self.fleet_store.path.parent, self._fleet_campaign_id)
+        manifest, records = ledger.manifest(), ledger.records()
+        gaps = coverage_gaps(manifest, records)
+        window = tk.Toplevel(self); window.title('Fleet provenance gaps and next pass')
+        window.geometry('960x620'); window.configure(bg=self.colors['bg'])
+        self._label(window, gaps['meaning'], 11, self.colors['orange'], wraplength=920).pack(padx=12, pady=12)
+        self._label(window, f"{gaps['eligible']} eligible paths · {gaps['reported_eligible']} model-reported · "
+                    f"{gaps['observed_eligible']} observed command paths", 11, self.colors['fg']).pack(pady=5)
+        frame = tk.Frame(window); frame.pack(fill='both', expand=True, padx=12)
+        tree = ttk.Treeview(frame, columns=('directory', 'eligible', 'report', 'observation'), show='headings')
+        for key, title, width in (('directory', 'Directory', 420), ('eligible', 'Eligible files', 95),
+                                  ('report', 'Without report', 130), ('observation', 'Without observation', 155)):
+            tree.heading(key, text=title); tree.column(key, width=width)
+        scrollbar = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side='right', fill='y'); tree.pack(side='left', fill='both', expand=True)
+        rows = gaps['directories']
+        for index, row in enumerate(rows):
+            tree.insert('', 'end', iid=str(index), values=(row['directory'], row['eligible'],
+                        row['without_report'], row['without_observation']))
+        questions = tk.Text(window, height=5, wrap='word', bg=self.colors['deep'], fg=self.colors['muted'])
+        questions.pack(fill='x', padx=12, pady=8)
+        questions.insert('end', 'Unverified questions from prior workers:\n' +
+                         ('\n'.join(gaps['unresolved_questions']) or 'None recorded.'))
+        questions.configure(state='disabled')
+        def prepare():
+            if self._fleet_active:
+                return self.notify('Wait for the active campaign to finish before preparing a follow-up.')
+            chosen = tree.selection()
+            if not chosen:
+                return self.notify('Select a directory first.')
+            try:
+                plan = prepare_followup(manifest, records, self.fleet_repository.get().strip(),
+                                        rows[int(chosen[0])]['directory'], int(self.fleet_seed.get()))
+            except (OSError, ValueError, RuntimeError) as exc:
+                return self.notify(str(exc))
+            self.fleet_scope.set(','.join(plan['source_scopes']))
+            self.fleet_seed.set(str(plan['assignment_seed']))
+            self.fleet_objective.set(plan['objective'])
+            self.fleet_status.configure(text='READY · follow-up prepared; Generate ideas starts the bounded pass.')
+            window.destroy()
+        self._button(window, 'Prepare selected directory (does not start)', prepare, True).pack(pady=12)
 
     def _fleet_mode_changed(self, mode):
         if mode in MODE_CAPACITY:
@@ -544,6 +592,7 @@ class BountyDashboard(tk.Frame):
                     self.fleet_status.configure(
                         text=(f"STOPPED · {payload['candidate_count']} unverified candidates · "
                               f"{counts.get('no_finding', 0)} no finding · {counts.get('failed', 0)} failed · {cost} · "
+                              f"{counts.get('inconclusive', 0)} inconclusive · "
                               f"memory errors {payload.get('memory_errors', 0)} · "
                               f"{payload['stop_reason']}"), fg=self.colors["cyan"])
                     terminal = True
