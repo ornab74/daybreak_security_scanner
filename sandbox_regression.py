@@ -83,6 +83,18 @@ class SandboxTests(unittest.TestCase):
             (destination/'api/route.py').write_text('local copy changed')
             self.assertEqual((root/'api/route.py').read_text(),'allowed = True\n')
 
+    def test_guest_source_remains_readable_under_private_operator_umask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root,_,plan=self.fixture_plan(directory)
+            (root/'api/route.py').chmod(0o600)
+            target=Path(directory)/'snapshot'
+            previous=os.umask(0o077)
+            try: snapshot_source(root,plan.revision,target)
+            finally: os.umask(previous)
+            self.assertEqual(target.stat().st_mode & 0o555,0o555)
+            self.assertEqual((target/'api').stat().st_mode & 0o555,0o555)
+            self.assertEqual((target/'api/route.py').stat().st_mode & 0o444,0o444)
+
     def test_source_identity_does_not_execute_repository_fsmonitor(self):
         with tempfile.TemporaryDirectory() as directory:
             root, git, _ = self.fixture_plan(directory)

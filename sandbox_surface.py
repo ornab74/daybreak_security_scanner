@@ -345,7 +345,11 @@ def extract_rootfs(archive, root, cancel=None):
 def snapshot_source(repository, revision, destination, scopes=()):
     root = Path(repository).resolve(); assert_source(root, revision)
     names = git_bytes(root, 'ls-files', '-z').decode().split('\0')
-    target = Path(destination); target.mkdir(parents=True, mode=0o755)
+    target = Path(destination); target.mkdir(parents=True, mode=0o755); target.chmod(0o755)
+    def guest_parent(path):
+        path.mkdir(parents=True, exist_ok=True)
+        while path != target:
+            path.chmod(0o755); path = path.parent
     total = 0; copied = 0
     for name in filter(None, names):
         if scopes and not any(name == scope or name.startswith(scope.rstrip('/') + '/') for scope in scopes):
@@ -359,15 +363,17 @@ def snapshot_source(repository, revision, destination, scopes=()):
         if source.is_symlink():
             resolved = source.resolve(strict=True)
             resolved.relative_to(root)
-            out = target / path; out.parent.mkdir(parents=True, exist_ok=True)
+            out = target / path; guest_parent(out.parent)
             out.symlink_to(os.path.relpath(target / resolved.relative_to(root), out.parent))
             copied += 1
             continue
         size = source.stat().st_size; total += size
         if total > 2 * 1024**3 or copied >= 250000:
             raise ValueError('The source snapshot exceeds the supported bound.')
-        out = target / path; out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, out); os.chmod(out, source.stat().st_mode & 0o777 & ~0o6000)
+        out = target / path; guest_parent(out.parent)
+        # The enclosing host run directory stays private. Guest application
+        # users need readable source even when the operator uses umask 077.
+        shutil.copyfile(source, out); os.chmod(out, (source.stat().st_mode & 0o777) | 0o444)
         copied += 1
     assert_source(root, revision)
     return {'files': copied, 'bytes': total, 'revision': revision,
@@ -468,11 +474,11 @@ class SandboxRunner:
                 # The private host run directory is 0700; the guest filesystem
                 # root must remain traversable by application service users.
                 work_root.chmod(0o755)
-                work = work_root / RESERVED; work.mkdir(mode=0o755)
+                work = work_root / RESERVED; work.mkdir(mode=0o755); work.chmod(0o755)
                 receipt['rootfs_manifest'] = json.loads((Path(plan.rootfs)/'.daybreak-rootfs.json').read_text())
                 receipt['source_snapshot'] = snapshot_source(plan.repository, plan.revision, work / 'source', plan.source_paths)
                 receipt['input_hashes'] = {name:hashlib.sha256(text.encode()).hexdigest() for name,text in (plan.inputs or {}).items()}
-                inputs = work / 'inputs'; inputs.mkdir(mode=0o755)
+                inputs = work / 'inputs'; inputs.mkdir(mode=0o755); inputs.chmod(0o755)
                 for name, contents in (plan.inputs or {}).items():
                     target = inputs / name; target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_text(contents); target.chmod(0o644)
@@ -589,15 +595,18 @@ class SandboxRunner:
         information = json.loads(capabilities.stdout)
         if not all(information.get(key) is True for key in ('MemoryLimit','CPUCfsQuota','PidsLimit')):
             raise RuntimeError('The Docker host cannot enforce the requested memory, CPU and process limits.')
-        work = directory / RESERVED; work.mkdir(mode=0o755)
+        work = directory / RESERVED; work.mkdir(mode=0o755); work.chmod(0o755)
         source = work / 'source'
         receipt['source_snapshot'] = snapshot_source(plan.repository, plan.revision, source, plan.source_paths)
         receipt['image'] = plan.image
         receipt['input_hashes'] = {name:hashlib.sha256(text.encode()).hexdigest() for name,text in (plan.inputs or {}).items()}
-        inputs = work / 'inputs'; inputs.mkdir(mode=0o755)
+        inputs = work / 'inputs'; inputs.mkdir(mode=0o755); inputs.chmod(0o755)
         for name, contents in (plan.inputs or {}).items():
             target = inputs / name; target.parent.mkdir(parents=True,exist_ok=True);target.write_text(contents)
             target.chmod(0o644)
+            for parent in target.parents:
+                if parent == inputs: break
+                parent.chmod(0o755)
         for case in plan.cases:
             name = 'daybreak-test-' + uuid.uuid4().hex
             try:
