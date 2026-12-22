@@ -250,11 +250,13 @@ stream events, candidate review state, and single-use validation claims. Local
 feature vectors and stable fingerprints reject cross-worker duplicates before
 review. The model output is untrusted and cannot mark itself approved.
 
-Fleet runs require exact model IDs, verified input/output prices, a duration of
-at most 120 seconds, no more than 128 workers, and a budget ceiling of at most
-$20. Each request reserves its worst-case cost before it starts. A campaign can
-generate hundreds of queued jobs, but it stops admitting requests at its time
-or cost ceiling.
+Fleet runs require exact model IDs, a duration of at most one hour, and no more
+than 128 workers. API runs additionally require verified input/output prices
+and a budget ceiling of at most $20. Codex plan runs use job and time ceilings;
+API dollar reservations are unavailable for plan usage. The GUI queues exactly
+one job per worker, freezes its active task and repository at launch, and accepts
+honest no-finding results. See `docs/worker-coordination.md` for the task snapshot
+and source assignment contract.
 
 For `gpt-5.6-luna`, every request explicitly selects
 `access_programs.cyber=daybreak_blue`. The streaming adapter discards the result
@@ -271,11 +273,12 @@ from the signed-in VS Code terminal or set `DAYBREAK_CODEX_CLI` to the same
 executable. The two transports never silently fall back to one another.
 Workers are logical research lanes. The mode presets are one, four, sixteen,
 sixty-four, and 128 lanes. A stable root/cell/lane descriptor assigns eight
-proof roles without recursive model chatter. The GUI caps Codex CLI subprocesses
-at eight concurrently because each process carries a full agent runtime. This
-prevents a burst from exhausting the VS Code extension host while leases feed
-the logical lanes. API transport may use configured concurrency directly,
-subject to its own rate and spend limits.
+proof roles. The GUI reads the shared settings in `swarm_runtime.py`, with a
+128-worker capacity and configurable process ceiling. Adaptive admission uses
+available CPU and memory. `swarm_memory.py` stores encrypted peer hypotheses
+and uses a campaign-scoped LanceDB index for retrieval. Individual fleet CLI
+processes disable nested agent spawning. See `worker-coordination.md` for the
+storage boundary, recovery behavior, settings, and offline tests.
 
 The pause policy defaults to `manual`. `focus` requires a current per-candidate
 operator approval receipt and a complete structural handoff; `validated`

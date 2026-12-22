@@ -21,6 +21,10 @@ The workspace includes:
 No code path submits or mutates a platform report. Drafts require human review
 and explicit submission on the relevant program platform.
 
+Repository engagement intake accepts HTTPS repositories on GitHub.com and
+GitLab.com, including GitLab subgroup paths. Linked repositories are research
+artifacts; intake keeps scope verification pending and bounty eligibility unknown.
+
 ## CLI
 
 ```bash

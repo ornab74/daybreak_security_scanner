@@ -8953,6 +8953,9 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
                 from bounty_dashboard import BountyDashboard
                 self.desk = BountyDashboard(
                     self.body,
+                    task_context_provider=lambda: {
+                        'label': str(self.p.get('name') or 'Active task'),
+                        'objective': str((self.p.get('orchestraConfig') or {}).get('objective') or self.p.get('name') or '')},
                     notify=self.notify,
                     report_open=self.open_operations_report,
                     colors={"bg": BG, "panel": PANEL, "deep": DEEP, "edge": EDGE,
@@ -10121,6 +10124,41 @@ if __name__ == "__main__" and sys.argv[1:2] in (["--gui"], ["--studio"], ["--rec
 
         def settings(self):
             bound, provider_text = self.provider_connection_status()
+            from swarm_runtime import SwarmRuntime
+            runtime = SwarmRuntime.load()
+            swarm_box = panel(self.body, 18)
+            swarm_box.pack(fill='x', pady=(0, 14))
+            label(swarm_box, 'Worker coordination and shared memory', 17, FG, True).pack(anchor='w')
+            label(swarm_box, 'Eight cells of sixteen workers share encrypted peer records through LanceDB retrieval. '
+                  'The existing focus and resume controller tracks unresolved proof requirements.',
+                  12, MUTED, wraplength=900).pack(anchor='w', pady=6)
+            row = strip(swarm_box)
+            worker_count = tk.StringVar(master=self, value=str(runtime.workers))
+            process_count = tk.StringVar(master=self, value=str(runtime.parallelism))
+            for title, variable in (('Worker capacity', worker_count), ('Concurrent process ceiling', process_count)):
+                label(row, title, 12, FG).pack(side='left', padx=(0, 8))
+                tk.Entry(row, textvariable=variable, width=5, bg=DEEP, fg=FG,
+                         insertbackground=MINT).pack(side='left', padx=(0, 16))
+            adaptive = tk.BooleanVar(master=self, value=runtime.adaptive)
+            shared_memory = tk.BooleanVar(master=self, value=runtime.memory)
+            for title, variable in (('Adapt process count to available CPU and memory', adaptive),
+                                    ('Share campaign memory through LanceDB', shared_memory)):
+                tk.Checkbutton(swarm_box, text=title, variable=variable, bg=PANEL, fg=FG,
+                               selectcolor=DEEP, activebackground=PANEL).pack(anchor='w', pady=4)
+            label(swarm_box, f'Current process admission limit with these saved settings is '
+                  f'{runtime.admitted_parallelism()}. Worker capacity remains {runtime.workers}. '
+                  'Changes apply to the next run. No run starts when settings are saved.',
+                  12, MUTED, wraplength=900).pack(anchor='w', pady=6)
+            def apply_swarm_settings():
+                try:
+                    SwarmRuntime(int(worker_count.get()), int(process_count.get()),
+                                 bool(adaptive.get()), bool(shared_memory.get())).save()
+                except ValueError as exc:
+                    messagebox.showerror('Worker settings', str(exc), parent=self)
+                    return
+                self.notify('Worker settings saved for the next run')
+                self.show('Settings', force=True)
+            button(swarm_box, 'Save worker settings', apply_swarm_settings, True).pack(anchor='w')
             box=panel(self.body,18)
             box.pack(fill="x",pady=(0,14))
             label(box,"Services, models and credentials",17,FG,True).pack(fill="x")

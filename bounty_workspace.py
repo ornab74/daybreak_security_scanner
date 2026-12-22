@@ -305,8 +305,9 @@ class BountyStore:
         repo, rules = _safe(repository_url, 2000), _safe(rules_url, 2000)
         parsed_repo, parsed_rules = urlparse(repo), urlparse(rules)
         allowed_program_hosts = {"hackerone.com", "www.hackerone.com", "bugcrowd.com", "www.bugcrowd.com"}
-        if parsed_repo.scheme != "https" or parsed_repo.netloc not in {"github.com", "www.github.com"}:
-            raise ValueError("Repository URL must be an HTTPS GitHub repository URL.")
+        if parsed_repo.scheme != "https" or parsed_repo.netloc not in {
+                "github.com", "www.github.com", "gitlab.com", "www.gitlab.com"}:
+            raise ValueError("Repository URL must be an HTTPS GitHub or GitLab repository URL.")
         if parsed_rules.scheme != "https" or parsed_rules.netloc not in allowed_program_hosts:
             raise ValueError("Rules URL must be an HTTPS HackerOne or Bugcrowd engagement URL.")
         if platform.casefold() not in {"hackerone", "bugcrowd"}:

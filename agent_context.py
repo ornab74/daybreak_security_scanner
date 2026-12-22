@@ -36,7 +36,7 @@ ROLE_GUIDES = {
 def codex_exec_command(executable: str, *, model: str = "gpt-6-sol",
                        reasoning: str = "low", sandbox: str = "read-only",
                        output_schema: Path | None = None,
-                       web_search: bool = True) -> list[str]:
+                       web_search: bool = True, allow_subagents: bool = True) -> list[str]:
     """Put --search before `exec`; it is a Codex top-level option."""
     if sandbox not in {"read-only", "workspace-write"}:
         raise ValueError("Unsupported Codex sandbox.")
@@ -49,6 +49,9 @@ def codex_exec_command(executable: str, *, model: str = "gpt-6-sol",
                 "--sandbox", sandbox, "--skip-git-repo-check"]
     if output_schema is not None:
         command += ["--output-schema", str(output_schema)]
+    if not allow_subagents:
+        command += ['--config', 'agents.enabled=false',
+                    '--config', 'features.multi_agent_v2=false']
     return command + ["-"]
 
 

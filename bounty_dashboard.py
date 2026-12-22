@@ -19,6 +19,7 @@ import tkinter as tk
 from bounty_workspace import BountyStore, INTEGRATIONS
 from poc_fleet import CodexCLIProvider, FleetConfig, FleetRunner, FleetStore, OpenAIStreamProvider
 from orchestra_swarm import MODE_CAPACITY, PAUSE_POLICIES, SWARM_MODES
+from swarm_runtime import SwarmRuntime
 
 
 DEFAULT_COLORS = {
@@ -58,11 +59,12 @@ def lifecycle_age(row):
 class BountyDashboard(tk.Frame):
     """Unified dashboard. It polls the shared revision so CLI writes appear live."""
 
-    def __init__(self, parent, *, notify=None, report_open=None, colors=None):
+    def __init__(self, parent, *, notify=None, report_open=None, colors=None, task_context_provider=None):
         self.colors = dict(DEFAULT_COLORS, **(colors or {}))
         super().__init__(parent, bg=self.colors["bg"])
         self.notify = notify or (lambda _message: None)
         self.report_open = report_open
+        self.task_context_provider = task_context_provider
         self.store = BountyStore()
         self._events = queue.Queue()
         self._revision = -1
@@ -274,26 +276,43 @@ class BountyDashboard(tk.Frame):
         self._label(
             setup,
             "Generates untrusted, deduplicated hypotheses only. Checking APPROVE changes local review state; "
-            "it does not execute a POC. AWS validation remains a separate one-candidate DryRun workflow.",
+            "it does not execute a POC. Workers receive the active GUI task captured at launch.",
             11, self.colors["muted"], wraplength=1050,
         ).pack(anchor="w", pady=(4, 8))
         self._label(setup, f"Saved POC database · {self.fleet_store.path}",
                     9, self.colors["muted"], wraplength=1050).pack(anchor="w", pady=(0, 6))
         controls = tk.Frame(setup, bg=setup["bg"]); controls.pack(fill="x")
+        from secure_store import get_app_setting
+        task = self._current_fleet_task()
+        self._fleet_task_label = task['label']
+        self.fleet_objective = tk.StringVar(value=task['objective'])
+        self.fleet_repository = tk.StringVar(value=get_app_setting('fleet.repository_path', ''))
+        for title, variable in (('Active task objective', self.fleet_objective),
+                                ('Local repository for this task', self.fleet_repository)):
+            row = tk.Frame(setup, bg=setup['bg']); row.pack(fill='x', pady=3, before=controls)
+            self._label(row, title, 10, self.colors['muted'], True).pack(anchor='w')
+            tk.Entry(row, textvariable=variable, bg=self.colors['deep'], fg=self.colors['fg'],
+                     insertbackground=self.colors['mint'], relief='flat', bd=5).pack(side='left', fill='x', expand=True)
+            if variable is self.fleet_repository:
+                self._button(row, 'Browse', self._choose_fleet_repository).pack(side='right', padx=5)
+        self._label(setup, 'Codex CLI uses your signed-in plan and a fixed job/time limit. Dollar prices and budget apply to OpenAI API only.',
+                    10, self.colors['muted'], wraplength=1000).pack(anchor='w', pady=4, before=controls)
         self.fleet_model = tk.StringVar(value="gpt-6-sol")
-        self.fleet_workers = tk.StringVar(value="16")
-        self.fleet_seconds = tk.StringVar(value="90")
+        runtime = SwarmRuntime.load()
+        self.fleet_workers = tk.StringVar(value=str(runtime.workers))
+        self.fleet_seconds = tk.StringVar(value="1800")
         self.fleet_budget = tk.StringVar(value="15")
         self.fleet_input_price = tk.StringVar(value="")
         self.fleet_output_price = tk.StringVar(value="")
         self.fleet_transport = tk.StringVar(value="Codex CLI")
-        self.fleet_mode = tk.StringVar(value="FOCUSED_16")
+        self.fleet_mode = tk.StringVar(value=next(mode for mode in SWARM_MODES
+                                                if MODE_CAPACITY[mode] >= runtime.workers))
         self.fleet_pause_policy = tk.StringVar(value="manual")
         for title, variable, width in (
             ("Exact model", self.fleet_model, 22), ("Workers", self.fleet_workers, 6),
-            ("Seconds", self.fleet_seconds, 6), ("Budget $", self.fleet_budget, 7),
-            ("Input $/1M", self.fleet_input_price, 10),
-            ("Output $/1M", self.fleet_output_price, 10),
+            ("Seconds", self.fleet_seconds, 6), ("API budget $", self.fleet_budget, 7),
+            ("API input $/1M", self.fleet_input_price, 10),
+            ("API output $/1M", self.fleet_output_price, 10),
         ):
             box = tk.Frame(controls, bg=controls["bg"]); box.pack(side="left", padx=(0, 7))
             self._label(box, title, 9, self.colors["muted"], True).pack(anchor="w")
@@ -320,11 +339,14 @@ class BountyDashboard(tk.Frame):
         policy.pack(side="left", padx=4, pady=(12, 0))
         self.fleet_status = self._label(setup, "IDLE · no paid request prepared", 10, self.colors["cyan"], True)
         self.fleet_status.pack(anchor="w", pady=(8, 0))
+        self.fleet_progress = self._label(setup, '', 10, self.colors['muted'], wraplength=1000)
+        self.fleet_progress.pack(anchor='w', pady=3)
         self._label(setup, "AUTH · choose signed-in Codex CLI or API-project Daybreak Blue",
                     10, self.colors["purple"], True).pack(anchor="w", pady=(3, 0))
 
         actions = tk.Frame(page, bg=page["bg"]); actions.pack(fill="x", pady=(0, 7))
         self._button(actions, "Refresh", self._refresh_fleet).pack(side="left")
+        self._button(actions, 'Stop fleet', self._stop_fleet).pack(side='left', padx=5)
         self._button(actions, "Apply checkbox reviews", self._apply_fleet_reviews, True).pack(side="left", padx=7)
         self._button(actions, "Older", lambda: self._change_fleet_page(1)).pack(side="right", padx=3)
         self._button(actions, "Newer", lambda: self._change_fleet_page(-1)).pack(side="right", padx=3)
@@ -341,20 +363,68 @@ class BountyDashboard(tk.Frame):
         self.fleet_canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         self._refresh_fleet()
+        previous = self.fleet_store.latest_campaign()
+        self._fleet_campaign_id = previous['id'] if previous else ''
+        self._sync_fleet_progress()
+        if previous and previous['state'] == 'running':
+            self._fleet_active = True
+            self.fleet_run.configure(state='disabled')
+            self.after(150, self._poll_fleet)
+
+    def _stop_fleet(self):
+        self.fleet_store.request_stop('operator request from POC Fleet')
+        self.fleet_status.configure(text='Stop requested; waiting for active workers to exit.')
+
+    def _sync_fleet_progress(self):
+        previous = self.fleet_store.latest_campaign()
+        if not previous or (self._fleet_campaign_id and previous['id'] != self._fleet_campaign_id):
+            return False
+        counts = previous['jobs']
+        total = sum(counts.values())
+        finished = sum(counts.get(key, 0) for key in ('complete', 'duplicate', 'no_finding', 'failed'))
+        self.fleet_progress.configure(text=(f"{previous['config'].get('task_label') or 'Fleet'} · "
+            f"{finished}/{total} finished · {counts.get('leased', 0)} active · {counts.get('queued', 0)} queued · "
+            f"{counts.get('no_finding', 0)} no supported finding · {counts.get('complete', 0)} unverified candidates · "
+            f"{counts.get('failed', 0)} failed · {previous['state']}"))
+        return previous['state'] == 'stopped'
 
     def _fleet_mode_changed(self, mode):
         if mode in MODE_CAPACITY:
             self.fleet_workers.set(str(MODE_CAPACITY[mode]))
 
     def _fleet_config(self):
+        api = self.fleet_transport.get() == 'OpenAI API'
         return FleetConfig(
             models=tuple(item.strip() for item in self.fleet_model.get().split(",") if item.strip()),
             workers=int(self.fleet_workers.get()), duration_seconds=int(self.fleet_seconds.get()),
             budget_usd=float(self.fleet_budget.get()), max_output_tokens=1200,
-            input_usd_per_million=float(self.fleet_input_price.get()),
-            output_usd_per_million=float(self.fleet_output_price.get()),
+            input_usd_per_million=float(self.fleet_input_price.get()) if api else 0,
+            output_usd_per_million=float(self.fleet_output_price.get()) if api else 0,
             swarm_mode=self.fleet_mode.get(), pause_policy=self.fleet_pause_policy.get(),
+            repository_path=self.fleet_repository.get().strip(),
+            billing_mode='api' if api else 'codex_plan',
+            task_label=self._fleet_task_label, task_objective=self.fleet_objective.get(),
+            request_interval_seconds=5 if api else 0.1,
         ).validate()
+
+    def _current_fleet_task(self):
+        context = self.task_context_provider() if self.task_context_provider else {}
+        context = dict(context or {})
+        selection = self.engagement_tree.selection()
+        engagements = self.store.list('engagements')
+        selected = next((row for row in engagements if selection and row['id'] == selection[0]), None)
+        if selected is None and len(engagements) == 1:
+            selected = engagements[0]
+        if selected:
+            context = {'label': selected['program'],
+                       'objective': selected['program'] + '\n' + (selected.get('summary') or '')}
+        return {'label': str(context.get('label') or 'Active source review')[:500],
+                'objective': str(context.get('objective') or 'Review the selected repository for supported High/Critical security defects.')[:6000]}
+
+    def _choose_fleet_repository(self):
+        path = filedialog.askdirectory(parent=self, title='Repository for the active task')
+        if path:
+            self.fleet_repository.set(path)
 
     def _start_fleet(self):
         from secure_store import load_api_key
@@ -362,6 +432,12 @@ class BountyDashboard(tk.Frame):
             return
         try:
             config = self._fleet_config()
+            if not config.task_objective:
+                raise ValueError('Enter the active task objective before starting workers.')
+            from secure_store import set_app_setting
+            set_app_setting('fleet.repository_path', config.repository_path)
+            runtime = SwarmRuntime.load()
+            admitted = min(config.workers, runtime.admitted_parallelism())
             control = self.fleet_store.control_status()
             remaining = control["cooldown_until"] - time.time()
             if remaining > 0:
@@ -375,14 +451,15 @@ class BountyDashboard(tk.Frame):
                 if not api_key:
                     raise ValueError("Save an OpenAI API key in Settings first.")
             else:
-                CodexCLIProvider(cwd=Path(__file__).resolve().parent).close()
-            campaign = self.fleet_store.create_campaign(config, jobs=400)
+                CodexCLIProvider(cwd=Path(config.repository_path) if config.repository_path else Path(__file__).resolve().parent).close()
+            campaign = self.fleet_store.create_campaign(config, jobs=config.workers)
         except Exception as exc:
             messagebox.showerror("POC Fleet setup", str(exc), parent=self)
             return
         self._fleet_active = True
+        self._fleet_campaign_id = campaign
         self.fleet_run.configure(state="disabled")
-        self.fleet_status.configure(text=f"RUNNING · {campaign} · generation only", fg=self.colors["mint"])
+        self.fleet_status.configure(text=f"RUNNING · {config.workers} workers · {admitted} processes · generation only", fg=self.colors["mint"])
 
         def worker():
             provider = None
@@ -392,11 +469,12 @@ class BountyDashboard(tk.Frame):
                         api_key, cyber_access_program=config.cyber_access_program
                     )
                 else:
-                    provider = CodexCLIProvider(cwd=Path(__file__).resolve().parent)
+                    provider = CodexCLIProvider(cwd=Path(config.repository_path) if config.repository_path else Path(__file__).resolve().parent,
+                                                timeout_seconds=180)
                 result = FleetRunner(
                     self.fleet_store, provider,
                     emit=lambda job, kind, delta: self._fleet_queue.put((kind, job, delta)),
-                    parallelism=(8 if transport == "Codex CLI" else config.workers),
+                    parallelism=admitted,
                 ).run(campaign, config)
                 self._fleet_queue.put(("done", campaign, result))
             except Exception as exc:
@@ -408,6 +486,8 @@ class BountyDashboard(tk.Frame):
         self.after(150, self._poll_fleet)
 
     def _poll_fleet(self):
+        if not self.winfo_exists():
+            return
         terminal = False
         try:
             while True:
@@ -416,17 +496,30 @@ class BountyDashboard(tk.Frame):
                     self.fleet_status.configure(text=f"RUNNING · last event {kind} · {identity}")
                     self._refresh_fleet()
                 elif kind == "done":
+                    cost = (f"reserved ≤ ${payload['reserved_usd_upper_bound']:.4f}" if
+                            payload.get('api_cost_estimate_available', True) else 'Codex plan usage · API cost N/A')
+                    counts = payload.get('job_counts', {})
                     self.fleet_status.configure(
-                        text=(f"STOPPED · {payload['candidate_count']} unique · "
-                              f"reserved ≤ ${payload['reserved_usd_upper_bound']:.4f} · "
+                        text=(f"STOPPED · {payload['candidate_count']} unverified candidates · "
+                              f"{counts.get('no_finding', 0)} no finding · {counts.get('failed', 0)} failed · {cost} · "
+                              f"memory errors {payload.get('memory_errors', 0)} · "
                               f"{payload['stop_reason']}"), fg=self.colors["cyan"])
                     terminal = True
                     self._refresh_fleet()
+                elif kind == "memory_error":
+                    self.fleet_status.configure(text='SHARED MEMORY ERROR · ' + str(payload)[:200],
+                                                fg=self.colors['red'])
+                elif kind == "worker_error":
+                    self.fleet_status.configure(text="RUNNING · worker failed · " + str(payload)[:200],
+                                                fg=self.colors["red"])
+                elif kind == 'no_finding':
+                    self.fleet_status.configure(text='RUNNING · worker finished with no supported finding · ' + identity)
                 elif kind == "error":
                     self.fleet_status.configure(text="FAILED · " + str(payload)[:300], fg=self.colors["red"])
                     terminal = True
         except queue.Empty:
             pass
+        terminal = self._sync_fleet_progress() or terminal
         if terminal:
             self._fleet_active = False
             self.fleet_run.configure(state="normal")
@@ -490,6 +583,11 @@ class BountyDashboard(tk.Frame):
             return
         if selected == "Memory Surface" and not self._memory_loaded and not self._memory_busy:
             self.after(50, self.search_memory)
+        if selected == 'POC Fleet' and not self._fleet_active:
+            context = self._current_fleet_task()
+            if context['label'] != self._fleet_task_label:
+                self._fleet_task_label = context['label']
+                self.fleet_objective.set(context['objective'])
 
     def _memory_suggestion(self, query):
         self.memory_query.set(query)

@@ -115,7 +115,7 @@ class SecureVault:
         if not media_type or len(media_type) > 120 or any(ord(c) < 32 for c in media_type):
             raise SecureStoreError("Vault media type has an invalid format.")
         nonce, ciphertext = encrypt_secret(value, aad=self._aad(key))
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute(
                 "INSERT INTO vault_records(record_key,nonce,ciphertext,media_type) VALUES(?,?,?,?) "
                 "ON CONFLICT(record_key) DO UPDATE SET nonce=excluded.nonce, "
@@ -127,7 +127,7 @@ class SecureVault:
         key = self._key(record_key)
         if not self.path.exists():
             return None
-        with self._read_connect() as db:
+        with closing(self._read_connect()) as db:
             row = db.execute(
                 "SELECT nonce,ciphertext FROM vault_records WHERE record_key=?", (key,)
             ).fetchone()
@@ -136,14 +136,14 @@ class SecureVault:
     def delete(self, record_key: str) -> None:
         key = self._key(record_key)
         if self.path.exists():
-            with self._connect() as db:
+            with closing(self._connect()) as db, db:
                 db.execute("DELETE FROM vault_records WHERE record_key=?", (key,))
 
     def exists(self, record_key: str) -> bool:
         key = self._key(record_key)
         if not self.path.exists():
             return False
-        with self._read_connect() as db:
+        with closing(self._read_connect()) as db:
             return db.execute(
                 "SELECT 1 FROM vault_records WHERE record_key=?", (key,)
             ).fetchone() is not None
@@ -153,7 +153,7 @@ class SecureVault:
         key = self._key(prefix)
         if not self.path.exists():
             return []
-        with self._read_connect() as db:
+        with closing(self._read_connect()) as db:
             return [row[0] for row in db.execute(
                 "SELECT record_key FROM vault_records WHERE substr(record_key,1,?)=? "
                 "ORDER BY record_key", (len(key), key)
@@ -183,7 +183,7 @@ class SecureVault:
 
     def get_setting(self, setting_key: str, default: str | None = None) -> str | None:
         key = self._setting_key(setting_key)
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             row = db.execute(
                 "SELECT setting_value FROM app_settings WHERE setting_key=?", (key,)
             ).fetchone()
@@ -199,7 +199,7 @@ class SecureVault:
             return
         if len(value) > 4096 or "\x00" in value or any(ord(char) < 32 for char in value):
             raise SecureStoreError("Application setting value has an invalid format.")
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute(
                 "INSERT INTO app_settings(setting_key,setting_value) VALUES(?,?) "
                 "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,"
@@ -208,7 +208,7 @@ class SecureVault:
             )
 
     def list_settings(self) -> dict[str, str]:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             return {
                 str(key): str(value)
                 for key, value in db.execute(

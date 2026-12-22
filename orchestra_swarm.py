@@ -286,6 +286,8 @@ def branch_descriptor(ordinal: int, capacity: int) -> dict[str, Any]:
     """Return a stable 8-cell/16-lane branch identity for up to 128 workers."""
     index = _bounded_int(ordinal, 0, 999_999, 0)
     width = _bounded_int(capacity, 1, 128, 1)
+    # Jobs beyond the first wave reuse the same logical worker identities.
+    index %= width
     # The controller is the root; workers are data-plane branches.  A 128-lane
     # fleet therefore has eight cells of sixteen without recursive model chatter.
     cell_count = min(8, max(1, math.ceil(width / 16)))
