@@ -9,9 +9,189 @@ from swarm_runtime import SwarmRuntime
 from swarm_memory import SharedAgentMemory
 from agent_context import codex_exec_command
 from orchestra_swarm import branch_descriptor
+import os
+import subprocess
+import json
+
+
+def source_fixture(directory):
+    root = Path(directory) / 'source'
+    root.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_CONFIG')}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+    def git(*args):
+        return subprocess.check_output(['git', '-c', 'core.hooksPath=' + os.devnull,
+            '-c', 'user.name=Synthetic Test', '-c', 'user.email=synthetic@example.invalid',
+            '-c', 'commit.gpgsign=false', '-C', str(root), *args], env=env, stderr=subprocess.DEVNULL)
+    git('init', '--template=')
+    for relative in ('api/route.py', 'service/worker.py', 'service/guard.py'):
+        path = root / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('allowed = True\n')
+    git('add', '.')
+    git('commit', '-m', 'Synthetic source fixture')
+    return root, git
 
 
 class CoordinationTests(unittest.TestCase):
+    def test_balanced_assignments_cover_all_paths_without_repetition(self):
+        from fleet_repository import assignments
+        paths = [f'api/route_{index}.py' for index in range(137)] + [f'service/worker_{index}.py' for index in range(48)]
+        parts = assignments('/unused', 77, paths=paths)
+        assigned = [path for part in parts for path in part['starting_paths']]
+        self.assertEqual(set(assigned), set(paths))
+        self.assertEqual(len(assigned), len(paths))
+        self.assertTrue(all(part['starting_paths'] for part in parts))
+        self.assertLessEqual(max(len(p['starting_paths']) for p in parts)-min(len(p['starting_paths']) for p in parts), 3)
+        filtered = assignments('/unused', 3, paths=paths, scopes=('api',))
+        self.assertTrue(all(path.startswith('api/') for part in filtered for path in part['starting_paths']))
+        self.assertEqual(parts, assignments('/unused', 77, paths=paths))
+        self.assertNotEqual(parts, assignments('/unused', 77, paths=paths, seed=1))
+
+    def test_scope_and_source_revision_checks(self):
+        from fleet_review import normalize_scope, tracked_sources, source_identity, assert_source, SourceChanged
+        with tempfile.TemporaryDirectory() as directory:
+            root, git = source_fixture(directory)
+            self.assertEqual(normalize_scope(root, ('api',)), ('api',))
+            self.assertEqual(tracked_sources(root, ('api',)), ['api/route.py'])
+            for scope in ('../outside', '/etc', '.git'):
+                with self.assertRaises((ValueError, OSError)):
+                    normalize_scope(root, (scope,))
+            with self.assertRaises(ValueError):
+                tracked_sources(root, ('missing',))
+            expected = source_identity(root)
+            (root / 'api/route.py').write_text('allowed = False\n')
+            with self.assertRaises(SourceChanged):
+                assert_source(root, expected)
+            git('add', '.')
+            git('commit', '-m', 'Changed synthetic source')
+            with self.assertRaises(SourceChanged):
+                assert_source(root, expected)
+
+    def test_conservative_read_observations_exclude_patterns_and_external_paths(self):
+        from fleet_review import read_paths
+        with tempfile.TemporaryDirectory() as directory:
+            root, git = source_fixture(directory)
+            self.assertEqual(read_paths("sed -n '1,4p' api/route.py", root), ['api/route.py'])
+            self.assertEqual(read_paths("/bin/bash -lc 'cat service/guard.py'", root), ['service/guard.py'])
+            self.assertEqual(read_paths('rg -n allowed api/route.py', root), ['api/route.py'])
+            self.assertEqual(read_paths('rg -n api/route.py', root), [])
+            self.assertEqual(read_paths('rg --files api', root), [])
+            self.assertEqual(read_paths('rg -g api/route.py allowed .', root), [])
+            self.assertEqual(read_paths('cat /etc/passwd', root), [])
+            self.assertEqual(read_paths('cat api/route.py ; false', root), [])
+            self.assertEqual(read_paths('python3 -c "print(1)"', root), [])
+
+    def test_review_ledger_keeps_private_text_out_of_plaintext_index(self):
+        from fleet_review import ReviewLedger
+        with tempfile.TemporaryDirectory() as directory:
+            marker = 'SYNTHETIC_REVIEW_CONTENT_f83d'
+            ledger = ReviewLedger(Path(directory), 'synthetic-review')
+            ledger.save_manifest({'eligible_paths': ['source.py']})
+            ledger.save('job', {'status': 'no_finding', 'summary': marker,
+                               'observed_paths': ['source.py'], 'reported_paths': ['source.py']})
+            self.assertEqual(ledger.manifest()['eligible_paths'], ['source.py'])
+            self.assertEqual(ledger.summary(['source.py'])['observed_eligible_paths'], 1)
+            self.assertEqual(ledger.records()[0]['summary'], marker)
+            for path in Path(directory).rglob('*'):
+                if path.is_file(): self.assertNotIn(marker.encode(), path.read_bytes())
+
+    def test_repository_review_records_actual_and_reported_paths_separately(self):
+        from poc_fleet import FleetConfig, FleetRunner, FleetStore
+        from fleet_review import ReviewLedger
+        class OfflineProvider:
+            def generate(self, **kwargs):
+                kwargs['observe']({'command': 'cat api/route.py', 'exit_code': 0})
+                return {'status': 'no_finding', 'summary': 'Synthetic control checked',
+                        'reviewed_paths': ['service/guard.py']}, 12, 7
+        with tempfile.TemporaryDirectory() as directory:
+            root, git = source_fixture(directory)
+            store = FleetStore(Path(directory) / 'fleet.sqlite3')
+            config = FleetConfig(models=('offline-test',), workers=1, duration_seconds=30,
+                repository_path=str(root), billing_mode='codex_plan', task_objective='Review synthetic code').validate()
+            campaign = store.create_campaign(config, jobs=1)
+            result = FleetRunner(store, OfflineProvider(), parallelism=1).run(campaign, config)
+            self.assertEqual(result['job_counts'], {'no_finding': 1})
+            record = ReviewLedger(Path(directory), campaign).records()[0]
+            self.assertEqual(record['observed_paths'], ['api/route.py'])
+            self.assertEqual(record['reported_paths'], ['service/guard.py'])
+            self.assertEqual(record['input_tokens'], 12)
+            self.assertEqual(result['review_ledger']['eligible_paths'], 3)
+            memory = SharedAgentMemory(Path(directory), campaign)
+            self.assertEqual(memory.table.count_rows(), 1)
+
+    def test_source_review_rejects_transport_without_local_file_tools(self):
+        from poc_fleet import FleetConfig
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = source_fixture(directory)
+            with self.assertRaisesRegex(ValueError, 'requires Codex CLI'):
+                FleetConfig(models=('offline-test',), repository_path=str(root),
+                            billing_mode='api', input_usd_per_million=1,
+                            output_usd_per_million=1).validate()
+
+    def test_oversized_assignment_hints_are_explicit_and_do_not_mutate_manifest(self):
+        from fleet_repository import _bounded_packet
+        paths = [f'component/{index}/' + 'a' * 160 + '.py' for index in range(400)]
+        assignment = {'starting_paths': paths, 'directories': ['component']}
+        packet = json.loads(_bounded_packet({'assignment': assignment}))
+        rendered = packet['assignment']
+        self.assertEqual(len(paths), 400)
+        self.assertEqual(assignment['starting_paths'], paths)
+        self.assertEqual(rendered['assigned_path_count'], 400)
+        self.assertGreater(rendered['unshown_path_count'], 0)
+        self.assertEqual(len(rendered['starting_paths']) + rendered['unshown_path_count'], 400)
+        self.assertLess(len(json.dumps(packet)), 28000)
+
+    def test_repository_empty_review_is_inconclusive_not_a_negative_finding(self):
+        from poc_fleet import FleetConfig, FleetRunner, FleetStore
+        class OfflineProvider:
+            def generate(self, **kwargs):
+                return {'status': 'no_finding', 'summary': 'Could not inspect source'}, 1, 1
+        with tempfile.TemporaryDirectory() as directory:
+            root, git = source_fixture(directory)
+            store = FleetStore(Path(directory) / 'fleet.sqlite3')
+            config = FleetConfig(models=('offline-test',), workers=1, duration_seconds=30,
+                repository_path=str(root), billing_mode='codex_plan', task_objective='Review synthetic code').validate()
+            campaign = store.create_campaign(config, jobs=1)
+            result = FleetRunner(store, OfflineProvider()).run(campaign, config)
+            self.assertEqual(result['job_counts'], {'inconclusive': 1})
+
+    def test_source_drift_holds_the_result_and_stops_admission(self):
+        from poc_fleet import FleetConfig, FleetRunner, FleetStore
+        with tempfile.TemporaryDirectory() as directory:
+            root, git = source_fixture(directory)
+            class OfflineProvider:
+                def generate(self, **kwargs):
+                    (root / 'api/route.py').write_text('changed = True\n')
+                    return {'status': 'no_finding', 'summary': 'Synthetic result', 'reviewed_paths': ['api/route.py']}, 1, 1
+            store = FleetStore(Path(directory) / 'fleet.sqlite3')
+            config = FleetConfig(models=('offline-test',), workers=1, duration_seconds=30,
+                repository_path=str(root), billing_mode='codex_plan', task_objective='Review synthetic code').validate()
+            campaign = store.create_campaign(config, jobs=2)
+            result = FleetRunner(store, OfflineProvider()).run(campaign, config)
+            self.assertEqual(result['stop_reason'], 'source changed')
+            self.assertEqual(result['job_counts'], {'inconclusive': 1, 'queued': 1})
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX subprocess fixture')
+    def test_cli_drains_stderr_and_reports_command_metadata_without_source_output(self):
+        from poc_fleet import CodexCLIProvider
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / 'fake-codex'
+            events = [
+                {'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'cat source.py',
+                    'exit_code': 0, 'aggregated_output': 'SYNTHETIC_SOURCE_NOT_A_RECEIPT'}},
+                {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': json.dumps({'status': 'no_finding'})}},
+                {'type': 'turn.completed', 'usage': {'input_tokens': 12, 'output_tokens': 7}}]
+            fake.write_text('#!/usr/bin/env python3\nimport sys,json\nsys.stdin.read()\nsys.stderr.write("x"*150000)\nsys.stderr.flush()\n'
+                            + 'events='+repr(events)+'\nfor event in events: print(json.dumps(event),flush=True)\n')
+            fake.chmod(0o700)
+            observed = []
+            provider = CodexCLIProvider(executable=str(fake), cwd=Path(directory))
+            document, input_tokens, output_tokens = provider.generate(model='offline-test', prompt='Synthetic',
+                max_output_tokens=128, emit=lambda _: None, observe=observed.append)
+            self.assertEqual(document['status'], 'no_finding')
+            self.assertEqual((input_tokens, output_tokens), (12, 7))
+            self.assertEqual(observed, [{'command': 'cat source.py', 'exit_code': 0}])
     def test_only_one_campaign_can_run_and_history_survives_reopening(self):
         from poc_fleet import FleetConfig, FleetStore
         with tempfile.TemporaryDirectory() as directory:

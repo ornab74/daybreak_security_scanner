@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -210,7 +211,7 @@ class BountyStore:
         self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.data_dir / "bounty-workspace.sqlite3"
         self.lance_path = self.data_dir / "bounty-memory.lancedb"
-        with sqlite3.connect(self.db_path, timeout=20) as db:
+        with closing(sqlite3.connect(self.db_path, timeout=20)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA trusted_schema=OFF")
             db.executescript(SCHEMA)
@@ -262,12 +263,12 @@ class BountyStore:
         db.execute("INSERT INTO events(at,kind,ref_id,detail) VALUES(?,?,?,?)", (_now(), kind, ref_id, _safe(detail, 2000)))
 
     def revision(self) -> int:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             row = db.execute("SELECT value FROM meta WHERE key='revision'").fetchone()
         return int(row[0]) if row else 0
 
     def stats(self) -> dict[str, Any]:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             counts = {table: db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                       for table in ("engagements", "scopes", "runs", "reports", "memories")}
             counts["revision"] = self.revision()
@@ -283,7 +284,7 @@ class BountyStore:
         eid, at = engagement_id or _id("eng"), _now()
         values = (eid, _safe(platform, 80) or "manual", _safe(program, 500), _safe(handle, 200),
                   _safe(status, 80), _safe(summary), _safe(rules_url, 2000), at, at)
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("""INSERT INTO engagements VALUES(?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET platform=excluded.platform,program=excluded.program,
                 handle=excluded.handle,status=excluded.status,summary=excluded.summary,
@@ -322,7 +323,7 @@ class BountyStore:
         return eid
 
     def _touch_engagement_intake(self, engagement_id: str, repository_url: str, rules_url: str) -> None:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             self._touch(db, "repository_engagement", engagement_id, f"repo={repository_url}; rules={rules_url}")
 
     def add_scope(self, engagement_id: str, asset_type: str, asset: str, *, in_scope: bool = True,
@@ -331,7 +332,7 @@ class BountyStore:
         sid, at = scope_id or _id("scope"), _now()
         if not _safe(asset, 2000).strip():
             raise ValueError("Scope asset is required.")
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             if not db.execute("SELECT 1 FROM engagements WHERE id=?", (engagement_id,)).fetchone():
                 raise ValueError("Unknown engagement.")
             db.execute("""INSERT INTO scopes
@@ -354,7 +355,7 @@ class BountyStore:
                 status: str = "planned", summary: str = "", receipt_path: str = "",
                 run_id: str | None = None) -> str:
         rid, at = run_id or _id("run"), _now()
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("""INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET engagement_id=excluded.engagement_id,name=excluded.name,
                 target=excluded.target,engine=excluded.engine,status=excluded.status,summary=excluded.summary,
@@ -373,7 +374,7 @@ class BountyStore:
                    response_state: str = "unknown",
                    report_id: str | None = None) -> str:
         rid, at = report_id or _id("report"), _now()
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("""INSERT INTO reports
                 (id,engagement_id,platform,title,severity,status,external_id,body,report_path,
                  lifecycle,opened_at,closed_at,last_activity_at,last_reporter_activity_at,
@@ -406,7 +407,7 @@ class BountyStore:
             return self.add_report(title, engagement_id=engagement_id, platform=platform,
                                    severity=severity, status=status, external_id=external_id, body=body)
         at = _now()
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             updated = db.execute(
                 "UPDATE reports SET title=?,platform=?,severity=?,status=?,external_id=?,body=?,updated_at=? "
                 "WHERE id=?",
@@ -430,7 +431,7 @@ class BountyStore:
         if not external_id:
             raise ValueError("Platform report ID is required for a stable sync identity.")
         at = _now()
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("""INSERT INTO reports
                 (id,platform,title,severity,status,external_id,body,lifecycle,opened_at,closed_at,
                  last_activity_at,last_reporter_activity_at,last_program_activity_at,waiting_on,
@@ -458,13 +459,13 @@ class BountyStore:
         if table not in {"engagements", "scopes", "runs", "reports", "memories", "events"}:
             raise ValueError("Unsupported table.")
         order = "id DESC" if table == "events" else "updated_at DESC"
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             return self._rows(db.execute(f"SELECT * FROM {table} ORDER BY {order} LIMIT ?", (min(max(limit, 1), 5000),)))
 
     def get(self, table: str, record_id: str) -> dict[str, Any] | None:
         if table not in {"engagements", "scopes", "runs", "reports", "memories"}:
             raise ValueError("Unsupported table.")
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             row = db.execute(f"SELECT * FROM {table} WHERE id=?", (record_id,)).fetchone()
         return dict(row) if row else None
 
@@ -475,7 +476,7 @@ class BountyStore:
         color = chroma(kind + "\n" + title + "\n" + text)
         tag_json = json.dumps(sorted({_safe(tag, 80) for tag in tags if _safe(tag, 80)}))
         content_hash = hashlib.sha256((title.strip().casefold() + "\n" + text.strip()).encode()).hexdigest()
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.execute("""INSERT INTO memories
                 (id,kind,ref_id,title,text,tags,chroma,content_hash,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?)
@@ -493,11 +494,11 @@ class BountyStore:
         return None
 
     def rebuild_index(self) -> int:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             return int(db.execute("SELECT COUNT(*) FROM memories").fetchone()[0])
 
     def memory_overview(self) -> dict[str, Any]:
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             kinds = {row[0]: row[1] for row in db.execute(
                 "SELECT kind,COUNT(*) FROM memories GROUP BY kind ORDER BY COUNT(*) DESC"
             )}
@@ -534,7 +535,7 @@ class BountyStore:
         words = list(dict.fromkeys(token.casefold() for token in TOKEN_RE.findall(query)))[:24]
         if not words:
             return []
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             all_rows = [dict(row) for row in db.execute("SELECT * FROM memories")]
         query_vector = embed(query)
         scored: list[SearchHit] = []
@@ -599,7 +600,7 @@ class BountyStore:
                 break
         if selected_ids:
             placeholders = ",".join("?" for _ in selected_ids)
-            with self._connect() as db:
+            with closing(self._connect()) as db, db:
                 db.execute(
                     f"UPDATE memories SET access_count=access_count+1,last_accessed_at=? "
                     f"WHERE id IN ({placeholders})",

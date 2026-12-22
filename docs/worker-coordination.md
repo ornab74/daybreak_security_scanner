@@ -63,11 +63,35 @@ source paths in the selected checkout; no product-specific directory map or
 KVM guide is injected into a repository task. Source path assignments and the
 repository revision are captured before workers start.
 
+Source review requires the CLI transport, a clean tracked checkout, and the
+captured commit. Up to sixteen relative source scopes limit the inventory.
+Balanced deterministic assignments retain every eligible file in an encrypted
+manifest; a pass seed rotates group order and file chunks. Prompt size limits
+report the number of unshown hints instead of silently dropping assignments.
+The inventory excludes common dependency, documentation and test directories,
+unsupported extensions, and source files larger than 1 MiB.
+
+Revision and tracked cleanliness checks run before and after each provider
+request. Detected drift stops new admission and holds affected results as
+inconclusive. These checks do not freeze the filesystem, inspect untracked
+files, or detect a modification reverted between checks.
+
+Encrypted per-job receipts separate model-reported file paths from paths
+observed in successful, conservatively parsed simple read commands. The latter
+are command observations, not proof that all bytes were read or understood.
+Shell pipelines and ambiguous commands are deliberately not counted. Receipts
+also retain bounded summaries, unresolved questions, source revision and token
+usage. The GUI's **Review receipts** opens the local records. Source command
+output is not copied into these receipts. Negative results enter the same
+campaign-scoped untrusted peer memory as candidate hypotheses.
+
 Workers may report `no_finding`. That result completes a job without creating a
 candidate. Claimed repository candidates must name an existing in-repository
 source line, provide evidence, and claim High/Critical severity. They remain
 unverified and require independent validation and duplicate review. Job leases
 outlast the campaign to prevent a slower worker from being assigned twice.
+Workers may also report `inconclusive`; a purported negative result without any
+reported or observed file path is held in this state automatically.
 
 The fleet page displays persisted finished, active, queued, no-finding, candidate,
 and failure counts. Reopening the page reconnects to an active campaign or shows
@@ -89,6 +113,9 @@ stable branch identities across 400 jobs. This is an offline coordination check,
 not 77 model agents or a vulnerability assessment. A recoverable worker error
 keeps Run disabled until the campaign's terminal event arrives. The process
 limit shown at launch is the limit passed to the runner.
+Additional regressions cover balanced 77-way assignments, path scope escapes,
+source drift, receipt encryption, reported versus observed paths, missing review
+evidence, negative peer memory, and concurrent draining of verbose CLI stderr.
 Completed job queues report `jobs exhausted`; a rejected cost reservation reports
 `budget ceiling`, including when the budget prevents the first request.
 

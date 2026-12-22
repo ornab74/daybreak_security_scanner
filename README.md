@@ -1379,6 +1379,9 @@ python3 main.py --studio --poc-fleet
 3. Set an exact model, logical worker count, transport, and elapsed-time ceiling.
    Saving settings does not start a run. Starting the GUI fleet queues one job
    per worker, up to 128 jobs; 77 is a supported worker count.
+   Use **Source focus** to select up to sixteen repository-relative paths and
+   **Pass seed** to rotate deterministic assignments between bounded passes.
+   Source review requires Codex CLI; the API adapter has no local file tools.
 4. Read the active, queued, finished, no-finding, candidate, and failure counts.
    **Stop fleet** requests cancellation. Reopening the page reconnects to the
    active campaign or displays its persisted result counts.
@@ -1395,13 +1398,20 @@ python3 main.py --studio --poc-fleet
 | Duration | At most one hour; the GUI default is 30 minutes |
 | Codex CLI | Uses the signed-in CLI and its ChatGPT plan; API dollar estimates are unavailable for plan usage |
 | OpenAI API | Requires verified input/output prices, per-request dollar reservations, and a campaign budget of at most $20 |
-| Shared memory | Campaign-scoped encrypted peer hypotheses, opaque identifiers and keyed 192-dimensional vectors in LanceDB; peer agreement remains unverified |
+| Shared memory | Campaign-scoped encrypted peer hypotheses and negative results, opaque identifiers and keyed 192-dimensional vectors in LanceDB; peer agreement remains unverified |
+| Source integrity | Clean tracked checkout and fixed commit required; drift checks before and after each request stop admission and hold affected results as inconclusive |
+| Review receipts | Encrypted assignment manifest, token counts, unresolved questions, model-reported paths and separately observed simple-read command paths; inspect with **Review receipts** |
 | Admission integrity | A transaction prevents overlapping running campaigns; leases outlast the campaign to avoid reassigning a slow job |
 | Publication | Code/docs/tests pass the public-path guard; credentials, databases, receipts and runtime workspaces stay local |
 
 The task snapshot is not a filesystem snapshot. Keep the target checkout stable
 during a run. Read-only CLI execution and prompt instructions do not replace
 separate operating-system, tool, network, and repository-access controls.
+Observed command paths establish neither complete file reads nor semantic
+coverage. Untracked files and changes reverted between checks are outside the
+tracked-source drift checks. An insufficient review is `inconclusive`, rather
+than a negative security finding. Assignments retain all eligible paths in the
+encrypted manifest; oversized prompt hints explicitly report omitted paths.
 
 **Observed run, 22 December 2026:** a GitLab source-review campaign completed 77
 real jobs with 77 model attempts, zero worker failures, and zero supported
@@ -1935,6 +1945,24 @@ No candidate survived to that stage. Existing SQLite connection ResourceWarnings
 during some regression runs; the tests passed, but those warnings remain a
 maintenance issue rather than evidence of resource-leak freedom.
 
+**Implementation follow-up, 22 December 2026.** Scoped balanced assignments,
+tracked-source drift checks, encrypted review receipts and campaign-local
+negative-result sharing were subsequently added. The expanded 35-test suite
+passed, as did another offline 77-job GUI check. Bounty workspace connections
+now close explicitly; the latest suite emitted no connection ResourceWarnings,
+which does not establish universal resource-leak freedom.
+
+A second real 77-job GitLab pass focused on AI, CI and bulk imports at the same
+revision. All 77 attempts returned no supported finding, with zero worker
+failures, in 314.401 seconds of campaign wall time. Its manifest contained 767
+eligible files. Receipts recorded 63 distinct conservative command paths, of
+which 34 belonged to that inventory, and 1,062 model-reported paths including
+related callers outside it. These sets have different provenance. The command
+parser intentionally misses complex shell reads; neither count establishes
+semantic coverage. There was no supported High/Critical candidate, executed
+PoC, or novelty determination. This follow-up is an operational observation,
+with no controlled evidence that the changes improve vulnerability discovery.
+
 #### 6. Existing experimental agenda
 
 The fifteen directions in [EXPERIMENTS.md](EXPERIMENTS.md) remain proposals.
@@ -1967,9 +1995,10 @@ evaluation with deployment context and held-out observations.
 
 #### 7. Additional proposals and falsifiable experiments
 
-These additions are research proposals, not implemented features or proven
-improvements. Their novelty relative to external literature has not been
-established.
+These additions describe research proposals and their evaluation criteria.
+A and B now have partial implementations noted below; the remaining directions
+are proposals. Their effectiveness and novelty relative to external literature
+have not been established.
 
 **A. Observed-coverage contracts.** Record bounded tool-observation receipts for
 actual source reads, separate from assigned path hints and model-reported
@@ -1985,11 +2014,15 @@ This would measure file observation, not path completeness or security coverage.
 An empty eligible-file set should produce “unavailable,” not perfect coverage.
 Test it against instrumented fixture repositories. Reject the proposal if
 reported coverage diverges from the instrumented reads or increases sensitive
-data exposure. Actual read-receipt coverage is not currently implemented.
+data exposure. The follow-up implements conservative successful-command path
+observations and keeps model-reported paths separate. It does not instrument
+every read or establish complete file coverage; the proposed instrumented
+comparison remains future work.
 
-**B. A revision-aware negative-result ledger.** Shared agent memory currently
-publishes accepted hypotheses; no-finding summaries remain in job/event
-records. A future controller could retrieve scoped negative results with
+**B. A revision-aware negative-result ledger.** The follow-up publishes bounded
+no-finding summaries and paths to campaign-local peer memory and stores revision
+and unresolved questions in encrypted receipts. A future controller could
+retrieve negative results across campaigns with
 the checked revision, inspected guard and unresolved questions attached.
 Evaluate repeated-work reduction and the ability to reconsider a changed
 guard. Prior negative results must not suppress investigation after relevant
