@@ -85,6 +85,11 @@ class BountyDashboard(tk.Frame):
                 self.after_cancel(self._poll)
             except tk.TclError:
                 pass
+        if getattr(self, '_fleet_poll', None) is not None:
+            try:
+                self.after_cancel(self._fleet_poll)
+            except tk.TclError:
+                pass
         super().destroy()
 
     def _label(self, parent, text, size=12, color=None, bold=False, **kwargs):
@@ -179,8 +184,9 @@ class BountyDashboard(tk.Frame):
         self.sandbox_candidate = tk.StringVar(value='Active GUI task')
         candidates = self.fleet_store.recent_candidates(limit=80)
         self._sandbox_candidates = {row['id']: json.loads(row['document_json']) for row in candidates}
-        ttk.Combobox(page, textvariable=self.sandbox_candidate,
-                     values=['Active GUI task', *self._sandbox_candidates], state='readonly').pack(fill='x', pady=5)
+        self._sandbox_candidate_combo = ttk.Combobox(page, textvariable=self.sandbox_candidate,
+                     values=['Active GUI task', *self._sandbox_candidates], state='readonly')
+        self._sandbox_candidate_combo.pack(fill='x', pady=5)
         from secure_store import SecureVault
         self._sandbox_vault = SecureVault(self.fleet_store.path.parent / 'daybreak-vault.sqlite3')
         saved = tk.Frame(page, bg=self.colors['bg']); saved.pack(fill='x')
@@ -195,18 +201,73 @@ class BountyDashboard(tk.Frame):
         self._button(buttons, 'Generate task prompt', self._sandbox_show_prompt).pack(side='left', padx=4)
         self._button(buttons, 'Propose tests (Codex CLI)', self._sandbox_propose).pack(side='left', padx=4)
         self._button(buttons, 'Run reviewed plan', self._sandbox_run, True).pack(side='left', padx=4)
-        self._button(buttons, 'Stop', self._sandbox_stop).pack(side='left', padx=4)
+        self._sandbox_stop_button = self._button(buttons, 'Stop', self._sandbox_stop)
+        self._sandbox_stop_button.pack(side='left', padx=4)
         self._button(buttons, 'View last receipt', self._sandbox_view_receipt).pack(side='left', padx=4)
         self.sandbox_status = self._label(page, 'Idle', 10, self.colors['cyan'])
         self.sandbox_status.pack(anchor='w')
-        self.sandbox_plan = tk.Text(page, height=11, wrap='none', bg=self.colors['deep'], fg=self.colors['fg'],
-                                    insertbackground=self.colors['mint'], undo=True)
-        self.sandbox_plan.pack(fill='both', expand=True, pady=5)
-        self.sandbox_output = tk.Text(page, height=8, wrap='word', bg=self.colors['deep'], fg=self.colors['muted'])
-        self.sandbox_output.pack(fill='both', expand=True)
+        self.sandbox_plan = self._sandbox_text(page, height=11, wrap='none', undo=True)
+        self.sandbox_output = self._sandbox_text(page, height=8, wrap='word')
+        self.sandbox_output.configure(state='disabled')
         self._sandbox_busy = False; self._sandbox_cancel = threading.Event(); self._sandbox_runner = None
-        self.sandbox_output.insert('end', 'Select a clean checkout in POC Fleet. Choose a backend and prepare or select a rootfs. '
+        self._sandbox_control_states = {}
+        def remember_controls(widget):
+            for child in widget.winfo_children():
+                if child.winfo_class() in {'Button', 'Entry', 'TCombobox', 'Text'}:
+                    self._sandbox_control_states[child] = str(child.cget('state'))
+                remember_controls(child)
+        remember_controls(page)
+        self._sandbox_set_busy(False)
+        self._sandbox_render_output('Select a clean checkout in POC Fleet. Choose a backend and prepare or select a rootfs. '
                                    'AWS and DigitalOcean use existing trusted SSH hosts; no resources are provisioned.\n')
+
+    def _sandbox_text(self, page, **options):
+        frame = tk.Frame(page, bg=self.colors['bg']); frame.pack(fill='both', expand=True, pady=5)
+        text = tk.Text(frame, bg=self.colors['deep'], fg=self.colors['fg'],
+                       insertbackground=self.colors['mint'], **options)
+        vertical = ttk.Scrollbar(frame, orient='vertical', command=text.yview)
+        text.configure(yscrollcommand=vertical.set)
+        vertical.pack(side='right', fill='y')
+        if options.get('wrap') == 'none':
+            horizontal = ttk.Scrollbar(frame, orient='horizontal', command=text.xview)
+            text.configure(xscrollcommand=horizontal.set)
+            horizontal.pack(side='bottom', fill='x')
+        text.pack(side='left', fill='both', expand=True)
+        return text
+
+    def _sandbox_render_output(self, text):
+        self.sandbox_output.configure(state='normal')
+        try:
+            self.sandbox_output.delete('1.0', 'end'); self.sandbox_output.insert('end', text)
+        finally:
+            self.sandbox_output.configure(state='disabled')
+
+    def _sandbox_set_busy(self, busy):
+        self._sandbox_busy = busy
+        for widget, state in self._sandbox_control_states.items():
+            widget.configure(state='disabled' if busy else state)
+        self._sandbox_stop_button.configure(state='normal' if busy else 'disabled')
+
+    def _sandbox_available(self):
+        if self._sandbox_busy:
+            self.notify('Wait for the current sandbox operation or stop it.')
+            return False
+        return True
+
+    def _sandbox_refresh_choices(self):
+        rows = self.fleet_store.recent_candidates(limit=80)
+        self._sandbox_candidates = {row['id']: json.loads(row['document_json']) for row in rows}
+        selected = self.sandbox_candidate.get()
+        if selected != 'Active GUI task' and selected not in self._sandbox_candidates:
+            try:
+                self._sandbox_candidates[selected] = self.fleet_store.focus_candidate(selected)['document']
+            except KeyError:
+                # Keep the missing selection visible; prompting must report it.
+                pass
+        values = ['Active GUI task', *self._sandbox_candidates]
+        if selected not in values: values.append(selected)
+        self._sandbox_candidate_combo.configure(values=values)
+        self._sandbox_saved_combo.configure(values=self._sandbox_vault.list_keys('sandbox/plan/'))
 
     def _sandbox_context(self):
         from sandbox_surface import surface_context
@@ -215,6 +276,7 @@ class BountyDashboard(tk.Frame):
         return context
 
     def _sandbox_save(self):
+        if not self._sandbox_available(): return
         from sandbox_surface import SandboxPlan
         import uuid
         try:
@@ -228,28 +290,32 @@ class BountyDashboard(tk.Frame):
             self.notify(str(exc))
 
     def _sandbox_load(self):
+        if not self._sandbox_available(): return
         try:
             key = self.sandbox_saved.get()
             if not key.startswith('sandbox/plan/'):
                 return self.notify('Choose a saved local plan first.')
             data = json.loads(self._sandbox_vault.get(key))
+            if not isinstance(data, dict) or not isinstance(data.get('repository'), str):
+                raise ValueError('Saved plan is missing its repository.')
+            if data['repository'] != self.fleet_repository.get():
+                self.fleet_repository.set(data['repository']); self.fleet_scope.set('')
             self.sandbox_backend.set(data.get('backend', 'local_gvisor'))
             self.sandbox_rootfs.set(data.get('rootfs', ''))
             self.sandbox_image.set(data.get('image', ''))
             self.sandbox_ssh.set(data.get('ssh_host', ''))
             self.sandbox_plan.delete('1.0', 'end'); self.sandbox_plan.insert('end', json.dumps(data, indent=2))
-            self.sandbox_output.delete('1.0', 'end')
-            self.sandbox_output.insert('end', 'Saved plan loaded, not executed. Review its code and runtime limits before running.\n')
+            self._sandbox_render_output('Saved plan loaded, not executed. Review its code and runtime limits before running.\n')
         except Exception as exc:
             self.notify(str(exc))
 
     def _sandbox_action(self, label, function):
         if self._sandbox_busy:
             return self.notify('Wait for the current sandbox operation or stop it.')
-        self._sandbox_busy = True; self._sandbox_cancel.clear()
+        self._sandbox_set_busy(True); self._sandbox_cancel.clear()
         self._sandbox_started = time.monotonic(); self._sandbox_operation = label
         self.sandbox_status.configure(text=label + ' · running')
-        self.sandbox_output.delete('1.0', 'end'); self.sandbox_output.insert('end', label + ' ...\n')
+        self._sandbox_render_output(label + ' ...\n')
         def worker():
             try:
                 value = function()
@@ -282,21 +348,24 @@ class BountyDashboard(tk.Frame):
             'rootfs': str(destination)})
 
     def _sandbox_build_plan(self):
+        if not self._sandbox_available(): return
         try:
             context = self._sandbox_context()
-            rootfs = self.sandbox_rootfs.get().strip()
-            executable = '/usr/bin/python3'
+            backend = self.sandbox_backend.get()
+            rootfs = self.sandbox_rootfs.get().strip() if backend == 'local_gvisor' else ''
+            executable = '/bin/sh'
             if rootfs and (Path(rootfs) / '.daybreak-rootfs.json').is_file():
                 manifest = json.loads((Path(rootfs) / '.daybreak-rootfs.json').read_text())
                 executable = manifest.get('executable', '/bin/sh')
             argv = [executable, '-I', '-S', '-c', "print('Runtime probe only; application controls still required')"] if 'python' in Path(executable).name else [executable, '-c', "printf 'Runtime probe only; application controls still required\\n'"]
-            plan = {'backend': self.sandbox_backend.get(), 'repository': context['repository'],
+            plan = {'backend': backend, 'repository': context['repository'],
                     'revision': context['revision'], 'rootfs': rootfs, 'image': self.sandbox_image.get().strip(),
-                    'ssh_host': self.sandbox_ssh.get().strip(), 'seconds': 300, 'memory_mb': 4096,
+                    'ssh_host': self.sandbox_ssh.get().strip() if backend in {'aws_docker','digitalocean_docker'} else '',
+                    'seconds': 300, 'memory_mb': 4096,
                     'test_kind': 'synthetic', 'allow_cgroup_free': False,
                     'cases': [{'name': 'preflight', 'argv': argv}]}
             self.sandbox_plan.delete('1.0', 'end'); self.sandbox_plan.insert('end', json.dumps(plan, indent=2))
-            self.sandbox_output.delete('1.0', 'end'); self.sandbox_output.insert('end',
+            self._sandbox_render_output(
                 'This is an unexecuted runtime probe. Replace it with reviewed original-application controls. '
                 'Cgroup-free mode must be declared explicitly and has no hard memory ceiling.\n')
         except Exception as exc:
@@ -304,16 +373,22 @@ class BountyDashboard(tk.Frame):
 
     def _sandbox_prompt(self):
         from sandbox_surface import test_prompt
-        return test_prompt(self._sandbox_context(), self._sandbox_candidates.get(self.sandbox_candidate.get()))
+        self._sandbox_refresh_choices()
+        selected = self.sandbox_candidate.get()
+        if selected != 'Active GUI task' and selected not in self._sandbox_candidates:
+            raise ValueError('The selected candidate is unavailable. Choose an existing candidate or Active GUI task.')
+        return test_prompt(self._sandbox_context(), self._sandbox_candidates.get(selected))
 
     def _sandbox_show_prompt(self):
+        if not self._sandbox_available(): return
         try:
             prompt = self._sandbox_prompt()
-            self.sandbox_output.delete('1.0', 'end'); self.sandbox_output.insert('end', prompt)
+            self._sandbox_render_output(prompt)
         except Exception as exc:
             self.notify(str(exc))
 
     def _sandbox_propose(self):
+        if not self._sandbox_available(): return
         try:
             prompt = self._sandbox_prompt(); repository = Path(self.fleet_repository.get().strip())
             model = self.fleet_model.get().strip()
@@ -342,20 +417,24 @@ class BountyDashboard(tk.Frame):
         self._sandbox_action('Execute reviewed sandbox plan', lambda: runner.run(plan))
 
     def _sandbox_stop(self):
+        if not self._sandbox_busy: return
         self._sandbox_cancel.set()
+        self.sandbox_status.configure(text=self._sandbox_operation + ' · stopping…')
         if self._sandbox_runner is not None:
             self._sandbox_runner.cancel.set()
 
     def _sandbox_view_receipt(self):
         if self._sandbox_busy:
             return self.notify('Wait for the current operation or stop it before opening a receipt.')
-        from secure_store import get_app_setting
-        key = get_app_setting('sandbox.last_receipt', '')
-        raw = self._sandbox_vault.get(key) if key.startswith('sandbox/run/') else None
-        if raw is None:
-            return self.notify('No completed sandbox receipt has been selected yet.')
-        self.sandbox_output.delete('1.0', 'end')
-        self.sandbox_output.insert('end', json.dumps(json.loads(raw), indent=2))
+        try:
+            from secure_store import get_app_setting
+            key = get_app_setting('sandbox.last_receipt', '')
+            raw = self._sandbox_vault.get(key) if key.startswith('sandbox/run/') else None
+            if raw is None:
+                return self.notify('No completed sandbox receipt has been selected yet.')
+            self._sandbox_render_output(json.dumps(json.loads(raw), indent=2))
+        except Exception as exc:
+            self.notify('Could not open the sandbox receipt: ' + str(exc)[:300])
 
     @staticmethod
     def _clear_tree(tree):
@@ -477,8 +556,12 @@ class BountyDashboard(tk.Frame):
         page = self.pages["POC Fleet"]
         self.fleet_store = FleetStore(self.store.data_dir / "poc-fleet.sqlite3")
         self._fleet_active = False
+        self._fleet_worker_thread = None
+        self._fleet_poll = None
+        self._fleet_terminal_summary = ''
         self._fleet_queue = queue.Queue()
         self._fleet_checks = {}
+        self._fleet_review_edits = {}
         self._fleet_page = 0
         self._fleet_page_size = 40
         setup = self._card(page, 11); setup.pack(fill="x", pady=(0, 9))
@@ -592,7 +675,7 @@ class BountyDashboard(tk.Frame):
         if previous and previous['state'] == 'running':
             self._fleet_active = True
             self.fleet_run.configure(state='disabled')
-            self.after(150, self._poll_fleet)
+            self._schedule_fleet_poll()
 
     def _stop_fleet(self):
         self.fleet_store.request_stop('operator request from POC Fleet')
@@ -634,7 +717,12 @@ class BountyDashboard(tk.Frame):
             f"{counts.get('no_finding', 0)} no supported finding · {counts.get('inconclusive', 0)} inconclusive · "
             f"{counts.get('complete', 0)} unverified candidates · "
             f"{counts.get('failed', 0)} failed · {previous['state']}"))
-        return previous['state'] in {'stopped', 'failed'}
+        terminal = previous['state'] in {'stopped', 'failed'}
+        if terminal and self._fleet_terminal_summary != previous['id']:
+            self.fleet_status.configure(text=(f"{previous['state'].upper()} · "
+                f"{counts.get('complete', 0)} unverified candidates · {counts.get('no_finding', 0)} no finding · "
+                f"{counts.get('failed', 0)} failed · {previous['stop_reason']}"))
+        return terminal
 
     def _show_review_gaps(self):
         if not self._fleet_campaign_id:
@@ -757,6 +845,7 @@ class BountyDashboard(tk.Frame):
             return
         self._fleet_active = True
         self._fleet_campaign_id = campaign
+        self._fleet_terminal_summary = ''
         self.fleet_run.configure(state="disabled")
         self.fleet_status.configure(text=f"RUNNING · {config.workers} workers · {admitted} processes · generation only", fg=self.colors["mint"])
 
@@ -782,10 +871,17 @@ class BountyDashboard(tk.Frame):
             finally:
                 if provider is not None:
                     provider.close()
-        threading.Thread(target=worker, daemon=True, name="daybreak-poc-fleet").start()
-        self.after(150, self._poll_fleet)
+        self._fleet_worker_thread = threading.Thread(target=worker, daemon=True, name="daybreak-poc-fleet")
+        self._fleet_worker_thread.start()
+        self._schedule_fleet_poll()
+
+    def _schedule_fleet_poll(self):
+        if self._fleet_poll is not None:
+            self.after_cancel(self._fleet_poll)
+        self._fleet_poll = self.after(150, self._poll_fleet)
 
     def _poll_fleet(self):
+        self._fleet_poll = None
         if not self.winfo_exists():
             return
         terminal = False
@@ -796,6 +892,7 @@ class BountyDashboard(tk.Frame):
                     self.fleet_status.configure(text=f"RUNNING · last event {kind} · {identity}")
                     self._refresh_fleet()
                 elif kind == "done":
+                    self._fleet_terminal_summary = identity
                     cost = (f"reserved ≤ ${payload['reserved_usd_upper_bound']:.4f}" if
                             payload.get('api_cost_estimate_available', True) else 'Codex plan usage · API cost N/A')
                     counts = payload.get('job_counts', {})
@@ -818,16 +915,21 @@ class BountyDashboard(tk.Frame):
                 elif kind == 'inconclusive':
                     self.fleet_status.configure(text='RUNNING · incomplete review held · ' + identity)
                 elif kind == "error":
+                    self._fleet_terminal_summary = identity
                     self.fleet_status.configure(text="FAILED · " + str(payload)[:300], fg=self.colors["red"])
                     terminal = True
         except queue.Empty:
             pass
         terminal = self._sync_fleet_progress() or terminal
-        if terminal:
+        worker = self._fleet_worker_thread
+        # The backend can finish before the worker queues its final summary.
+        # Wait until that worker exits and all of its queued UI events drain.
+        drained = worker is None or (not worker.is_alive() and self._fleet_queue.empty())
+        if terminal and drained:
             self._fleet_active = False
             self.fleet_run.configure(state="normal")
         elif self.winfo_exists():
-            self.after(150, self._poll_fleet)
+            self._schedule_fleet_poll()
 
     def _change_fleet_page(self, direction):
         total = self.fleet_store.candidate_count()
@@ -836,6 +938,7 @@ class BountyDashboard(tk.Frame):
         self._refresh_fleet()
 
     def _refresh_fleet(self):
+        self._collect_fleet_review_edits()
         for child in self.fleet_rows.winfo_children():
             child.destroy()
         self._fleet_checks = {}
@@ -855,8 +958,9 @@ class BountyDashboard(tk.Frame):
             card.pack(fill="x", padx=3, pady=3)
             self._label(card, row['title'], 11, bold=True, wraplength=820).pack(anchor='w', pady=(0, 5))
             actions = tk.Frame(card, bg=card['bg']); actions.pack(fill='x')
-            selected = tk.BooleanVar(value=row["review_state"] == "approved")
-            self._fleet_checks[row["id"]] = (selected, selected.get())
+            original = row['review_state'] == 'approved'
+            selected = tk.BooleanVar(value=self._fleet_review_edits.get(row['id'], original))
+            self._fleet_checks[row["id"]] = (selected, original)
             tk.Checkbutton(actions, text="APPROVE", variable=selected, bg=card["bg"], fg=self.colors["mint"],
                            selectcolor=self.colors["panel"], activebackground=card["bg"],
                            activeforeground=self.colors["mint"]).pack(side="left")
@@ -916,13 +1020,30 @@ class BountyDashboard(tk.Frame):
         self._refresh_fleet()
 
     def _apply_fleet_reviews(self):
-        changed = 0
+        self._collect_fleet_review_edits()
+        changed = 0; failures = []
+        for candidate_id, approved in list(self._fleet_review_edits.items()):
+            try:
+                self.fleet_store.review(candidate_id, approved)
+            except Exception as exc:
+                failures.append(str(exc)[:200])
+                continue
+            self._fleet_review_edits.pop(candidate_id)
+            if candidate_id in self._fleet_checks:
+                selected, _ = self._fleet_checks[candidate_id]
+                self._fleet_checks[candidate_id] = (selected, approved)
+            changed += 1
+        self.notify(f"Saved {changed} individual POC review changes; no POC was executed")
+        if failures:
+            self.notify(f'{len(failures)} review changes remain unsaved: ' + failures[0])
+        self._refresh_fleet()
+
+    def _collect_fleet_review_edits(self):
         for candidate_id, (selected, original) in self._fleet_checks.items():
             if selected.get() != original:
-                self.fleet_store.review(candidate_id, selected.get())
-                changed += 1
-        self.notify(f"Saved {changed} individual POC review changes; no POC was executed")
-        self._refresh_fleet()
+                self._fleet_review_edits[candidate_id] = selected.get()
+            else:
+                self._fleet_review_edits.pop(candidate_id, None)
 
     def _on_tab_changed(self, _event=None):
         try:
@@ -936,6 +1057,11 @@ class BountyDashboard(tk.Frame):
             if context['label'] != self._fleet_task_label:
                 self._fleet_task_label = context['label']
                 self.fleet_objective.set(context['objective'])
+        if selected == 'Test Sandbox' and not self._sandbox_busy:
+            try:
+                self._sandbox_refresh_choices()
+            except Exception as exc:
+                self.notify('Could not refresh sandbox choices: ' + str(exc)[:300])
 
     def _memory_suggestion(self, query):
         self.memory_query.set(query)
@@ -972,7 +1098,8 @@ class BountyDashboard(tk.Frame):
         try:
             self._drain_events()
             if self._sandbox_busy:
-                self.sandbox_status.configure(text=f'{self._sandbox_operation} · {int(time.monotonic()-self._sandbox_started)}s elapsed')
+                state = 'stopping' if self._sandbox_cancel.is_set() else 'running'
+                self.sandbox_status.configure(text=f'{self._sandbox_operation} · {state} · {int(time.monotonic()-self._sandbox_started)}s elapsed')
             if self.store.revision() != self._revision:
                 self.refresh()
         finally:
@@ -987,19 +1114,23 @@ class BountyDashboard(tk.Frame):
                 return
             kind, payload = event[0], event[1]
             if kind == 'sandbox_result':
-                self._sandbox_busy = False
+                self._sandbox_set_busy(False); self._sandbox_runner = None
                 result = payload.get('result') or {}
                 self.sandbox_status.configure(text=payload['operation'] + ' · ' +
                     (result.get('verdict', 'complete') if isinstance(result, dict) else 'complete')
                     if not payload.get('error') else 'Operation failed')
-                if isinstance(result, dict) and result.get('schema') == 'daybreak.sandbox-run.v1':
+                # Display the completed operation even if saving a preference
+                # fails. A failed preference must not discard later UI events.
+                self._sandbox_render_output(json.dumps(payload, indent=2))
+                try:
                     from secure_store import set_app_setting
-                    set_app_setting('sandbox.last_receipt', 'sandbox/run/' + result['id'])
-                if isinstance(result, dict) and result.get('rootfs'):
-                    from secure_store import set_app_setting
-                    self.sandbox_rootfs.set(result['rootfs']); set_app_setting('sandbox.rootfs', result['rootfs'])
-                self.sandbox_output.delete('1.0', 'end')
-                self.sandbox_output.insert('end', json.dumps(payload, indent=2))
+                    if isinstance(result, dict) and result.get('schema') == 'daybreak.sandbox-run.v1':
+                        set_app_setting('sandbox.last_receipt', 'sandbox/run/' + result['id'])
+                    if isinstance(result, dict) and result.get('rootfs'):
+                        self.sandbox_rootfs.set(result['rootfs'])
+                        set_app_setting('sandbox.rootfs', result['rootfs'])
+                except Exception as exc:
+                    self.notify('Result displayed; could not save sandbox preference: ' + str(exc)[:300])
                 continue
             if kind == "memory_result":
                 self._render_memory(payload)
@@ -1031,13 +1162,18 @@ class BountyDashboard(tk.Frame):
         self._clear_tree(self.events_tree)
         for row in self.store.list("events", limit=40):
             self.events_tree.insert("", "end", values=(row["at"], row["kind"], row["detail"]))
+        engagement_selection = self.engagement_tree.selection()
         self._clear_tree(self.engagement_tree)
         for row in self.store.list("engagements"):
             self.engagement_tree.insert("", "end", iid=row["id"], values=(row["platform"], row["program"], row["handle"], row["status"]))
+        self._restore_tree_selection(self.engagement_tree, engagement_selection)
         self.refresh_scopes()
+        run_selection = self.run_tree.selection()
         self._clear_tree(self.run_tree)
         for row in self.store.list("runs"):
             self.run_tree.insert("", "end", iid=row["id"], values=(row["name"], row["target"], row["engine"], row["status"], row["receipt_path"]))
+        self._restore_tree_selection(self.run_tree, run_selection)
+        report_selection = self.report_tree.selection()
         self._clear_tree(self.report_tree)
         for row in self.store.list("reports"):
             self.report_tree.insert("", "end", iid=row["id"], values=(
@@ -1046,12 +1182,14 @@ class BountyDashboard(tk.Frame):
                 lifecycle_age(row), row["waiting_on"], row["response_state"],
                 row["last_activity_at"] or "unknown",
             ))
+        self._restore_tree_selection(self.report_tree, report_selection)
 
     def _selected_engagement(self):
         selection = self.engagement_tree.selection()
         return selection[0] if selection else ""
 
     def refresh_scopes(self):
+        selection = self.scope_tree.selection()
         self._clear_tree(self.scope_tree)
         engagement = self._selected_engagement()
         for row in self.store.list("scopes"):
@@ -1059,6 +1197,14 @@ class BountyDashboard(tk.Frame):
                 continue
             bounty = "—" if row.get("bounty_eligible") is None else "YES" if row["bounty_eligible"] else "NO"
             self.scope_tree.insert("", "end", iid=row["id"], values=("IN" if row["in_scope"] else "OUT", bounty, row["asset_type"], row["asset"], row["max_severity"], row["source"]))
+        self._restore_tree_selection(self.scope_tree, selection)
+
+    @staticmethod
+    def _restore_tree_selection(tree, selection):
+        remaining = tuple(item for item in selection if tree.exists(item))
+        if remaining:
+            tree.selection_set(remaining)
+            tree.focus(remaining[0])
 
     def add_engagement(self):
         platform = simpledialog.askstring("New engagement", "Platform (HackerOne, Bugcrowd, or other)", parent=self)

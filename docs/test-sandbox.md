@@ -49,6 +49,13 @@ not executed on the host.
 5. Use **Save reviewed plan** and **Load saved plan** for encrypted local plans.
    **Run reviewed plan** executes the displayed plan. **Stop** requests cancellation.
 
+Loading a saved plan selects its repository for task prompts and clears source
+scopes from a different repository. During an operation the plan and setup
+controls are locked; **Stop** stays available and shows a stopping state until
+the worker finishes. Output and receipts are read-only, with scrollbars for
+long plans and results. Candidate choices refresh when you open this tab or
+generate a prompt.
+
 Plans declare a backend, checkout and commit, guest command argument arrays,
 case names, test kind and execution limits. `source_paths` optionally selects
 up to 64 tracked files or directories. `inputs` supplies bounded text files at

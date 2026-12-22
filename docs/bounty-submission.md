@@ -39,6 +39,18 @@ artifacts; intake keeps scope verification pending and bounty eligibility unknow
 
 The GUI polls the store revision every 2.5 seconds, so CLI changes appear on the
 BountySubmission page without restarting Daybreak.
+Refreshes preserve the selected engagement, its scope filter, and selected
+reports and runs. Fleet checkbox changes remain pending across refreshes and
+pages until **Apply checkbox reviews** is selected; browsing or voting does not
+apply those changes.
+
+Offline GUI regression checks use synthetic data and never start a model or
+target test. With the project environment activated, an isolated
+`DAYBREAK_DATA_DIR`, and a working display, run:
+
+```bash
+python -m unittest -v gui_regression
+```
 
 `export-library` returns a `vault:bounty-reports:<artifact_id>` reference.
 Report drafts and Atlas bridges also remain in the local encrypted vault until
