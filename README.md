@@ -1418,12 +1418,27 @@ setting a new source focus, incrementing the pass seed, and adding bounded path
 hints. Missing records do not establish unread code or a vulnerability. Prior
 worker questions are displayed as unverified text and are not instructions.
 
-**Observed run, 22 December 2026:** a GitLab source-review campaign completed 77
-real jobs with 77 model attempts, zero worker failures, and zero supported
-High/Critical candidates. Elapsed campaign time was 320.8 seconds. This is an
-operational observation from one bounded source pass, not a detection benchmark
-or a claim that GitLab is free of vulnerabilities. The technical paper below
-separates this run from synthetic tests and proposed experiments.
+To run a repository review:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -r requirements.txt
+export DAYBREAK_DATA_DIR="$HOME/.local/share/daybreak"
+python3 main.py --studio --poc-fleet
+```
+
+Use a desktop session with Tk available. In **POC Fleet**, select your clean
+local checkout, enter the review objective and optional source focus, choose
+**Codex CLI** with a signed-in CLI, and set **Workers** to `77` if desired.
+Check the model and time limit, then click **Generate ideas** to start.
+Logical workers are queued jobs; the displayed admission limit controls how
+many CLI processes run concurrently. Use **Stop fleet** to cancel,
+**Review receipts** to inspect local evidence records, and **Gaps / next pass**
+to prepare a follow-up. Preparing a follow-up does not start model requests.
+
+Keep reports, candidate details, credentials, databases, screenshots and run
+receipts in your local runtime or encrypted vault, outside the public checkout.
 
 ```bash
 DAYBREAK_DATA_DIR=/path/to/local/runtime python3 -m unittest -v \
@@ -1619,11 +1634,10 @@ For a stronger production system, add repository-aware symbol/call-graph context
 
 ### Daybreak: task-specific security-review fleets with explicit evidence gates
 
-**Document type:** technical design and evaluation note, not a peer-reviewed
-publication. **Date:** 22 December 2026. **Implementation baseline:**
-[commit 1e0b474](https://github.com/ornab74/daybreak_security_scanner/commit/1e0b4749c9837339596fe37342a47bf0d3456a57).
-Implementation descriptions, conceptual equations, measured observations, and
-unimplemented proposals are identified separately below. No claim of worldwide
+**Document type:** technical design and evaluation methodology, not a
+peer-reviewed publication. **Date:** 22 December 2026.
+Implementation descriptions, conceptual equations, and unimplemented proposals
+are identified separately below. No claim of worldwide
 novelty, complete vulnerability coverage, quantum speedup, or detection accuracy
 is established by this note.
 
@@ -1636,9 +1650,8 @@ visualization, bounded agent concurrency, encrypted records, and publication
 controls. The agent fleet derives each worker's prompt from the current GUI
 task and repository rather than a fixed research subject. Scheduling and
 similarity heuristics allocate attention; they cannot establish vulnerability
-truth. A 77-job source-review run demonstrates operational completion with no
-supported High/Critical candidate. Synthetic regressions exercise coordination
-and failure handling separately. We describe the implemented mechanisms,
+truth. Synthetic regressions exercise coordination and failure handling
+separately from source review. We describe the implemented mechanisms,
 explicit limits, a consolidated feature and idea inventory, and falsifiable
 experiments for future work.
 
@@ -1912,61 +1925,34 @@ it cannot grant reproduction, novelty, authorization, or final human approval.
 A no-finding response is a valid completed job, not proof that all possible
 defects were examined.
 
-#### 5. Evaluation: observations versus benchmarks
+#### 5. Evaluation methodology
 
-The following observations concern the implementation baseline above. Private
-database files, keys, campaign identifiers and receipts are not embedded here.
-The operational receipt remains in the local encrypted vault.
+Evaluate coordination, GUI behavior and detection quality separately. Keep
+repository assessments, finding reports and operational receipts local.
 
-| Evaluation | Configuration | Observed result | What it establishes |
-| --- | --- | --- | --- |
-| Deterministic regressions | Coordination and Orchestra suites, synthetic inputs | 25 tests passed | Tested contracts held in the selected runtime; not detector precision or recall |
-| Offline GUI campaign | 77 jobs, four concurrent workers, synthetic provider, one deliberate provider failure | 77 provider calls; one accepted synthetic candidate, 75 duplicate results, one handled failure | GUI lifecycle, duplicate handling and terminal-state behavior; no real vulnerability |
-| Real source-review campaign | GitLab revision 23770f0923c3612d921852d1c1010c0695ca376a; gpt-6-sol; Codex CLI; 77 jobs; adaptive admission up to ten processes | 77 model attempts; 77 no-finding results; zero worker failures; zero supported High/Critical candidates; 320.8 seconds elapsed | Bounded operational completion at one repository revision |
-| Publication checks | Indexed source/docs/tests and outgoing content; separate credential/runtime checks | Checks passed for the published change | No checked credential/database artifact was detected; not a universal secret-detection guarantee |
+| Evaluation | Suggested method | Interpretation |
+| --- | --- | --- |
+| Deterministic regressions | Run the coordination and Orchestra suites with synthetic inputs | Checks software contracts; does not measure detector precision or recall |
+| Offline GUI lifecycle | Use a synthetic provider and deliberately inject failure and duplicate responses | Checks progress, cancellation, deduplication and terminal-state behavior |
+| Source-review quality | Use an authorized, versioned corpus with known positive and negative cases | Measure validated findings, missed cases and reviewer effort |
+| Publication checks | Run the public-path guard and review staged source/docs/tests | Keep credentials, databases, reports and runtime artifacts outside Git |
 
-The observed operational completion rate for the real run is:
-
-$$
-\widehat{\lambda}=
-\frac{N_{\mathrm{terminal}}}{\Delta t}
-=\frac{77}{320.8}
-\approx0.240\ \mathrm{jobs/second}.
-$$
-
-This rate measures job completion, not security insight. No serial baseline,
-randomized comparison, repeated-run confidence interval, independent coverage
-audit, false-positive rate, or recall estimate was measured. In particular:
+Operational completion rate can be measured as:
 
 $$
-N_{\mathrm{supported}}=0
-\quad\not\Rightarrow\quad
-N_{\mathrm{vulnerabilities}}=0.
+\widehat{\lambda}=\frac{N_{\mathrm{terminal}}}{\Delta t}.
 $$
 
-The run was configured for source-only review. No executed reproduction,
-independent coverage audit, or candidate duplicate determination was recorded.
-No candidate survived to that stage. Existing SQLite connection ResourceWarnings appeared
-during some regression runs; the tests passed, but those warnings remain a
-maintenance issue rather than evidence of resource-leak freedom.
+This measures job completion rather than security insight. Detection claims
+require independent validation, defined coverage, repeatable controls and an
+explicit severity rubric. File-path observations and model-reported paths have
+different provenance; neither establishes semantic coverage. Compare against a
+serial baseline and report uncertainty before claiming an improvement.
 
-**Implementation follow-up, 22 December 2026.** Scoped balanced assignments,
-tracked-source drift checks, encrypted review receipts and campaign-local
-negative-result sharing were subsequently added. The expanded 35-test suite
-passed, as did another offline 77-job GUI check. Bounty workspace connections
-now close explicitly; the latest suite emitted no connection ResourceWarnings,
-which does not establish universal resource-leak freedom.
-
-A second real 77-job GitLab pass focused on AI, CI and bulk imports at the same
-revision. All 77 attempts returned no supported finding, with zero worker
-failures, in 314.401 seconds of campaign wall time. Its manifest contained 767
-eligible files. Receipts recorded 63 distinct conservative command paths, of
-which 34 belonged to that inventory, and 1,062 model-reported paths including
-related callers outside it. These sets have different provenance. The command
-parser intentionally misses complex shell reads; neither count establishes
-semantic coverage. There was no supported High/Critical candidate, executed
-PoC, or novelty determination. This follow-up is an operational observation,
-with no controlled evidence that the changes improve vulnerability discovery.
+Current coordination mechanisms include scoped balanced assignments,
+tracked-source drift checks, encrypted review receipts, campaign-local
+negative-result sharing and revision-bound follow-up planning. Their existence
+does not by itself demonstrate increased vulnerability discovery.
 
 #### 6. Existing experimental agenda
 
@@ -2092,8 +2078,8 @@ clear explanation of what the feature does not establish.
 
 #### 8. Reproducibility and limits
 
-Use the tested baseline for the reported observations. Install its dependencies,
-choose a writable local runtime directory, and run:
+Install the project dependencies, choose a writable local runtime directory,
+and run:
 
 ~~~bash
 export DAYBREAK_DATA_DIR=/path/to/local/runtime
@@ -2102,11 +2088,11 @@ python3 main.py --studio --poc-fleet
 python3 public_repo_guard.py
 ~~~
 
-The documented observations used the installed GUI virtual environment with
-Python 3.13 on the selected Linux computer. Running the deterministic suites
-does not make model requests. Repeating the real campaign requires the same
-source revision, explicit authorization, provider/model access and recorded
-settings, and still does not guarantee the same model output.
+Running the deterministic suites does not make model requests. A source-review
+campaign requires an authorized local checkout, provider/model access and
+explicit model, worker and time settings. Repeating a configuration does not
+guarantee identical model output. Keep private assessments and receipts in
+the local runtime directory.
 
 Important remaining limits include incomplete source coverage, instruction
 injection, model and role correlation, feature-hash approximation, mutable
@@ -2119,10 +2105,10 @@ resolve these limits by itself.
 #### 9. Conclusion
 
 Daybreak provides a concrete environment for organizing security evidence and
-bounded review work. Its tested fleet can follow the active GUI task, complete
-77 real jobs, preserve negative outcomes and keep model claims unverified.
-The available observations support those operational statements, not a claim
-of superior vulnerability discovery. The research agenda therefore centers on
+bounded review work. The fleet follows the active GUI task, queues bounded
+jobs, preserves negative outcomes and keeps model claims unverified. These
+mechanisms do not establish superior vulnerability discovery. The research
+agenda therefore centers on
 measurable coverage, stronger provenance, honest resource accounting and
 independently evaluated application-control fixtures.
 
