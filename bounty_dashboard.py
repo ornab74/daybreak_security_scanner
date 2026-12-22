@@ -643,18 +643,63 @@ class BountyDashboard(tk.Frame):
             card = tk.Frame(self.fleet_rows, bg=self.colors["deep"], padx=8, pady=7,
                             highlightbackground=self.colors["edge"], highlightthickness=1)
             card.pack(fill="x", padx=3, pady=3)
+            self._label(card, row['title'], 11, bold=True, wraplength=820).pack(anchor='w', pady=(0, 5))
+            actions = tk.Frame(card, bg=card['bg']); actions.pack(fill='x')
             selected = tk.BooleanVar(value=row["review_state"] == "approved")
             self._fleet_checks[row["id"]] = (selected, selected.get())
-            tk.Checkbutton(card, text="APPROVE", variable=selected, bg=card["bg"], fg=self.colors["mint"],
+            tk.Checkbutton(actions, text="APPROVE", variable=selected, bg=card["bg"], fg=self.colors["mint"],
                            selectcolor=self.colors["panel"], activebackground=card["bg"],
                            activeforeground=self.colors["mint"]).pack(side="left")
-            self._label(card, row["title"], 11, bold=True, wraplength=600).pack(side="left", padx=8)
-            self._button(card, "Thumbs up", lambda cid=row["id"]: self._vote_fleet(cid, 1)).pack(side="right")
-            self._button(card, "Thumbs down", lambda cid=row["id"]: self._vote_fleet(cid, -1)).pack(side="right", padx=5)
+            self._button(actions, 'Inspect evidence', lambda record=dict(row): self._inspect_fleet(record)).pack(side='left', padx=8)
+            self._button(actions, "Thumbs up", lambda cid=row["id"]: self._vote_fleet(cid, 1)).pack(side="right")
+            self._button(actions, "Thumbs down", lambda cid=row["id"]: self._vote_fleet(cid, -1)).pack(side="right", padx=5)
             review_label = ("previously approved · review again" if row["review_state"] == "needs_reapproval"
                             and row.get("prior_state") == "approved" else row["review_state"])
-            self._label(card, f"similarity {row['nearest_score']:.2f} · {review_label} · rating {row['rating']}",
+            self._label(actions, f"similarity {row['nearest_score']:.2f} · {review_label} · rating {row['rating']}",
                         9, self.colors["muted"]).pack(side="right", padx=8)
+
+    def _inspect_fleet(self, record):
+        try:
+            document = json.loads(record['document_json'])
+        except (KeyError, TypeError, ValueError):
+            return self.notify('The saved candidate document is unavailable or invalid.')
+        window = tk.Toplevel(self); window.title('Fleet candidate · source evidence')
+        window.geometry('1000x650'); window.configure(bg=self.colors['bg'])
+        self._label(window, 'Candidate evidence · model claims require independent validation',
+                    12, self.colors['orange'], True).pack(anchor='w', padx=12, pady=12)
+        self._button(window, 'Prepare local report draft', lambda: self._report_builder({
+            'title': document.get('title', record.get('title', 'Source-review candidate')),
+            'severity': 'Unknown', 'status': 'draft',
+            'body': self._candidate_draft_body(document),
+        })).pack(anchor='w', padx=12, pady=(0, 8))
+        frame = tk.Frame(window, bg=self.colors['bg']); frame.pack(fill='both', expand=True, padx=12, pady=(0, 12))
+        view = tk.Text(frame, wrap='word', bg=self.colors['deep'], fg=self.colors['fg'])
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=view.yview)
+        view.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y'); view.pack(side='left', fill='both', expand=True)
+        view.insert('end', json.dumps({'id': record.get('id'), 'review_state': record.get('review_state'),
+                                     'execution_state': record.get('execution_state'), 'document': document}, indent=2))
+        view.configure(state='disabled')
+        return window
+
+    @staticmethod
+    def _candidate_draft_body(document):
+        sections = [
+            ('Validation status', 'Unverified source-review candidate. No executed reproduction is established by this draft. '
+             'Severity, impact and duplicate status require independent review.'),
+            ('Summary (model claim)', document.get('mechanism', '')),
+            ('Inspected revision', document.get('source_revision', 'Not recorded')),
+            ('Source anchor', document.get('source_anchor', '')),
+            ('Source evidence (model report)', document.get('evidence', '')),
+            ('Proposed trigger (not executed)', document.get('guest_trigger', '')),
+            ('Expected observable (not observed)', document.get('observable', '')),
+            ('Negative control to verify', document.get('negative_control', '')),
+            ('Stop condition', document.get('stop_condition', '')),
+            ('Duplicate review', document.get('duplicate_status', 'Not verified')),
+            ('Runtime evidence', 'Not recorded. Add actual request results, an authorized control, '
+             'an unauthorized control and original-application version before claiming reproduction.'),
+        ]
+        return '\n\n'.join('## ' + title + '\n\n' + str(value) for title, value in sections) + '\n'
 
     def _vote_fleet(self, candidate_id, rating):
         self.fleet_store.vote(candidate_id, rating)

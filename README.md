@@ -1436,6 +1436,10 @@ Logical workers are queued jobs; the displayed admission limit controls how
 many CLI processes run concurrently. Use **Stop fleet** to cancel,
 **Review receipts** to inspect local evidence records, and **Gaps / next pass**
 to prepare a follow-up. Preparing a follow-up does not start model requests.
+Each candidate's **Inspect evidence** button opens its saved source claims
+without changing approval. **Prepare local report draft** copies those claims
+into the report builder with unknown severity and explicit reproduction gaps;
+review the content and choose **Save draft** to retain it locally.
 
 Keep reports, candidate details, credentials, databases, screenshots and run
 receipts in your local runtime or encrypted vault, outside the public checkout.
