@@ -18,6 +18,7 @@ keeps unverified candidates separate from validated findings.
 - [BountySubmission workspace and shared CLI](docs/bounty-submission.md)
 - [Worker coordination, shared memory, and task snapshots](docs/worker-coordination.md)
 - [Local, gVisor and existing-cloud-host test sandboxes](docs/test-sandbox.md)
+- [Research handbook: 190 ideas for memory and autonomous testing](ideas.md)
 
 ## Native Review Studio
 
