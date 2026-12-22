@@ -1,5 +1,12 @@
 # Daybreak Super Scanner
 
+Daybreak combines deterministic source scanning, a local evidence-review desktop,
+and optional model-assisted research. Its agent fleet creates prompts from the
+active GUI task and selected repository, records honest negative results, and
+keeps unverified candidates separate from validated findings.
+
+[Agent fleet](#task-aware-agent-fleet) · [Technical paper and equations](#technical-paper) · [Experimental ideas](EXPERIMENTS.md)
+
 ## Documentation
 
 - [Future-model and maintainer handbook](docs/AI-MAINTAINER-GUIDE.md)
@@ -9,18 +16,20 @@
 - [Security and encrypted storage](docs/security-and-storage.md)
 - [Provider and program integrations](docs/integrations.md)
 - [BountySubmission workspace and shared CLI](docs/bounty-submission.md)
+- [Worker coordination, shared memory, and task snapshots](docs/worker-coordination.md)
 
 ## Native Review Studio
 
 Explore an existing report, review the evidence behind each decision, and
-save your place across sessions. Review Studio runs locally in one Python file
-and works without a Daybreak API key.
+save your place across sessions. Review Studio is a local Python desktop
+application; offline review does not require a provider API key.
 
 ![Gradient Atlas sample of 480 records across 80 files. File averages are 54.0% read, 49.6% closed and 60.3% documented.](docs/review-atlas.png)
 
 *Gradient Atlas · Synthetic review data* · [Full-size PNG](docs/review-atlas.png) · [Vector SVG](docs/review-atlas.svg)
 
-**Try the interactive demo** with Python 3.10 or later, Tk and a desktop display.
+**Try the interactive demo** after installing the project dependencies, with Tk
+and a desktop display available.
 
 ```bash
 python3 main.py --studio --atlas-demo
@@ -36,16 +45,19 @@ python3 main.py --studio existing-report.json
 ```
 
 The first command opens a small sample. The second imports your report.
-All eleven unified views live in [main.py](main.py). The optional `cryptography`
-package enables encrypted project backups. You can also open Studio from the
-**Review Studio** tab in the CustomTkinter app, which has separate dependencies.
+The thirteen unified views are coordinated by [main.py](main.py) and its helper
+modules. Install [requirements.txt](requirements.txt), including the encryption
+and desktop dependencies. Operations embeds the CustomTkinter workbench in the
+same Studio window.
 
-Studio works with saved assessments and estimates GPU requirements locally.
-It does not contact a provider, execute supplied artifacts or validate exploits.
+Opening a saved assessment and estimating GPU requirements are local operations.
+Explicitly starting a model-assisted workflow can transmit selected task context
+and source through its configured provider. A source review does not execute a
+PoC or establish exploitability.
 
 ### Unified interface
 
-The unified desktop has eleven numbered sections. Mission screenshots are
+The unified desktop has thirteen numbered sections. Mission screenshots are
 private artifacts in the encrypted local vault. This public sample shows only
 synthetic review data:
 
@@ -73,11 +85,13 @@ synthetic review data:
 | Workspace | Main control | What changes |
 | --- | --- | --- |
 | **Operations** | Scanners, manifests, KVMCTF Lab and provider shortcuts | Run bounded analysis and open shared configuration |
+| **BountySubmission** | Engagements, scope, runs, drafts and POC Fleet | Select an active research task and run bounded agent jobs |
 | **Atlas** | Rotate, zoom, click, Shift-drag | Select a file, pin a group or paint a budget |
 | **Budget** | File slider and operation plan | Change allowances, record usage and estimate costs |
 | **Context** | Folder tree and section minimap | Annotate, cite, cache an excerpt or document a decision |
 | **Capture** | Evidence graph and radar | Link notes, commits, screenshots and test receipts |
 | **Orchestra** | Review columns and memory plan | Compare saved assessments and plan sequential jobs |
+| **Past Orchestra** | Saved mission configuration and aggregate receipts | Inspect earlier exchanges without treating them as proof |
 | **Muse** | Profile comparison, local file checks and receipts | Compare saved documentation plans and pinned files |
 | **Infinity Loop** | Reading list, timer and four trend charts | Resume reading and track changes to saved documentation |
 | **Chronicle** | Milestone slider and review comparison | Compare, replay or restore a checkpoint |
@@ -86,7 +100,7 @@ synthetic review data:
 
 ### Live inter-model Orchestra
 
-Section **06 · Orchestra** accepts exact custom OpenAI model IDs and an
+Section **07 · Orchestra** accepts exact custom OpenAI model IDs and an
 independent thinking level for each seat. Its bounded exchange is:
 
 1. **Scout draft** — source-grounded hypotheses and falsification checks.
@@ -1348,6 +1362,63 @@ memory text resides in the local AES-GCM vault; retrieval ranks authenticated
 cards in memory without a plaintext search index. See [the BountySubmission
 guide](docs/bounty-submission.md).
 
+### Task-aware agent fleet
+
+Open **BountySubmission → POC Fleet**, or launch that page directly:
+
+```bash
+python3 main.py --studio --poc-fleet
+```
+
+1. Select an engagement and check the **Active task objective**. The fleet uses
+   the selected engagement, or the Studio's current objective when no engagement
+   is selected. The objective remains editable before launch.
+2. Choose the **Local repository for this task**. Source assignments come from
+   that checkout's tracked source paths; a product-specific directory map or KVM
+   guide is not injected into a repository-review prompt.
+3. Set an exact model, logical worker count, transport, and elapsed-time ceiling.
+   Saving settings does not start a run. Starting the GUI fleet queues one job
+   per worker, up to 128 jobs; 77 is a supported worker count.
+4. Read the active, queued, finished, no-finding, candidate, and failure counts.
+   **Stop fleet** requests cancellation. Reopening the page reconnects to the
+   active campaign or displays its persisted result counts.
+5. Inspect any returned candidate independently. The current repository lane
+   accepts claimed High/Critical candidates only, checks that a source anchor
+   exists, and permits an explicit `no_finding` result. It does not manufacture a
+   PoC, establish a private-report duplicate status, or automatically submit a
+   report.
+
+| Control | Current behavior |
+| --- | --- |
+| Task context | Objective, task label and repository are saved with the campaign; later GUI selections do not redirect running workers |
+| Concurrency | Logical workers and concurrent processes are separate; adaptive CPU/memory admission may run fewer processes than queued jobs |
+| Duration | At most one hour; the GUI default is 30 minutes |
+| Codex CLI | Uses the signed-in CLI and its ChatGPT plan; API dollar estimates are unavailable for plan usage |
+| OpenAI API | Requires verified input/output prices, per-request dollar reservations, and a campaign budget of at most $20 |
+| Shared memory | Campaign-scoped encrypted peer hypotheses, opaque identifiers and keyed 192-dimensional vectors in LanceDB; peer agreement remains unverified |
+| Admission integrity | A transaction prevents overlapping running campaigns; leases outlast the campaign to avoid reassigning a slow job |
+| Publication | Code/docs/tests pass the public-path guard; credentials, databases, receipts and runtime workspaces stay local |
+
+The task snapshot is not a filesystem snapshot. Keep the target checkout stable
+during a run. Read-only CLI execution and prompt instructions do not replace
+separate operating-system, tool, network, and repository-access controls.
+
+**Observed run, 22 December 2026:** a GitLab source-review campaign completed 77
+real jobs with 77 model attempts, zero worker failures, and zero supported
+High/Critical candidates. Elapsed campaign time was 320.8 seconds. This is an
+operational observation from one bounded source pass, not a detection benchmark
+or a claim that GitLab is free of vulnerabilities. The technical paper below
+separates this run from synthetic tests and proposed experiments.
+
+```bash
+DAYBREAK_DATA_DIR=/path/to/local/runtime python3 -m unittest -v \
+  swarm_coordination_regression orchestra_swarm_regression
+python3 public_repo_guard.py
+```
+
+See [worker coordination](docs/worker-coordination.md) for memory recovery,
+admission settings, storage limitations, and the source-review contract.
+
 ## KVMCTF Lab
 
 The CustomTkinter workbench includes a **KVMCTF Lab** tab for an authorized
@@ -1528,3 +1599,499 @@ the reviewed request without displaying any private key material.
 ## Production hardening ideas
 
 For a stronger production system, add repository-aware symbol/call-graph context, deterministic static-analysis adapters (Semgrep/CodeQL/etc.), patch application in a disposable worktree, unit-test execution in a sandbox, and a final diff re-scan before any human-approved merge.
+
+## Technical paper
+
+### Daybreak: task-specific security-review fleets with explicit evidence gates
+
+**Document type:** technical design and evaluation note, not a peer-reviewed
+publication. **Date:** 22 December 2026. **Implementation baseline:**
+[commit 1e0b474](https://github.com/ornab74/daybreak_security_scanner/commit/1e0b4749c9837339596fe37342a47bf0d3456a57).
+Implementation descriptions, conceptual equations, measured observations, and
+unimplemented proposals are identified separately below. No claim of worldwide
+novelty, complete vulnerability coverage, quantum speedup, or detection accuracy
+is established by this note.
+
+#### Abstract
+
+Daybreak organizes security review around a distinction between observations,
+model hypotheses, controlled validation, and accountable decisions. A local
+desktop joins deterministic scanning, dependency evidence, source review,
+visualization, bounded agent concurrency, encrypted records, and publication
+controls. The agent fleet derives each worker's prompt from the current GUI
+task and repository rather than a fixed research subject. Scheduling and
+similarity heuristics allocate attention; they cannot establish vulnerability
+truth. A 77-job source-review run demonstrates operational completion with no
+supported High/Critical candidate. Synthetic regressions exercise coordination
+and failure handling separately. We describe the implemented mechanisms,
+explicit limits, a consolidated feature and idea inventory, and falsifiable
+experiments for future work.
+
+#### 1. Problem, scope, and related work
+
+More generated text does not necessarily produce more independently supported
+security evidence. Reviews can repeat the same hypothesis, omit an upstream
+guard, confuse an existing test with an executed reproduction, or let a changed
+GUI selection redirect an ongoing investigation. Daybreak addresses the
+organization and control of this work; it does not eliminate these failure modes.
+
+The [HumanEval study](https://arxiv.org/abs/2107.03374) evaluates code synthesis,
+whereas [SWE-bench](https://arxiv.org/abs/2310.06770) evaluates repository-level
+issue resolution. Neither is a security-detection result for this application.
+[ReAct](https://arxiv.org/abs/2210.03629) studies tool-interactive model workflows;
+Daybreak adds its own application-specific records and admission controls, without
+claiming those papers validate this implementation. The
+[NIST generative-AI profile](https://doi.org/10.6028/NIST.AI.600-1) provides
+broader risk-management context, not a product certification.
+
+The relevant scope is authorized software review and defensive engineering.
+Source review, reproduction proposals, executed tests, and report submission
+remain different operations. The system does not require cryptanalytic research
+or weakening cryptographic protections.
+
+#### 2. Consolidated feature inventory
+
+“Implemented” below means a code path exists, not that every feature has been
+independently validated on every platform or provider. Optional capabilities
+depend on installed modules, credentials, provider access, and approved scope.
+The earlier README sections retain the individual 90-item Studio checklist
+and 20-item Muse inventory; this table groups those controls by function.
+
+| Feature family | Existing mechanisms | Interpretation or dependency |
+| --- | --- | --- |
+| Unified desktop | Operations, BountySubmission, Atlas, Budget, Context, Capture, Orchestra, Past Orchestra, Muse, Infinity Loop, Chronicle, Reports, Settings | Thirteen coordinated views; an open view does not start a model or lab run |
+| Local scanner | Fourteen pattern/evidence engines, bounded discovery, source snippets, severity/confidence filtering, stable fingerprints and suppression baselines | Triage evidence, not proof of exploitability |
+| CLI and TUI | Engine selection, CI exit gates, rescans, search, sorting, keyboard navigation and JSON/SARIF/HTML/text output | Report-output labels resolve to encrypted artifacts |
+| Deep source review | Numbered bounded snapshots, exact evidence spans, layered review, candidate one-file diffs and separate diff verification | A verifier's agreement does not substitute for tests |
+| Dependency intelligence | Multi-ecosystem manifests and lockfiles, package identity, current advisory evidence and exact-versus-range distinction | Applicability depends on actual installed/deployed state |
+| Forecast derivatives | Temporal risk curve, control-adjusted risk gap, epistemic ledger, scenario stress tests and early-warning watches | Schema-checked planning outputs, not future-CVE predictions |
+| Locality mechanics | Duplicate repulsion, contradiction retention, bounded charge, cross-locality coupling, diversity entropy and downgrade gates | Calibration/scheduling heuristics, not exploit probabilities |
+| Agent fleet | Editable task objective, repository selector, tracked-path assignments, exact model choice, 1–128 logical workers and explicit no-finding outcomes | GUI context is captured per campaign |
+| Runtime controls | Adaptive admission, process ceiling, job/time limits, API reservations, provider cooldown, long leases, transactional single-campaign admission and Stop | Logical worker count is not simultaneous process count |
+| Shared agent memory | Encrypted accepted peer hypotheses, campaign-isolated LanceDB index, opaque IDs, keyed 192-dimensional vectors and role/cell preferences | Retrieval supplies untrusted references; similarity structure remains visible in the index |
+| Orchestra | Scout/Challenger exchanges, bounded turns, streamed lifecycle events, feedback, checkpoints and archived configuration | Feedback can tune exploration; model agreement remains unverified |
+| Deterministic conductor | Mode narrowing, evidence-packet compression, proof-gap resume, exact checkpoint IDs and hashed receipts | A model cannot grant itself a proof state or execution authority |
+| Atlas and Paths | Terrain views, coverage, gradients, selection, budgets, evidence graphs, contradictions, provenance and completeness views | Visual structure exposes records; height/color do not establish truth |
+| Context, Budget and Capture | File/section navigation, cached excerpts, reading progress, token plans, evidence links, observations and receipt references | Estimates and saved assertions retain their provenance |
+| Muse | Local documentation planning, profile comparisons, file pin/check operations, manifests, review receipts and handoffs | Offline review helpers; similarity is not security evidence |
+| Infinity Loop and Chronicle | Bounded reading sessions, continuation decisions, trend charts, milestones, revision comparison and replay | Saved history preserves decisions, including negative outcomes |
+| Bounty workspace | Engagements, explicit scopes, GitHub/GitLab repository intake, run surfaces, drafts, report library and read-only platform synchronization | A linked repository is not blanket authorization or guaranteed bounty eligibility |
+| Reports and receipts | Evidence indexes, encrypted exports, approval handoffs, source references and content hashes | A hash does not prove that a test passed |
+| Providers and transport | API profiles, exact model IDs, CLI transport, bounded requests, endpoint checks and explicit failure handling | Provider availability, data retention, and plan limits are external dependencies |
+| Vault and workflow catalog | Authenticated record encryption, owner-only local storage, optional keyring, non-destructive migration, catalog references and private-module loading | A locally available key does not protect against compromise of that same OS account |
+| Optional lab interfaces | Capability-gated planning, provider readiness, resource metadata, reviewed runners and validation queues | Public adapters are not bundled private workflows or evidence of a successful lab test |
+| Publication and packaging | Approved-path manifest, staged/outgoing-content guard, ignored runtime artifacts and desktop build workflow | These checks do not replace credential rotation after an actual exposure |
+
+The fourteen local engine families are secrets, high-entropy tokens, injection,
+command construction, filesystem/archive paths, deserialization, established
+cryptographic-usage checks, TLS configuration, authentication/session patterns,
+outbound destinations, browser HTML sinks, infrastructure configuration, CI/CD,
+and supply-chain hygiene. Their implementations recognize reviewable patterns;
+they are not fourteen independent exploit validators.
+
+#### 3. Architecture and trust boundaries
+
+~~~mermaid
+flowchart TD
+    A[Selected GUI task and repository] --> B[Campaign configuration]
+    B --> C[Resource and transport admission]
+    C --> D[Read-only worker assignments]
+    D --> E[Structured output handling]
+    E --> F[No supported finding]
+    E --> G[Claimed candidate]
+    G --> H[Source-anchor and field checks]
+    H --> I[Unverified review queue]
+    F --> J[Encrypted records and persisted counts]
+    I --> J
+    I --> K[Separate authorized validation and human review]
+    K --> L[Report decision with evidence]
+    J --> M[GUI history and local receipts]
+~~~
+
+The controller owns admission and saved state. Models supply untrusted
+observations and proposals. Source comments, imported documents, and peer
+records cannot authorize resource creation, approve a report, or establish
+that a proof obligation is satisfied. Prompt labels help communicate this
+boundary; they are not a formal prompt-injection defense.
+
+The public repository contains reusable software and synthetic tests. Account
+credentials, runtime databases, private workflows, candidate artifacts, and
+campaign receipts remain outside the published source tree. That boundary is
+enforced at publication time by checks on indexed and outgoing Git content,
+with the limits described in [the guard documentation](docs/public-repo-guard.md).
+
+#### 4. Mathematical description of implemented mechanisms
+
+The equations in this section describe existing policies or their conceptual
+objectives. They are not new cryptographic constructions, optimality proofs,
+or validated statistical models of vulnerability.
+
+**4.1 Task-specific prompt construction.** Let the admitted task be:
+
+$$
+\mathcal{T}=(g,r,v,\sigma,\mathcal{E},b),
+\qquad
+p_i=\operatorname{render}(\mathcal{T},a_i,\rho_i,\mathcal{M}_i).
+$$
+
+Here $g$ is the GUI objective, $r$ the repository, $v$ the initial revision,
+$\sigma$ the severity policy, $\mathcal{E}$ the required evidence, and $b$ the
+execution limits. Worker $i$ receives source assignment $a_i$, reviewer role
+$\rho_i$, and bounded peer references $\mathcal{M}_i$. In the current repository
+lane, $\sigma=\{\mathrm{High},\mathrm{Critical}\}$.
+
+The implementation saves the objective, task label and selected path in the
+campaign configuration and constructs revision/path hints at run admission.
+That freezes GUI choices, not the underlying filesystem. It does not create a
+content-addressed checkout or prevent external edits during execution.
+
+**4.2 Adaptive process admission.** For the GUI's adaptive path:
+
+$$
+P=\min\left(
+N,\ P_{\mathrm{configured}},
+\max(1,2C_{\mathrm{effective}}),
+\max\left(1,\left\lfloor
+\frac{M_{\mathrm{available}}-M_{\mathrm{reserve}}}{M_{\mathrm{worker}}}
+\right\rfloor\right)
+\right).
+$$
+
+$N$ is logical capacity; $P$ is simultaneous process admission. The current
+heuristic reserves 1 GiB and estimates 512 MiB per process. CPU and memory
+availability include applicable cgroup limits. The CPU quota is rounded to
+an effective integer CPU count before this calculation. These are admission
+estimates, not enforced per-process memory limits. Disabling adaptation permits
+the configured ceiling without these CPU/memory reductions.
+
+**4.3 Stable branch identity.** A job ordinal $j$ maps to logical slot:
+
+$$
+i=j\bmod N,\qquad
+c=\min(8,\lceil N/16\rceil),\qquad
+w=\lceil N/c\rceil.
+$$
+
+Cell and lane follow:
+
+$$
+\operatorname{cell}(i)=1+\min(c-1,\lfloor i/w\rfloor),
+\qquad
+\operatorname{lane}(i)=1+(i\bmod w).
+$$
+
+At 128 workers this yields eight cells of sixteen. Other counts can have a
+partially occupied final cell. Reusing $j\bmod N$ preserves branch identities
+across later job waves; the GUI currently queues one job per logical worker.
+
+**4.4 API reservation estimates.** Before an API request, the fleet estimates:
+
+$$
+\widehat{c}_i=
+\frac{
+\max(R,\lfloor |p_i|/4\rfloor)\,u_{\mathrm{in}}
++O_{\mathrm{cap}}\,u_{\mathrm{out}}
+}{10^6},
+\qquad
+\sum_{i\in\mathrm{admitted}}\widehat{c}_i\le B.
+$$
+
+$R$ is the input reserve, $|p_i|$ prompt length in characters,
+$O_{\mathrm{cap}}$ the requested output cap, and $u$ the verified price per
+million tokens. The admission rule operates on estimated reservations.
+Character-to-token conversion is a heuristic, so this is not a mathematical
+guarantee about the provider's final invoice. CLI plan runs do not use API
+dollar estimates; they are bounded by queued requests, elapsed time, process
+admission and provider/plan limits. The CLI adapter's output-token parameter
+is not currently an independently enforced CLI token ceiling.
+
+**4.5 Candidate deduplication.** Let $f(h)$ identify a normalized combination
+of mechanism, source anchor, trigger and novelty key, and let $F$ be the stored
+fingerprints. An exact match is a duplicate. Otherwise, signed feature hashing produces a normalized
+192-dimensional candidate vector, compared using:
+
+$$
+s(h_i,h_j)=\bar v_i^\mathsf{T}\bar v_j,
+\qquad
+\operatorname{duplicate}(h_i)=
+\left[f(h_i)\in F\right]\lor
+\left[\max_j s(h_i,h_j)\ge\theta\right].
+$$
+
+The default similarity threshold is $\theta=0.88$, with configuration bounded
+to $[0.70,0.99]$. This is text/feature deduplication: semantic equivalence,
+different mechanisms with similar wording, and private-report duplicates are
+not resolved by this equation.
+
+Shared-memory retrieval is a separate index. It uses keyed token features and
+opaque identifiers, with encrypted authoritative records. Retrieval prefers
+other cells and distinct roles, normally returning at most four references.
+The candidate vectors and shared-memory vectors should not be conflated.
+Vectors in the LanceDB index expose similarity structure; they are not
+encrypted payloads or a complete privacy guarantee.
+
+**4.6 Diversity and lineage diagnostics.** A normalized distribution over
+$d$ configured locality categories has, omitting zero-mass terms:
+
+$$
+H(p)=-\frac{\sum_{k=1}^{d}p_k\log p_k}{\log d},
+\qquad d>1.
+$$
+
+The locality surface uses such diversity information for bounded calibration
+and scheduling. The [earlier mechanics section](#entropy-bounded-prospective-risk-mechanics)
+documents the actual charge, contradiction, coupling and downgrade formulas.
+Neither high entropy nor agreement creates evidence.
+
+For nonnegative lineage weights, the controller also implements the
+concentration diagnostic:
+
+$$
+n_{\mathrm{eff}}=
+\frac{(\sum_i w_i)^2}{\sum_i w_i^2},
+$$
+
+with zero returned when no positive weights exist. This summarizes weight
+concentration. It does not prove that source lineages, models or experiments
+are independent, and should not be read as a calibrated sample size for
+vulnerability confidence.
+
+**4.7 Evidence packet compression.** Let $U$ be the proof obligations and
+$U_{\mathrm{met}}\subseteq U$ those already marked met by the workflow.
+Let $O_e\subseteq U$ be the obligations associated with evidence item $e$,
+$t_e$ its token estimate, and $E_m$ the mandatory contradictions/negative
+results. The conceptual packet objective is:
+
+$$
+\min_{S\subseteq E}\sum_{e\in S}t_e
+\quad\text{subject to}\quad
+U_{\mathrm{met}}\subseteq\bigcup_{e\in S}O_e,\quad
+E_m\subseteq S,\quad
+\sum_{e\in S}t_e\le B_{\mathrm{context}}.
+$$
+
+Here $B_{\mathrm{context}}$ is the evidence allowance after other packet content.
+The implementation uses bounded greedy selection; it does not solve this
+optimization globally or claim a new algorithmic guarantee. If mandatory
+records exceed the cap, or supported coverage is missing, the packet is
+blocked rather than labelled complete. Compression cannot turn an unknown or
+contradicted obligation into a met obligation.
+
+**4.8 Evidence-gated reporting policy.** A useful policy-level conjunction is:
+
+$$
+G_{\mathrm{report}}=
+G_{\mathrm{source}}\land
+G_{\mathrm{reachability}}\land
+G_{\mathrm{control}}\land
+G_{\mathrm{reproduction}}\land
+G_{\mathrm{negative\ control}}\land
+G_{\mathrm{provenance}}\land
+G_{\mathrm{review}}.
+$$
+
+This expresses the desired evidence contract, not an assertion that the GUI
+automatically proves every term. Different workspaces implement different
+parts. The source-only fleet checks structure and source-anchor existence;
+it cannot grant reproduction, novelty, authorization, or final human approval.
+A no-finding response is a valid completed job, not proof that all possible
+defects were examined.
+
+#### 5. Evaluation: observations versus benchmarks
+
+The following observations concern the implementation baseline above. Private
+database files, keys, campaign identifiers and receipts are not embedded here.
+The operational receipt remains in the local encrypted vault.
+
+| Evaluation | Configuration | Observed result | What it establishes |
+| --- | --- | --- | --- |
+| Deterministic regressions | Coordination and Orchestra suites, synthetic inputs | 25 tests passed | Tested contracts held in the selected runtime; not detector precision or recall |
+| Offline GUI campaign | 77 jobs, four concurrent workers, synthetic provider, one deliberate provider failure | 77 provider calls; one accepted synthetic candidate, 75 duplicate results, one handled failure | GUI lifecycle, duplicate handling and terminal-state behavior; no real vulnerability |
+| Real source-review campaign | GitLab revision 23770f0923c3612d921852d1c1010c0695ca376a; gpt-6-sol; Codex CLI; 77 jobs; adaptive admission up to ten processes | 77 model attempts; 77 no-finding results; zero worker failures; zero supported High/Critical candidates; 320.8 seconds elapsed | Bounded operational completion at one repository revision |
+| Publication checks | Indexed source/docs/tests and outgoing content; separate credential/runtime checks | Checks passed for the published change | No checked credential/database artifact was detected; not a universal secret-detection guarantee |
+
+The observed operational completion rate for the real run is:
+
+$$
+\widehat{\lambda}=
+\frac{N_{\mathrm{terminal}}}{\Delta t}
+=\frac{77}{320.8}
+\approx0.240\ \mathrm{jobs/second}.
+$$
+
+This rate measures job completion, not security insight. No serial baseline,
+randomized comparison, repeated-run confidence interval, independent coverage
+audit, false-positive rate, or recall estimate was measured. In particular:
+
+$$
+N_{\mathrm{supported}}=0
+\quad\not\Rightarrow\quad
+N_{\mathrm{vulnerabilities}}=0.
+$$
+
+The run was configured for source-only review. No executed reproduction,
+independent coverage audit, or candidate duplicate determination was recorded.
+No candidate survived to that stage. Existing SQLite connection ResourceWarnings appeared
+during some regression runs; the tests passed, but those warnings remain a
+maintenance issue rather than evidence of resource-leak freedom.
+
+#### 6. Existing experimental agenda
+
+The fifteen directions in [EXPERIMENTS.md](EXPERIMENTS.md) remain proposals.
+Listing an idea or displaying it in the CLI does not make it a production
+engine. The table gives a concrete evaluation direction for each.
+
+| Existing idea | Proposed evaluation target |
+| --- | --- |
+| Counterfactual Guard Mining | Labeled sibling handlers with deliberately present/absent application guards |
+| Trust-Boundary Tomography | Agreement with manually reviewed input-to-authority diagrams |
+| Exploit Preconditions Lattice | Correct enumeration of application-access prerequisites in controlled fixtures |
+| Invariant Drift Radar | Detection of seeded policy divergence with safe-refactor negative controls |
+| Negative-Space Diffing | Removed controls distinguished from equivalent renamed implementations |
+| Attacker Budget Scoring | Agreement with measured costs in authorized fixture environments |
+| Privilege Half-Life | Measured delay between operation completion and authority revocation |
+| Dormant Route Awakening | Correct reachability labels across bounded feature/configuration matrices |
+| Secret Lineage Graph | Synthetic credential propagation and cleanup visibility, without publishing real credentials |
+| Configuration Contradiction Solver | Known application/proxy/deployment conflicts in a labeled corpus |
+| Dependency Capability Delta | Reviewed capability changes in pinned upgrade pairs |
+| Semantic Security Checksums | Stable descriptions across equivalent guards and sensitivity to policy changes |
+| Remediation Blast-Radius Forecast | Predicted affected callers compared with actual regression outcomes |
+| Security Debt Interest | Retrospective agreement with documented surface growth, not invented future incidents |
+| Patch Immune System | Controlled application-invariant mutants with known safe/unsafe labels |
+
+The five forecast derivatives—Temporal Risk Curve, Control-Adjusted Risk Gap,
+Epistemic Ledger, Scenario Stress Test, and Early-Warning Watch System—already
+have prototype output/schema support. Their predictive usefulness has not been
+established merely by validating that schema. They require longitudinal
+evaluation with deployment context and held-out observations.
+
+#### 7. Additional proposals and falsifiable experiments
+
+These additions are research proposals, not implemented features or proven
+improvements. Their novelty relative to external literature has not been
+established.
+
+**A. Observed-coverage contracts.** Record bounded tool-observation receipts for
+actual source reads, separate from assigned path hints and model-reported
+coverage. Compare:
+
+$$
+C_{\mathrm{files}}=
+\frac{|F_{\mathrm{observed}}\cap F_{\mathrm{eligible}}|}
+{|F_{\mathrm{eligible}}|}.
+$$
+
+This would measure file observation, not path completeness or security coverage.
+An empty eligible-file set should produce “unavailable,” not perfect coverage.
+Test it against instrumented fixture repositories. Reject the proposal if
+reported coverage diverges from the instrumented reads or increases sensitive
+data exposure. Actual read-receipt coverage is not currently implemented.
+
+**B. A revision-aware negative-result ledger.** Shared agent memory currently
+publishes accepted hypotheses; no-finding summaries remain in job/event
+records. A future controller could retrieve scoped negative results with
+the checked revision, inspected guard and unresolved questions attached.
+Evaluate repeated-work reduction and the ability to reconsider a changed
+guard. Prior negative results must not suppress investigation after relevant
+source or configuration changes.
+
+**C. Evidence-lineage audits.** Expose when multiple model statements depend on
+the same source excerpt, receipt, or test run. In fixtures, duplicate one
+underlying observation across many reviewers and check that the UI still shows
+one evidence lineage. Success means fewer false corroboration claims; a larger
+agreement count alone is not a success metric.
+
+**D. Counterfactual application-control fixtures.** Build small authorized
+repositories containing paired correct/incorrect tenancy and authorization
+controls, with independently written tests. Evaluate precision and recall on
+held-out fixtures, separating source-only proposals from executed validation.
+Do not generalize these fixture results to arbitrary production systems.
+
+**E. Virtual-time workflow replay.** Replay recorded controller events using
+logical timestamps:
+
+$$
+\tau_{k+1}=\tau_k+\Delta_k,\qquad \Delta_k\ge0.
+$$
+
+Use deterministic provider stubs to reproduce stop requests, expired contexts,
+rate limits, GUI reselection and late worker results. Compare event ordering and
+state transitions with expected traces. This is a simulation proposal; advancing
+logical time does not accelerate inference, observe future vulnerabilities, or
+provide a physical “hypertime” capability.
+
+**F. Token-aware admission and hard CLI output limits.** Replace approximate
+API input counts with tokenizer-aware accounting where supported, expose
+reservation error, and investigate transport-enforced CLI output ceilings.
+Measure estimate error, cancellation delay and budget overshoot under documented
+provider behavior. Display unavailable measurements explicitly rather than
+inventing a dollar value for plan usage.
+
+**G. Revision-bound validation manifests.** Bind selected source identities,
+relevant configuration and validation receipts to an explicit manifest.
+Invalidate stale proof states when relevant inputs change. Test by changing a
+guard or configuration between review and validation; the prior proof state
+should be rejected. This would strengthen the current GUI task snapshot,
+which does not freeze the working tree.
+
+**H. Resource/role ablation studies.** Compare fixed worker-role configurations,
+shared-memory settings and admission ceilings under equal task and usage
+budgets. For measured serial and parallel durations:
+
+$$
+S_P=\frac{t_1}{t_P},\qquad
+E_P=\frac{S_P}{P}.
+$$
+
+These are evaluation definitions, not measured Daybreak speedups. Report
+quality, duplicate rate, failure/cancellation rate, wall time, memory and
+independent reviewer effort together. A faster run that repeats weak claims
+is not automatically an improvement.
+
+Promotion of any proposal requires a versioned corpus, known negative cases,
+reproducible measurements, bounded resource use, explicit limitations and a
+clear explanation of what the feature does not establish.
+
+#### 8. Reproducibility and limits
+
+Use the tested baseline for the reported observations. Install its dependencies,
+choose a writable local runtime directory, and run:
+
+~~~bash
+export DAYBREAK_DATA_DIR=/path/to/local/runtime
+python3 -m unittest -v swarm_coordination_regression orchestra_swarm_regression
+python3 main.py --studio --poc-fleet
+python3 public_repo_guard.py
+~~~
+
+The documented observations used the installed GUI virtual environment with
+Python 3.13 on the selected Linux computer. Running the deterministic suites
+does not make model requests. Repeating the real campaign requires the same
+source revision, explicit authorization, provider/model access and recorded
+settings, and still does not guarantee the same model output.
+
+Important remaining limits include incomplete source coverage, instruction
+injection, model and role correlation, feature-hash approximation, mutable
+working trees, provider variability, plan/rate limits, estimated resource
+admission, incomplete tool-level confinement, private duplicate uncertainty and
+the distinction between encryption at rest and compromise of the local account.
+A declared scope, opaque identifier, receipt hash or model verdict does not
+resolve these limits by itself.
+
+#### 9. Conclusion
+
+Daybreak provides a concrete environment for organizing security evidence and
+bounded review work. Its tested fleet can follow the active GUI task, complete
+77 real jobs, preserve negative outcomes and keep model claims unverified.
+The available observations support those operational statements, not a claim
+of superior vulnerability discovery. The research agenda therefore centers on
+measurable coverage, stronger provenance, honest resource accounting and
+independently evaluated application-control fixtures.
+
+#### References
+
+1. Chen, M., et al. (2021). [Evaluating Large Language Models Trained on Code](https://arxiv.org/abs/2107.03374).
+2. Jimenez, C. E., et al. (2024). [SWE-bench: Can Language Models Resolve Real-World GitHub Issues?](https://arxiv.org/abs/2310.06770). ICLR 2024.
+3. Yao, S., et al. (2023). [ReAct: Synergizing Reasoning and Acting in Language Models](https://arxiv.org/abs/2210.03629). ICLR 2023.
+4. NIST (2024). [Generative Artificial Intelligence Profile, NIST AI 600-1](https://doi.org/10.6028/NIST.AI.600-1).
+5. Implementation references: [fleet controller](poc_fleet.py), [task prompts and path assignments](fleet_repository.py), [runtime admission](swarm_runtime.py), [shared memory](swarm_memory.py), [focus/resume controller](orchestra_swarm.py), [locality mechanics](entropy_surface.py), [vault](secure_store.py), [publication guard](public_repo_guard.py), [coordination regressions](swarm_coordination_regression.py), and [Orchestra regressions](orchestra_swarm_regression.py).
