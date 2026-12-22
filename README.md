@@ -17,6 +17,7 @@ keeps unverified candidates separate from validated findings.
 - [Provider and program integrations](docs/integrations.md)
 - [BountySubmission workspace and shared CLI](docs/bounty-submission.md)
 - [Worker coordination, shared memory, and task snapshots](docs/worker-coordination.md)
+- [Local, gVisor and existing-cloud-host test sandboxes](docs/test-sandbox.md)
 
 ## Native Review Studio
 
@@ -1440,6 +1441,13 @@ Each candidate's **Inspect evidence** button opens its saved source claims
 without changing approval. **Prepare local report draft** copies those claims
 into the report builder with unknown severity and explicit reproduction gaps;
 review the content and choose **Save draft** to retain it locally.
+
+For isolated regression work, open **BountySubmission → Test Sandbox**. Choose
+local gVisor, local Docker, or Docker on an existing AWS/DigitalOcean SSH host.
+Generate a task-specific prompt, review the plan and its controls, then run it.
+Plans and receipts stay in the local encrypted vault; model proposals do not
+start tests automatically. See the [sandbox guide](docs/test-sandbox.md) for
+rootfs preparation, resource limits and interpretation of test results.
 
 Keep reports, candidate details, credentials, databases, screenshots and run
 receipts in your local runtime or encrypted vault, outside the public checkout.

@@ -76,6 +76,10 @@ class BountyDashboard(tk.Frame):
         self._schedule_poll()
 
     def destroy(self):
+        if hasattr(self, '_sandbox_cancel'):
+            self._sandbox_cancel.set()
+        if getattr(self, '_sandbox_runner', None) is not None:
+            self._sandbox_runner.cancel.set()
         if self._poll is not None:
             try:
                 self.after_cancel(self._poll)
@@ -123,7 +127,7 @@ class BountyDashboard(tk.Frame):
         self.tabs.pack(fill="both", expand=True)
         self.pages = {}
         for name in ("Overview", "Engagements & Scope", "Run Surfaces", "Report Library",
-                     "Memory Surface", "POC Fleet", "Integrations"):
+                     "Memory Surface", "POC Fleet", "Test Sandbox", "Integrations"):
             page = tk.Frame(self.tabs, bg=self.colors["bg"], padx=3, pady=10)
             self.tabs.add(page, text=name)
             self.pages[name] = page
@@ -133,6 +137,7 @@ class BountyDashboard(tk.Frame):
         self._build_reports()
         self._build_memory()
         self._build_poc_fleet()
+        self._build_test_sandbox()
         self._build_integrations()
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
@@ -146,6 +151,211 @@ class BountyDashboard(tk.Frame):
         tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         return tree
+
+    def _build_test_sandbox(self):
+        from sandbox_surface import BACKENDS
+        from secure_store import get_app_setting
+        page = self.pages['Test Sandbox']
+        self._label(page, 'LOCAL-FIRST APPLICATION TEST SURFACE', 15, self.colors['mint'], True).pack(anchor='w')
+        self._label(page, 'Run reviewed plans in an isolated filesystem. Prompts follow the selected task and source. '
+                    'Runtime outcomes do not approve findings or establish severity.', 10,
+                    self.colors['muted'], wraplength=900).pack(anchor='w', pady=7)
+        self.sandbox_backend = tk.StringVar(value='local_gvisor')
+        self.sandbox_rootfs = tk.StringVar(value=get_app_setting('sandbox.rootfs', ''))
+        self.sandbox_image = tk.StringVar(value='')
+        self.sandbox_ssh = tk.StringVar(value='')
+        controls = tk.Frame(page, bg=self.colors['bg']); controls.pack(fill='x')
+        ttk.Combobox(controls, textvariable=self.sandbox_backend, values=BACKENDS, state='readonly', width=25).pack(side='left')
+        self._button(controls, 'Runtime status', self._sandbox_probe).pack(side='left', padx=5)
+        self._button(controls, 'Prepare Python rootfs', self._sandbox_python_rootfs).pack(side='left', padx=5)
+        self._button(controls, 'Import application image', self._sandbox_image_rootfs).pack(side='left', padx=5)
+        for title, variable in (('Rootfs directory (gVisor)', self.sandbox_rootfs),
+                                ('Image reference (import) / digest-pinned image (Docker)', self.sandbox_image),
+                                ('Existing SSH host alias (AWS / DigitalOcean only)', self.sandbox_ssh)):
+            row = tk.Frame(page, bg=self.colors['bg']); row.pack(fill='x', pady=3)
+            self._label(row, title, 9, self.colors['muted']).pack(anchor='w')
+            tk.Entry(row, textvariable=variable, bg=self.colors['deep'], fg=self.colors['fg'],
+                     insertbackground=self.colors['mint']).pack(fill='x')
+        self.sandbox_candidate = tk.StringVar(value='Active GUI task')
+        candidates = self.fleet_store.recent_candidates(limit=80)
+        self._sandbox_candidates = {row['id']: json.loads(row['document_json']) for row in candidates}
+        ttk.Combobox(page, textvariable=self.sandbox_candidate,
+                     values=['Active GUI task', *self._sandbox_candidates], state='readonly').pack(fill='x', pady=5)
+        from secure_store import SecureVault
+        self._sandbox_vault = SecureVault(self.fleet_store.path.parent / 'daybreak-vault.sqlite3')
+        saved = tk.Frame(page, bg=self.colors['bg']); saved.pack(fill='x')
+        self.sandbox_saved = tk.StringVar(value='')
+        self._sandbox_saved_combo = ttk.Combobox(saved, textvariable=self.sandbox_saved,
+            values=self._sandbox_vault.list_keys('sandbox/plan/'), state='readonly')
+        self._sandbox_saved_combo.pack(side='left', fill='x', expand=True)
+        self._button(saved, 'Load saved plan', self._sandbox_load).pack(side='left', padx=4)
+        self._button(saved, 'Save reviewed plan', self._sandbox_save).pack(side='left', padx=4)
+        buttons = tk.Frame(page, bg=self.colors['bg']); buttons.pack(fill='x', pady=4)
+        self._button(buttons, 'Build plan', self._sandbox_build_plan).pack(side='left')
+        self._button(buttons, 'Generate task prompt', self._sandbox_show_prompt).pack(side='left', padx=4)
+        self._button(buttons, 'Propose tests (Codex CLI)', self._sandbox_propose).pack(side='left', padx=4)
+        self._button(buttons, 'Run reviewed plan', self._sandbox_run, True).pack(side='left', padx=4)
+        self._button(buttons, 'Stop', self._sandbox_stop).pack(side='left', padx=4)
+        self._button(buttons, 'View last receipt', self._sandbox_view_receipt).pack(side='left', padx=4)
+        self.sandbox_status = self._label(page, 'Idle', 10, self.colors['cyan'])
+        self.sandbox_status.pack(anchor='w')
+        self.sandbox_plan = tk.Text(page, height=11, wrap='none', bg=self.colors['deep'], fg=self.colors['fg'],
+                                    insertbackground=self.colors['mint'], undo=True)
+        self.sandbox_plan.pack(fill='both', expand=True, pady=5)
+        self.sandbox_output = tk.Text(page, height=8, wrap='word', bg=self.colors['deep'], fg=self.colors['muted'])
+        self.sandbox_output.pack(fill='both', expand=True)
+        self._sandbox_busy = False; self._sandbox_cancel = threading.Event(); self._sandbox_runner = None
+        self.sandbox_output.insert('end', 'Select a clean checkout in POC Fleet. Choose a backend and prepare or select a rootfs. '
+                                   'AWS and DigitalOcean use existing trusted SSH hosts; no resources are provisioned.\n')
+
+    def _sandbox_context(self):
+        from sandbox_surface import surface_context
+        context = surface_context(self.fleet_repository.get().strip())
+        context['objective'] = self.fleet_objective.get().strip()
+        return context
+
+    def _sandbox_save(self):
+        from sandbox_surface import SandboxPlan
+        import uuid
+        try:
+            data = json.loads(self.sandbox_plan.get('1.0', 'end-1c'))
+            SandboxPlan.from_dict(data)
+            key = 'sandbox/plan/' + uuid.uuid4().hex
+            self._sandbox_vault.put(key, json.dumps(data).encode())
+            self._sandbox_saved_combo.configure(values=self._sandbox_vault.list_keys('sandbox/plan/'))
+            self.sandbox_saved.set(key)
+        except Exception as exc:
+            self.notify(str(exc))
+
+    def _sandbox_load(self):
+        try:
+            key = self.sandbox_saved.get()
+            if not key.startswith('sandbox/plan/'):
+                return self.notify('Choose a saved local plan first.')
+            data = json.loads(self._sandbox_vault.get(key))
+            self.sandbox_backend.set(data.get('backend', 'local_gvisor'))
+            self.sandbox_rootfs.set(data.get('rootfs', ''))
+            self.sandbox_image.set(data.get('image', ''))
+            self.sandbox_ssh.set(data.get('ssh_host', ''))
+            self.sandbox_plan.delete('1.0', 'end'); self.sandbox_plan.insert('end', json.dumps(data, indent=2))
+            self.sandbox_output.delete('1.0', 'end')
+            self.sandbox_output.insert('end', 'Saved plan loaded, not executed. Review its code and runtime limits before running.\n')
+        except Exception as exc:
+            self.notify(str(exc))
+
+    def _sandbox_action(self, label, function):
+        if self._sandbox_busy:
+            return self.notify('Wait for the current sandbox operation or stop it.')
+        self._sandbox_busy = True; self._sandbox_cancel.clear()
+        self._sandbox_started = time.monotonic(); self._sandbox_operation = label
+        self.sandbox_status.configure(text=label + ' · running')
+        self.sandbox_output.delete('1.0', 'end'); self.sandbox_output.insert('end', label + ' ...\n')
+        def worker():
+            try:
+                value = function()
+                self._events.put(('sandbox_result', {'operation': label, 'result': value}))
+            except Exception as exc:
+                self._events.put(('sandbox_result', {'operation': label, 'error': type(exc).__name__ + ': ' + str(exc)[:700]}))
+        # Normal window shutdown requests cancellation; keep the process alive
+        # until the worker finishes guest teardown and stores its receipt.
+        threading.Thread(target=worker, daemon=False, name='daybreak-test-surface').start()
+
+    def _sandbox_probe(self):
+        from sandbox_surface import runtime_status
+        backend, host = self.sandbox_backend.get(), self.sandbox_ssh.get().strip()
+        self._sandbox_action('Runtime status', lambda: runtime_status(backend, host))
+
+    def _sandbox_python_rootfs(self):
+        from sandbox_surface import prepare_python_rootfs
+        destination = self.fleet_store.path.parent / 'sandbox-rootfs' / ('python-' + str(time.time_ns()))
+        self._sandbox_action('Prepare Python rootfs', lambda: {
+            'manifest': prepare_python_rootfs(destination), 'rootfs': str(destination)})
+
+    def _sandbox_image_rootfs(self):
+        from sandbox_surface import prepare_image_rootfs
+        image = self.sandbox_image.get().strip()
+        destination = self.fleet_store.path.parent / 'sandbox-rootfs' / ('image-' + str(time.time_ns()))
+        crane = self.fleet_store.path.parent / 'tools' / 'crane'
+        self._sandbox_action('Import application image', lambda: {
+            'manifest': prepare_image_rootfs(image, destination, str(crane) if crane.is_file() else 'crane',
+                                            cancel=self._sandbox_cancel),
+            'rootfs': str(destination)})
+
+    def _sandbox_build_plan(self):
+        try:
+            context = self._sandbox_context()
+            rootfs = self.sandbox_rootfs.get().strip()
+            executable = '/usr/bin/python3'
+            if rootfs and (Path(rootfs) / '.daybreak-rootfs.json').is_file():
+                manifest = json.loads((Path(rootfs) / '.daybreak-rootfs.json').read_text())
+                executable = manifest.get('executable', '/bin/sh')
+            argv = [executable, '-I', '-S', '-c', "print('Runtime probe only; application controls still required')"] if 'python' in Path(executable).name else [executable, '-c', "printf 'Runtime probe only; application controls still required\\n'"]
+            plan = {'backend': self.sandbox_backend.get(), 'repository': context['repository'],
+                    'revision': context['revision'], 'rootfs': rootfs, 'image': self.sandbox_image.get().strip(),
+                    'ssh_host': self.sandbox_ssh.get().strip(), 'seconds': 300, 'memory_mb': 4096,
+                    'test_kind': 'synthetic', 'allow_cgroup_free': False,
+                    'cases': [{'name': 'preflight', 'argv': argv}]}
+            self.sandbox_plan.delete('1.0', 'end'); self.sandbox_plan.insert('end', json.dumps(plan, indent=2))
+            self.sandbox_output.delete('1.0', 'end'); self.sandbox_output.insert('end',
+                'This is an unexecuted runtime probe. Replace it with reviewed original-application controls. '
+                'Cgroup-free mode must be declared explicitly and has no hard memory ceiling.\n')
+        except Exception as exc:
+            self.notify(str(exc))
+
+    def _sandbox_prompt(self):
+        from sandbox_surface import test_prompt
+        return test_prompt(self._sandbox_context(), self._sandbox_candidates.get(self.sandbox_candidate.get()))
+
+    def _sandbox_show_prompt(self):
+        try:
+            prompt = self._sandbox_prompt()
+            self.sandbox_output.delete('1.0', 'end'); self.sandbox_output.insert('end', prompt)
+        except Exception as exc:
+            self.notify(str(exc))
+
+    def _sandbox_propose(self):
+        try:
+            prompt = self._sandbox_prompt(); repository = Path(self.fleet_repository.get().strip())
+            model = self.fleet_model.get().strip()
+        except Exception as exc:
+            return self.notify(str(exc))
+        def propose():
+            provider = CodexCLIProvider(cwd=repository, timeout_seconds=180)
+            try:
+                document, inputs, outputs = provider.generate(model=model, prompt=prompt,
+                    max_output_tokens=4000, emit=lambda _delta: None,
+                    should_stop=self._sandbox_cancel.is_set)
+                return {'proposal_unexecuted': document, 'input_tokens': inputs, 'output_tokens': outputs}
+            finally:
+                provider.close()
+        self._sandbox_action('Propose tests (unexecuted)', propose)
+
+    def _sandbox_run(self):
+        from sandbox_surface import SandboxPlan, SandboxRunner
+        if self._sandbox_busy:
+            return self.notify('A sandbox operation is already active.')
+        try:
+            plan = SandboxPlan.from_dict(json.loads(self.sandbox_plan.get('1.0', 'end-1c')))
+        except Exception as exc:
+            return self.notify(str(exc))
+        runner = SandboxRunner(self.fleet_store.path.parent); self._sandbox_runner = runner
+        self._sandbox_action('Execute reviewed sandbox plan', lambda: runner.run(plan))
+
+    def _sandbox_stop(self):
+        self._sandbox_cancel.set()
+        if self._sandbox_runner is not None:
+            self._sandbox_runner.cancel.set()
+
+    def _sandbox_view_receipt(self):
+        if self._sandbox_busy:
+            return self.notify('Wait for the current operation or stop it before opening a receipt.')
+        from secure_store import get_app_setting
+        key = get_app_setting('sandbox.last_receipt', '')
+        raw = self._sandbox_vault.get(key) if key.startswith('sandbox/run/') else None
+        if raw is None:
+            return self.notify('No completed sandbox receipt has been selected yet.')
+        self.sandbox_output.delete('1.0', 'end')
+        self.sandbox_output.insert('end', json.dumps(json.loads(raw), indent=2))
 
     @staticmethod
     def _clear_tree(tree):
@@ -761,6 +971,8 @@ class BountyDashboard(tk.Frame):
     def _poll_revision(self):
         try:
             self._drain_events()
+            if self._sandbox_busy:
+                self.sandbox_status.configure(text=f'{self._sandbox_operation} · {int(time.monotonic()-self._sandbox_started)}s elapsed')
             if self.store.revision() != self._revision:
                 self.refresh()
         finally:
@@ -774,6 +986,21 @@ class BountyDashboard(tk.Frame):
             except queue.Empty:
                 return
             kind, payload = event[0], event[1]
+            if kind == 'sandbox_result':
+                self._sandbox_busy = False
+                result = payload.get('result') or {}
+                self.sandbox_status.configure(text=payload['operation'] + ' · ' +
+                    (result.get('verdict', 'complete') if isinstance(result, dict) else 'complete')
+                    if not payload.get('error') else 'Operation failed')
+                if isinstance(result, dict) and result.get('schema') == 'daybreak.sandbox-run.v1':
+                    from secure_store import set_app_setting
+                    set_app_setting('sandbox.last_receipt', 'sandbox/run/' + result['id'])
+                if isinstance(result, dict) and result.get('rootfs'):
+                    from secure_store import set_app_setting
+                    self.sandbox_rootfs.set(result['rootfs']); set_app_setting('sandbox.rootfs', result['rootfs'])
+                self.sandbox_output.delete('1.0', 'end')
+                self.sandbox_output.insert('end', json.dumps(payload, indent=2))
+                continue
             if kind == "memory_result":
                 self._render_memory(payload)
                 continue

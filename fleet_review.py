@@ -20,7 +20,8 @@ class SourceChanged(RuntimeError):
 
 
 def git_bytes(root, *args):
-    return subprocess.check_output(['git', '-c', 'core.hooksPath=/dev/null', '-C', str(root), *args],
+    return subprocess.check_output(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+                                    '-c', 'core.untrackedCache=false', '-C', str(root), *args],
                                    timeout=20, stderr=subprocess.DEVNULL)
 
 
